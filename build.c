@@ -270,6 +270,35 @@ static const char *const SEMA_init_out[]   = { "out/cm_sema_init.o", nullptr };
 static const char *const SEMA_main_in[]    = { "src/sema/cmcc_main.c", nullptr };
 static const char *const SEMA_main_out[]   = { "out/cmcc_main.o", nullptr };
 
+// --- ir (M4 CMIR) + codegen lowering compile inputs/outputs ---
+static const char *const IR_ir_in[]        = { "src/ir/cm_ir.c", nullptr };
+static const char *const IR_ir_out[]       = { "out/cm_ir.o", nullptr };
+static const char *const IR_builder_in[]   = { "src/ir/cm_irbuilder.c", nullptr };
+static const char *const IR_builder_out[]  = { "out/cm_irbuilder.o", nullptr };
+static const char *const IR_print_in[]     = { "src/ir/cm_irprint.c", nullptr };
+static const char *const IR_print_out[]    = { "out/cm_irprint.o", nullptr };
+static const char *const IR_verify_in[]    = { "src/ir/cm_irverify.c", nullptr };
+static const char *const IR_verify_out[]   = { "out/cm_irverify.o", nullptr };
+static const char *const CG_lower_in[]      = { "src/codegen/cm_lower.c", nullptr };
+static const char *const CG_lower_out[]     = { "out/cm_lower.o", nullptr };
+// codegen: shared target-neutral MIR + generic regalloc + x86-64 backend (M4).
+static const char *const CG_target_in[]    = { "src/codegen/cm_target.c", nullptr };
+static const char *const CG_target_out[]   = { "out/cm_target.o", nullptr };
+static const char *const CG_mir_in[]        = { "src/codegen/cm_mir.c", nullptr };
+static const char *const CG_mir_out[]       = { "out/cm_mir.o", nullptr };
+static const char *const CG_regalloc_in[]   = { "src/codegen/cm_regalloc.c", nullptr };
+static const char *const CG_regalloc_out[]  = { "out/cm_regalloc.o", nullptr };
+static const char *const CG_x86_isel_in[]   = { "src/codegen/cm_x86_isel.c", nullptr };
+static const char *const CG_x86_isel_out[]  = { "out/cm_x86_isel.o", nullptr };
+static const char *const CG_x86_emit_in[]   = { "src/codegen/cm_x86_emit.c", nullptr };
+static const char *const CG_x86_emit_out[]  = { "out/cm_x86_emit.o", nullptr };
+static const char *const CG_arm64_isel_in[]  = { "src/codegen/cm_arm64_isel.c", nullptr };
+static const char *const CG_arm64_isel_out[] = { "out/cm_arm64_isel.o", nullptr };
+static const char *const CG_arm64_emit_in[]  = { "src/codegen/cm_arm64_emit.c", nullptr };
+static const char *const CG_arm64_emit_out[] = { "out/cm_arm64_emit.o", nullptr };
+static const char *const CG_compile_in[]     = { "src/codegen/cm_compile.c", nullptr };
+static const char *const CG_compile_out[]    = { "out/cm_compile.o", nullptr };
+
 // Phony aggregate that builds the whole M2 parse seam (objects only for now).
 static const char *const PARSE_ALL_in[] = {
     "out/cm_token.o", "out/cm_type.o", "out/cm_ast.o",
@@ -325,6 +354,12 @@ static const char *const CMCC_in[] = {
     "out/cm_target_layout.o", "out/cm_type_rules.o", "out/cm_sema.o",
     "out/cm_sema_decl.o", "out/cm_sema_expr.o", "out/cm_sema_stmt.o",
     "out/cm_sema_const.o", "out/cm_sema_init.o",
+    // M4: CMIR core + lowering + verifier/printer + both backends + integration.
+    "out/cm_ir.o", "out/cm_irbuilder.o", "out/cm_irprint.o", "out/cm_irverify.o",
+    "out/cm_lower.o", "out/cm_compile.o",
+    "out/cm_target.o", "out/cm_mir.o", "out/cm_regalloc.o",
+    "out/cm_x86_isel.o", "out/cm_x86_emit.o",
+    "out/cm_arm64_isel.o", "out/cm_arm64_emit.o",
     "out/cm_cppdrv.o", "out/cm_lex.o", "out/cm_macro.o", "out/cm_ppexpr.o",
     "out/cm_directive.o", "out/cm_include.o", "out/cm_ppout.o",
     "out/libcm_support.a", nullptr,
@@ -341,6 +376,11 @@ static const char *const CMCC_argv[] = {
     "out/cm_target_layout.o", "out/cm_type_rules.o", "out/cm_sema.o",
     "out/cm_sema_decl.o", "out/cm_sema_expr.o", "out/cm_sema_stmt.o",
     "out/cm_sema_const.o", "out/cm_sema_init.o",
+    "out/cm_ir.o", "out/cm_irbuilder.o", "out/cm_irprint.o", "out/cm_irverify.o",
+    "out/cm_lower.o", "out/cm_compile.o",
+    "out/cm_target.o", "out/cm_mir.o", "out/cm_regalloc.o",
+    "out/cm_x86_isel.o", "out/cm_x86_emit.o",
+    "out/cm_arm64_isel.o", "out/cm_arm64_emit.o",
     "out/cm_cppdrv.o", "out/cm_lex.o", "out/cm_macro.o", "out/cm_ppexpr.o",
     "out/cm_directive.o", "out/cm_include.o", "out/cm_ppout.o",
     "out/libcm_support.a", "-o", "out/cmcc", nullptr,
@@ -364,6 +404,17 @@ static const char *const SCONF_RUN_in[] = {
 };
 static const char *const SCONF_RUN_argv[] = {
     "out/sema_conformance", "out/cmcc", "tests/sema", nullptr,
+};
+
+// codegen-conformance run: drives the M4 vertical-42 + exec-conformance gate on
+// BOTH targets via the shell harness (compile+link static ELF -> run-elf.sh VM,
+// or structural-only if the VM is absent), plus the CMIR round-trip + negative
+// verifier. Depends on cmcc and the ir_roundtrip binary.
+static const char *const CGCONF_RUN_in[] = {
+    "out/cmcc", "out/ir_roundtrip", nullptr,
+};
+static const char *const CGCONF_RUN_argv[] = {
+    "/bin/sh", "tests/codegen/run_codegen_conformance.sh", nullptr,
 };
 
 // parse-conformance: the M2 accept/reject golden + determinism suite (docs/12 M2
@@ -453,6 +504,22 @@ static const char *const TEST_smoke_argv[] = {
     "-o", "out/test_support_smoke", nullptr,
 };
 
+// ir_roundtrip: CMIR text round-trip (print(parse(print(M)))==print(M)) +
+// negative-verifier gate (docs/05 §10, §11; docs/12 M4). Links the IR objects.
+static const char *const IRRT_in[] = {
+    "tests/codegen/ir_roundtrip.c",
+    "out/cm_ir.o", "out/cm_irbuilder.o", "out/cm_irprint.o", "out/cm_irverify.o",
+    "out/libcm_support.a", nullptr,
+};
+static const char *const IRRT_out[] = { "out/ir_roundtrip", nullptr };
+static const char *const IRRT_argv[] = {
+    CM_CC, CM_CSTD, CM_CWARN_0, CM_CWARN_1, CM_CWARN_2,
+    "-Isrc/support", "-Isrc/diag", "-Isrc/ir",
+    "tests/codegen/ir_roundtrip.c",
+    "out/cm_ir.o", "out/cm_irbuilder.o", "out/cm_irprint.o", "out/cm_irverify.o",
+    "out/libcm_support.a", "-o", "out/ir_roundtrip", nullptr,
+};
+
 // Determinism harness (docs/02 §9, docs/11 §9): a standalone tool that runs a
 // target binary twice and asserts byte-identical stdout. Depends on nothing in
 // the lib (it spawns the target), so it is a single-TU compile.
@@ -469,11 +536,12 @@ static const char *const ALL_in[]  = {
     "out/libcm_support.a", "out/test_support_smoke",
     "out/cm_determinism_check", "out/cmcpp", "out/cpp_torture",
     "out/cmparse", "out/parse_conformance",
-    "out/cmcc", "out/sema_conformance", nullptr,
+    "out/cmcc", "out/sema_conformance", "out/ir_roundtrip", nullptr,
 };
 static const char *const TEST_in[] = {
     "out/test_support_smoke", "out/cm_determinism_check",
-    "out/cpp_torture", "out/parse_conformance", "out/sema_conformance", nullptr,
+    "out/cpp_torture", "out/parse_conformance", "out/sema_conformance",
+    "out/ir_roundtrip", nullptr,
 };
 
 // One compile step's argv. Each compile node owns its own argv array so the
@@ -555,7 +623,62 @@ CM_COMPILE_SEMA_ARGV(AV_sema_expr,   "src/sema/cm_sema_expr.c",     "out/cm_sema
 CM_COMPILE_SEMA_ARGV(AV_sema_stmt,   "src/sema/cm_sema_stmt.c",     "out/cm_sema_stmt.o");
 CM_COMPILE_SEMA_ARGV(AV_sema_const,  "src/sema/cm_sema_const.c",    "out/cm_sema_const.o");
 CM_COMPILE_SEMA_ARGV(AV_sema_init,   "src/sema/cm_sema_init.c",     "out/cm_sema_init.o");
-CM_COMPILE_SEMA_ARGV(AV_sema_main,   "src/sema/cmcc_main.c",        "out/cmcc_main.o");
+// cmcc_main bridges into the codegen seam (cm_compile.h), so it additionally
+// needs the codegen include dir. cm_compile.h pulls NO cm_type (opaque-pointer
+// boundary), so it coexists with cm_sema.h / cm_type.h in this TU.
+static const char *const AV_sema_main[] = {
+    CM_CC, CM_CSTD, CM_CWARN_0, CM_CWARN_1, CM_CWARN_2,
+    "-Isrc/support", "-Isrc/diag", "-Isrc/cpp", "-Isrc/parse",
+    "-Isrc/sema", "-Isrc/codegen",
+    "-c", "src/sema/cmcc_main.c", "-o", "out/cmcc_main.o", nullptr,
+};
+
+// ir objects (M4 CMIR core/builder/printer/verifier): support + diag + ir.
+#define CM_COMPILE_IR_ARGV(name, src, obj)                                    \
+    static const char *const name[] = {                                       \
+        CM_CC, CM_CSTD, CM_CWARN_0, CM_CWARN_1, CM_CWARN_2,                    \
+        "-Isrc/support", "-Isrc/diag", "-Isrc/ir",                            \
+        "-c", (src), "-o", (obj), nullptr,                                    \
+    }
+CM_COMPILE_IR_ARGV(AV_ir_ir,      "src/ir/cm_ir.c",         "out/cm_ir.o");
+CM_COMPILE_IR_ARGV(AV_ir_builder, "src/ir/cm_irbuilder.c",  "out/cm_irbuilder.o");
+CM_COMPILE_IR_ARGV(AV_ir_print,   "src/ir/cm_irprint.c",    "out/cm_irprint.o");
+CM_COMPILE_IR_ARGV(AV_ir_verify,  "src/ir/cm_irverify.c",   "out/cm_irverify.o");
+
+// codegen backend objects (M4): target-neutral MIR + generic regalloc + the
+// x86-64 SysV backend. Include surface is support + diag + ir + codegen; these
+// TUs do NOT depend on the C frontend (they consume CMIR only).
+#define CM_COMPILE_CG_ARGV(name, src, obj)                                    \
+    static const char *const name[] = {                                       \
+        CM_CC, CM_CSTD, CM_CWARN_0, CM_CWARN_1, CM_CWARN_2,                    \
+        "-Isrc/support", "-Isrc/diag", "-Isrc/ir", "-Isrc/codegen",           \
+        "-c", (src), "-o", (obj), nullptr,                                    \
+    }
+CM_COMPILE_CG_ARGV(AV_cg_target,   "src/codegen/cm_target.c",   "out/cm_target.o");
+CM_COMPILE_CG_ARGV(AV_cg_mir,      "src/codegen/cm_mir.c",      "out/cm_mir.o");
+CM_COMPILE_CG_ARGV(AV_cg_regalloc, "src/codegen/cm_regalloc.c", "out/cm_regalloc.o");
+CM_COMPILE_CG_ARGV(AV_cg_x86_isel, "src/codegen/cm_x86_isel.c", "out/cm_x86_isel.o");
+CM_COMPILE_CG_ARGV(AV_cg_x86_emit, "src/codegen/cm_x86_emit.c", "out/cm_x86_emit.o");
+CM_COMPILE_CG_ARGV(AV_cg_arm64_isel, "src/codegen/cm_arm64_isel.c", "out/cm_arm64_isel.o");
+CM_COMPILE_CG_ARGV(AV_cg_arm64_emit, "src/codegen/cm_arm64_emit.c", "out/cm_arm64_emit.o");
+
+// codegen lowering (M4): needs the full frontend + ir + codegen include surface
+// (it is the one TU that bridges the frontend type model and the CMIR model).
+static const char *const AV_cg_lower[] = {
+    CM_CC, CM_CSTD, CM_CWARN_0, CM_CWARN_1, CM_CWARN_2,
+    "-Isrc/support", "-Isrc/diag", "-Isrc/cpp", "-Isrc/parse", "-Isrc/sema",
+    "-Isrc/ir", "-Isrc/codegen",
+    "-c", "src/codegen/cm_lower.c", "-o", "out/cm_lower.o", nullptr,
+};
+
+// cm_compile.c: the backend half of cmcc (lower -> verify -> -S / dump-cmir).
+// Same bridge include surface as cm_lower (it includes cm_lower.h first).
+static const char *const AV_cg_compile[] = {
+    CM_CC, CM_CSTD, CM_CWARN_0, CM_CWARN_1, CM_CWARN_2,
+    "-Isrc/support", "-Isrc/diag", "-Isrc/cpp", "-Isrc/parse", "-Isrc/sema",
+    "-Isrc/ir", "-Isrc/codegen",
+    "-c", "src/codegen/cm_compile.c", "-o", "out/cm_compile.o", nullptr,
+};
 
 // cm_sema.c is compiled with the per-area "real hook present" gates so each
 // matching stub is dropped (the real definitions live in the area objects):
@@ -631,6 +754,24 @@ static const cm_step cm_graph[] = {
     { "sema/cm_sema_const",    SEMA_const_in,  SEMA_const_out,  AV_sema_const,  0 },
     { "sema/cm_sema_init",     SEMA_init_in,   SEMA_init_out,   AV_sema_init,   0 },
     { "sema/cmcc_main",        SEMA_main_in,   SEMA_main_out,   AV_sema_main,   0 },
+    // --- ir (M4 CMIR) compiles ---
+    { "ir/cm_ir",          IR_ir_in,       IR_ir_out,       AV_ir_ir,      0 },
+    { "ir/cm_irbuilder",   IR_builder_in,  IR_builder_out,  AV_ir_builder, 0 },
+    { "ir/cm_irprint",     IR_print_in,    IR_print_out,    AV_ir_print,   0 },
+    { "ir/cm_irverify",    IR_verify_in,   IR_verify_out,   AV_ir_verify,  0 },
+    // --- codegen lowering (M4) compile ---
+    { "codegen/cm_lower",  CG_lower_in,    CG_lower_out,    AV_cg_lower,   0 },
+    // --- codegen backend (M4): shared MIR/regalloc + x86-64 SysV ---
+    { "codegen/cm_target",   CG_target_in,   CG_target_out,   AV_cg_target,   0 },
+    { "codegen/cm_mir",      CG_mir_in,      CG_mir_out,      AV_cg_mir,      0 },
+    { "codegen/cm_regalloc", CG_regalloc_in, CG_regalloc_out, AV_cg_regalloc, 0 },
+    { "codegen/cm_x86_isel", CG_x86_isel_in, CG_x86_isel_out, AV_cg_x86_isel, 0 },
+    { "codegen/cm_x86_emit", CG_x86_emit_in, CG_x86_emit_out, AV_cg_x86_emit, 0 },
+    // --- codegen backend (M4): arm64 AAPCS ---
+    { "codegen/cm_arm64_isel", CG_arm64_isel_in, CG_arm64_isel_out, AV_cg_arm64_isel, 0 },
+    { "codegen/cm_arm64_emit", CG_arm64_emit_in, CG_arm64_emit_out, AV_cg_arm64_emit, 0 },
+    // --- codegen integration (M4): lower+verify+backend driver glue ---
+    { "codegen/cm_compile",  CG_compile_in,  CG_compile_out,  AV_cg_compile,  0 },
     // --- cmcpp binary ---
     { "bin/cmcpp",           CMCPP_in,        CMCPP_out,        CMCPP_argv,  0 },
     // --- cmparse binary (M2 front-end) ---
@@ -643,6 +784,7 @@ static const cm_step cm_graph[] = {
     { "test/cpp_torture",    CPPT_in,         CPPT_out,         CPPT_argv,   0 },
     { "test/parse_conformance", PCONF_in,     PCONF_out,        PCONF_argv,  0 },
     { "test/sema_conformance", SCONF_in,      SCONF_out,        SCONF_argv,  0 },
+    { "test/ir_roundtrip",   IRRT_in,         IRRT_out,         IRRT_argv,   0 },
     // --- phony aggregates ---
     { "parse",               PARSE_ALL_in,    PHONY_none,       PHONY_none,  CM_STEP_PHONY },
     { "test",                TEST_in,         PHONY_none,       PHONY_none,  CM_STEP_PHONY },
@@ -650,6 +792,7 @@ static const cm_step cm_graph[] = {
     { "cpp-torture",         CPPT_RUN_in,     PHONY_none,       CPPT_RUN_argv, CM_STEP_ALWAYS },
     { "parse-conformance",   PCONF_RUN_in,    PHONY_none,       PCONF_RUN_argv, CM_STEP_ALWAYS },
     { "sema-conformance",    SCONF_RUN_in,    PHONY_none,       SCONF_RUN_argv, CM_STEP_ALWAYS },
+    { "codegen-conformance", CGCONF_RUN_in,   PHONY_none,       CGCONF_RUN_argv, CM_STEP_ALWAYS },
 };
 static constexpr size_t CM_GRAPH_N = sizeof cm_graph / sizeof cm_graph[0];
 

@@ -25,6 +25,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 #include "cm_status.h"
 #include "cm_arena.h"
@@ -54,6 +56,11 @@
 #include "cm_type.h"
 #include "cm_sema.h"
 
+// Backend seam: opaque-pointer boundary into lower -> verify -> -S / dump-cmir
+// (cm_compile.c). This header pulls NO cm_type, so it is safe alongside
+// cm_sema.h / cm_type.h in this TU.
+#include "cm_compile.h"
+
 // ---------------------------------------------------------------------------
 // pp-token source: replay the cm_ppout buffer one token at a time.
 // ---------------------------------------------------------------------------
@@ -76,27 +83,72 @@ static cm_token tok_from_converter(void *ctx) {
 // ---------------------------------------------------------------------------
 // CLI.
 // ---------------------------------------------------------------------------
+typedef enum {
+    CM_MODE_SYNTAX = 0,   // -fsyntax-only (cpp+parse+sema, diagnose only)
+    CM_MODE_DUMP_AST,     // --dump-ast / --dump-ast=parse-only
+    CM_MODE_DUMP_CMIR,    // --dump-cmir
+    CM_MODE_ASM,          // -S : emit our .s text
+    CM_MODE_OBJECT,       // -c : .s -> .o via scaffolding assembler
+    CM_MODE_EXE,          // default with codegen target: .s -> .o -> static ELF
+} cm_run_mode;
+
 typedef struct {
-    const char *input;
-    const char *output;
-    bool        dump_ast;
-    bool        dump_parse_only;   // --dump-ast=parse-only: skip sema
-    bool        fsyntax_only;
-    bool        show_locs;
+    const char       *input;
+    const char       *output;
+    bool              dump_parse_only;   // --dump-ast=parse-only: skip sema
+    bool              show_locs;
+    cm_run_mode       mode;
+    cm_compile_target target;
+    bool              target_set;
 } cm_opts;
 
 static void usage(FILE *f) {
-    fputs("cmcc — cm C frontend (docs/04 §6 + §8)\n"
+    fputs("cmcc — cm C compiler (docs/04 §6 + §8, docs/12 M4)\n"
           "usage: cmcc [options] file\n"
           "  -fsyntax-only     cpp + parse + SEMA; diagnose only, no output\n"
           "  --dump-ast        run sema, then emit the typed AST (with convs)\n"
           "  --dump-ast=parse-only  emit the parse-only AST (no sema)\n"
           "  --dump-ast-locs   --dump-ast with source-loc annotations\n"
+          "  --dump-cmir       lower to CMIR, verify, print CMIR text\n"
+          "  -S                emit our -S assembly text for the target\n"
+          "  -c                compile to a relocatable object (scaffolding as)\n"
+          "  (default w/ codegen) link a static ELF executable (scaffolding ld)\n"
+          "  -target T-linux   T in {x86_64, aarch64} (default x86_64)\n"
           "  -D NAME[=val] / -U NAME / -I dir / -iquote dir / -isystem dir\n"
           "  -std=<c89|c99|c11|c17|c23|gnu*>\n"
           "  -pedantic / -pedantic-errors\n"
-          "  -o file           write the dump to file (default stdout)\n",
+          "  -o file           write output to file (default stdout for text)\n",
           f);
+}
+
+// ---------------------------------------------------------------------------
+// Scaffolding toolchain glue (docs §Bootstrap): use the host clang as the
+// cross-assembler for our -S text and ld.lld as the static linker, until M6's
+// integrated object emitter + ELF writer land. Tool names are overridable via
+// env so CI / the build can point at a specific toolchain.
+// ---------------------------------------------------------------------------
+static const char *env_or(const char *name, const char *dflt) {
+    const char *v = getenv(name);
+    return (v && v[0]) ? v : dflt;
+}
+
+static const char *cc_target_flag(cm_compile_target t) {
+    return t == CM_COMPILE_AARCH64_LINUX ? "aarch64-linux-gnu"
+                                         : "x86_64-linux-gnu";
+}
+
+// Run a command (already a full shell command string). Returns its exit status,
+// or -1 if it could not be launched. Diagnostic on failure goes to stderr (this
+// is build glue, not compiler output, so plain stderr is acceptable here).
+static int run_shell(const char *cmd) {
+    int rc = system(cmd);
+    if (rc == -1) return -1;
+#if defined(WIFEXITED)
+    if (WIFEXITED(rc)) return WEXITSTATUS(rc);
+    return 1;
+#else
+    return rc;
+#endif
 }
 
 static const char *std_label(const cm_langopts *lo) {
@@ -116,7 +168,8 @@ int main(int argc, char **argv) {
     cm_interner *in = cm_interner_create(arena);
 
     cm_langopts lo = cm_langopts_default();
-    cm_opts opts = { .fsyntax_only = false, .dump_ast = false };
+    cm_opts opts = { .mode = CM_MODE_SYNTAX, .target = CM_COMPILE_X86_64_LINUX };
+    bool mode_explicit = false;
 
     cm_vec defines;  cm_vec_init(&defines, sizeof(char *), arena);
     cm_vec undefs;   cm_vec_init(&undefs, sizeof(char *), arena);
@@ -125,10 +178,29 @@ int main(int argc, char **argv) {
 
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
-        if (strcmp(a, "--dump-ast") == 0) { opts.dump_ast = true; opts.fsyntax_only = false; }
-        else if (strcmp(a, "--dump-ast=parse-only") == 0) { opts.dump_ast = true; opts.dump_parse_only = true; opts.fsyntax_only = false; }
-        else if (strcmp(a, "--dump-ast-locs") == 0) { opts.dump_ast = true; opts.show_locs = true; opts.fsyntax_only = false; }
-        else if (strcmp(a, "-fsyntax-only") == 0) { opts.fsyntax_only = true; opts.dump_ast = false; }
+        if (strcmp(a, "--dump-ast") == 0) { opts.mode = CM_MODE_DUMP_AST; mode_explicit = true; }
+        else if (strcmp(a, "--dump-ast=parse-only") == 0) { opts.mode = CM_MODE_DUMP_AST; opts.dump_parse_only = true; mode_explicit = true; }
+        else if (strcmp(a, "--dump-ast-locs") == 0) { opts.mode = CM_MODE_DUMP_AST; opts.show_locs = true; mode_explicit = true; }
+        else if (strcmp(a, "--dump-cmir") == 0) { opts.mode = CM_MODE_DUMP_CMIR; mode_explicit = true; }
+        else if (strcmp(a, "-S") == 0) { opts.mode = CM_MODE_ASM; mode_explicit = true; }
+        else if (strcmp(a, "-c") == 0) { opts.mode = CM_MODE_OBJECT; mode_explicit = true; }
+        else if (strcmp(a, "-fsyntax-only") == 0) { opts.mode = CM_MODE_SYNTAX; mode_explicit = true; }
+        else if (strcmp(a, "-target") == 0 && i + 1 < argc) {
+            const char *t = argv[++i];
+            if (strncmp(t, "x86_64", 6) == 0) opts.target = CM_COMPILE_X86_64_LINUX;
+            else if (strncmp(t, "aarch64", 7) == 0 || strncmp(t, "arm64", 5) == 0)
+                opts.target = CM_COMPILE_AARCH64_LINUX;
+            else { fprintf(stderr, "cmcc: unknown -target '%s'\n", t); return 2; }
+            opts.target_set = true;
+        }
+        else if (strncmp(a, "-target=", 8) == 0) {
+            const char *t = a + 8;
+            if (strncmp(t, "x86_64", 6) == 0) opts.target = CM_COMPILE_X86_64_LINUX;
+            else if (strncmp(t, "aarch64", 7) == 0 || strncmp(t, "arm64", 5) == 0)
+                opts.target = CM_COMPILE_AARCH64_LINUX;
+            else { fprintf(stderr, "cmcc: unknown -target '%s'\n", t); return 2; }
+            opts.target_set = true;
+        }
         else if (strcmp(a, "-pedantic") == 0) { lo.pedantic = true; }
         else if (strcmp(a, "-pedantic-errors") == 0) { lo.pedantic = true; lo.pedantic_errors = true; }
         else if (strcmp(a, "-o") == 0 && i + 1 < argc) { opts.output = argv[++i]; }
@@ -161,8 +233,9 @@ int main(int argc, char **argv) {
         else { opts.input = a; }
     }
 
-    // Default mode when nothing requested: -fsyntax-only.
-    if (!opts.dump_ast && !opts.fsyntax_only) opts.fsyntax_only = true;
+    // Default mode: if a -target was given but no explicit stage, build an exe.
+    // Otherwise (pure frontend invocation) keep -fsyntax-only.
+    if (!mode_explicit) opts.mode = opts.target_set ? CM_MODE_EXE : CM_MODE_SYNTAX;
 
     if (!opts.input) { fprintf(stderr, "cmcc: no input file\n"); usage(stderr); return 2; }
     if (lo.std == CM_STD_C89 && !lo.gnu) lo.digraphs = false;
@@ -226,11 +299,15 @@ int main(int argc, char **argv) {
 
     // SEMA pass (unless parse-only dump). Reuse the parser's cm_type_ctx so the
     // canonical-type interning is shared between parse and sema.
-    bool run_sema = !(opts.dump_ast && opts.dump_parse_only);
+    cm_ast_ctx *ast_ctx = cm_parser_ast_ctx(p);
+    bool run_sema = !(opts.mode == CM_MODE_DUMP_AST && opts.dump_parse_only);
     if (run_sema && tu && pstat == CM_OK) {
-        cm_type_ctx *types = cm_ast_ctx_types(cm_parser_ast_ctx(p));
+        cm_type_ctx *types = cm_ast_ctx_types(ast_ctx);
+        cm_target_id sema_tid = (opts.target == CM_COMPILE_AARCH64_LINUX)
+                                    ? CM_TARGET_ARM64_LINUX
+                                    : CM_TARGET_X86_64_LINUX;
         cm_target_layout tgt;
-        if (!cm_target_layout_init(&tgt, cm_target_default())) {
+        if (!cm_target_layout_init(&tgt, sema_tid)) {
             fprintf(stderr, "cmcc: cannot init target layout\n"); return 1;
         }
         cm_sema *sema = nullptr;
@@ -243,10 +320,16 @@ int main(int argc, char **argv) {
 
     cm_diag_engine_flush(&eng);
 
-    if (opts.dump_ast) {
+    bool frontend_failed = d.had_error || pstat != CM_OK ||
+                           cm_diag_error_count(&eng) > 0 || cm_diag_has_fatal(&eng);
+
+    // ----- AST dump mode (frontend-only output) -----------------------------
+    if (opts.mode == CM_MODE_DUMP_AST) {
         cm_bytes outbuf; cm_bytes_init(&outbuf, arena);
         cm_ast_dump_opts dopts = { .show_locs = opts.show_locs };
-        cm_ast_dump(&outbuf, tu, in, std_label(&d.lo), "x86_64-linux", &dopts);
+        const char *tgt_label = (opts.target == CM_COMPILE_AARCH64_LINUX)
+                                    ? "aarch64-linux" : "x86_64-linux";
+        cm_ast_dump(&outbuf, tu, in, std_label(&d.lo), tgt_label, &dopts);
         if (opts.output) {
             if (cm_write_file_atomic(opts.output, outbuf.data, outbuf.len) != CM_OK) {
                 fprintf(stderr, "cmcc: cannot write '%s'\n", opts.output);
@@ -255,9 +338,101 @@ int main(int argc, char **argv) {
         } else {
             fwrite(outbuf.data, 1, outbuf.len, stdout);
         }
+        return frontend_failed ? 1 : 0;
     }
 
-    bool failed = d.had_error || pstat != CM_OK ||
-                  cm_diag_error_count(&eng) > 0 || cm_diag_has_fatal(&eng);
-    return failed ? 1 : 0;
+    if (opts.mode == CM_MODE_SYNTAX)
+        return frontend_failed ? 1 : 0;
+
+    // ----- Codegen modes: require a clean frontend --------------------------
+    if (frontend_failed) return 1;
+    if (!tu) { fprintf(stderr, "cmcc: no translation unit\n"); return 1; }
+
+    cm_compile_stage stage = (opts.mode == CM_MODE_DUMP_CMIR)
+                                 ? CM_STAGE_DUMP_CMIR : CM_STAGE_ASM;
+    cm_compile_opts copts = { .target = opts.target, .stage = stage,
+                              .verify_full = true };
+    cm_bytes cgbuf; cm_bytes_init(&cgbuf, arena);
+    cm_status cst = cm_compile_tu(arena, ast_ctx, in, tu, &copts, &cgbuf, &eng);
+    cm_diag_engine_flush(&eng);
+    if (cst != CM_OK) {
+        fprintf(stderr, "cmcc: codegen failed (%s)\n",
+                cst == CM_ERR_VERIFY ? "IR verification" : "lowering");
+        return 1;
+    }
+
+    // --dump-cmir / -S : write the text and stop.
+    if (opts.mode == CM_MODE_DUMP_CMIR || opts.mode == CM_MODE_ASM) {
+        if (opts.output) {
+            if (cm_write_file_atomic(opts.output, cgbuf.data, cgbuf.len) != CM_OK) {
+                fprintf(stderr, "cmcc: cannot write '%s'\n", opts.output);
+                return 1;
+            }
+        } else {
+            fwrite(cgbuf.data, 1, cgbuf.len, stdout);
+        }
+        return 0;
+    }
+
+    // ----- -c / executable: invoke the scaffolding assembler/linker ---------
+    // Write our .s to a temp, then drive clang (as) and ld.lld.
+    const char *tgtflag = cc_target_flag(opts.target);
+    const char *clang   = env_or("CM_CC", "clang");
+    const char *lld     = env_or("CM_LD", "ld.lld");
+
+    char s_path[] = "/tmp/cmccXXXXXX.s";
+    int sfd = mkstemps(s_path, 2);
+    if (sfd < 0) { fprintf(stderr, "cmcc: cannot make temp .s\n"); return 1; }
+    if (cm_write_file_atomic(s_path, cgbuf.data, cgbuf.len) != CM_OK) {
+        close(sfd); fprintf(stderr, "cmcc: cannot write temp .s\n"); return 1;
+    }
+    close(sfd);
+
+    // Object path: -o if given (for -c), else a temp.
+    char o_tmp[] = "/tmp/cmccXXXXXX.o";
+    const char *o_path;
+    if (opts.mode == CM_MODE_OBJECT && opts.output) {
+        o_path = opts.output;
+    } else {
+        int ofd = mkstemps(o_tmp, 2);
+        if (ofd < 0) { fprintf(stderr, "cmcc: cannot make temp .o\n"); return 1; }
+        close(ofd);
+        o_path = o_tmp;
+    }
+
+    // Assemble: clang -target T -c our.s -o our.o
+    {
+        char cmd[2048];
+        snprintf(cmd, sizeof cmd, "%s -target %s -c '%s' -o '%s'",
+                 clang, tgtflag, s_path, o_path);
+        int rc = run_shell(cmd);
+        if (rc != 0) { fprintf(stderr, "cmcc: assembler failed (%d)\n", rc); return 1; }
+    }
+
+    if (opts.mode == CM_MODE_OBJECT) return 0;
+
+    // Executable: assemble crt0 then link static.
+    const char *rtdir = env_or("CM_RT_DIR", "src/rt");
+    const char *crt0_s = (opts.target == CM_COMPILE_AARCH64_LINUX)
+                             ? "crt0_aarch64.s" : "crt0_x86_64.s";
+    char crt0_o[] = "/tmp/cmccrt0XXXXXX.o";
+    int cfd = mkstemps(crt0_o, 2);
+    if (cfd < 0) { fprintf(stderr, "cmcc: cannot make temp crt0.o\n"); return 1; }
+    close(cfd);
+    {
+        char cmd[2048];
+        snprintf(cmd, sizeof cmd, "%s -target %s -c '%s/%s' -o '%s'",
+                 clang, tgtflag, rtdir, crt0_s, crt0_o);
+        int rc = run_shell(cmd);
+        if (rc != 0) { fprintf(stderr, "cmcc: crt0 assemble failed (%d)\n", rc); return 1; }
+    }
+    {
+        const char *exe = opts.output ? opts.output : "a.out";
+        char cmd[2048];
+        snprintf(cmd, sizeof cmd, "%s -static -o '%s' '%s' '%s'",
+                 lld, exe, crt0_o, o_path);
+        int rc = run_shell(cmd);
+        if (rc != 0) { fprintf(stderr, "cmcc: link failed (%d)\n", rc); return 1; }
+    }
+    return 0;
 }

@@ -1,0 +1,1234 @@
+// cm_lower.c — AST -> CMIR lowering implementation (docs/05; docs/12 M4 gate).
+//
+// See cm_lower.h for the contract. -O0, naive-but-correct: every param/local is
+// an entry-block `alloca`; reads load, writes store. No UB weaponization at -O0
+// (docs/13). Frontend cm_type -> CMIR cm_type via the target layout; signedness
+// for div/rem/shr/icmp and integer casts via cm_type_int_is_signed. Diagnostics
+// for out-of-slice constructs are clean `not yet lowered: X` hard errors; never a
+// crash, never silent wrong code.
+
+#include "cm_lower.h"
+
+#include <string.h>
+
+#include "cm_panic.h"
+#include "cm_irbuilder.h"
+
+// Local diag ids (codegen/lowering range). The diag engine treats diag_id as an
+// opaque stable key; we only need distinct values within this TU.
+enum {
+    CM_DIAG_LOWER          = 7000,
+    CM_DIAG_LOWER_WGROUP_NONE = 0,
+};
+
+// ===========================================================================
+// Lowering context.
+// ===========================================================================
+
+// A name binding active in the current scope: a local/param object lives in an
+// alloca slot. `slot` is the alloca pointer value; `obj_ty` is the CMIR type of
+// the stored object (so loads/stores know their access type + alignment).
+typedef struct {
+    cm_strid       name;
+    const cm_value *slot;     // CM_VAL_INST result of an alloca
+    const cm_type *obj_ty;    // CMIR object type held in the slot
+    uint32_t       align;
+} cm_lower_binding;
+
+typedef struct {
+    cm_arena               *arena;
+    cm_type_ctx            *types;
+    cm_interner            *in;
+    const cm_target_layout *target;
+    cm_diag_engine         *diag;
+    cm_module              *module;
+
+    // Per-function builder + state.
+    cm_func    *func;
+    cm_builder *b;
+    cm_block   *entry;        // entry block (where allocas accumulate)
+
+    // Scoped name table (flat stack with scope marks). Bindings are appended on
+    // declaration; a scope pop truncates back to its saved length.
+    cm_lower_binding *binds;
+    uint32_t          nbinds, cap_binds;
+
+    // Loop targets for break/continue (M4: not yet exercised, but kept so the
+    // loop lowering is structurally complete and break/continue are reachable).
+    cm_block *break_target;
+    cm_block *continue_target;
+
+    bool had_error;
+} cm_lower_ctx;
+
+// ---------------------------------------------------------------------------
+// Diagnostics.
+// ---------------------------------------------------------------------------
+static void lower_errf(cm_lower_ctx *c, cm_ast_node *at, const char *what) {
+    c->had_error = true;
+    if (!c->diag) return;
+    cm_range r = at ? at->range : (cm_range){ 0 };
+    // Compose "not yet lowered: <what>" into an arena buffer so the message is a
+    // stable, owned view for the engine.
+    const char *prefix = "not yet lowered: ";
+    size_t pl = strlen(prefix), wl = what ? strlen(what) : 0;
+    char *msg = cm_arena_alloc(c->arena, pl + wl + 1, 1);
+    memcpy(msg, prefix, pl);
+    if (wl) memcpy(msg + pl, what, wl);
+    msg[pl + wl] = '\0';
+    cm_strview m = { .ptr = msg, .len = pl + wl };
+    cm_diag_builder db = cm_diag_engine_begin(c->diag, CM_SEV_ERROR,
+                                              CM_DIAG_LOWER,
+                                              CM_DIAG_LOWER_WGROUP_NONE, false,
+                                              r.begin, m);
+    cm_diag_span_primary(&db, r, CM_SV(""));
+    (void)cm_diag_engine_emit(c->diag, &db);
+}
+
+// ---------------------------------------------------------------------------
+// Name + value helpers.
+// ---------------------------------------------------------------------------
+
+// Resolve a cm_strid to a NUL-terminated arena copy (so the module's strdup gets
+// a clean C string). Returns "" for CM_STRID_NONE.
+static const char *cm_lower_strid(cm_lower_ctx *c, cm_strid id, size_t *len_out) {
+    size_t l = 0;
+    const char *s = (id != CM_STRID_NONE)
+        ? cm_intern_str(c->in, id, &l) : nullptr;
+    if (!s) { if (len_out) *len_out = 0; return ""; }
+    char *copy = cm_arena_alloc(c->arena, l + 1, 1);
+    memcpy(copy, s, l);
+    copy[l] = '\0';
+    if (len_out) *len_out = l;
+    return copy;
+}
+
+// A callee value referencing a function `f`: a CM_VAL_GLOBAL pointer carrying a
+// cm_global stub named after the function (mirrors the IR text round-trip path).
+static const cm_value *cm_func_ref(cm_lower_ctx *c, cm_func *f) {
+    cm_global *stub = cm_arena_alloc(c->arena, sizeof *stub, alignof(cm_global));
+    *stub = (cm_global){ .module = c->module, .name = f->name, .type = f->type,
+                         .linkage = f->linkage };
+    return cm_global_ref(c->module, stub);
+}
+
+// Build a cm_apfloat for a host double constant in `fmt`. The value is a data
+// constant (never fed to host printf), so a bit-faithful binary64 carrier with a
+// coarse classification is sufficient and deterministic.
+static cm_apfloat cm_apfloat_from_double(cm_lower_ctx *c, double d,
+                                         cm_apfloat_format fmt) {
+    (void)c;
+    uint64_t bits;
+    memcpy(&bits, &d, sizeof bits);
+    bool neg = (bits >> 63) != 0;
+    uint64_t exp = (bits >> 52) & 0x7ffu;
+    uint64_t man = bits & 0xfffffffffffffu;
+    cm_fp_class cls;
+    if (exp == 0)          cls = man ? CM_FP_SUBNORMAL : CM_FP_ZERO;
+    else if (exp == 0x7ff) cls = man ? CM_FP_NAN : CM_FP_INF;
+    else                   cls = CM_FP_NORMAL;
+    return (cm_apfloat){ .format = fmt, .is_neg = neg, .cls = cls,
+                         .bits64 = bits };
+}
+
+// Forward decl: floating '%' is not valid C; report cleanly if it appears.
+static const cm_value *cm_build_frem_unsupported(cm_lower_ctx *c, cm_ast_node *e);
+
+// ---------------------------------------------------------------------------
+// Scoped binding table.
+// ---------------------------------------------------------------------------
+static void binds_push(cm_lower_ctx *c, cm_strid name, const cm_value *slot,
+                       const cm_type *obj_ty, uint32_t align) {
+    if (c->nbinds == c->cap_binds) {
+        uint32_t ncap = c->cap_binds ? c->cap_binds * 2u : 16u;
+        cm_lower_binding *nb = cm_arena_alloc(c->arena,
+                                              (size_t)ncap * sizeof *nb,
+                                              alignof(cm_lower_binding));
+        if (c->nbinds) memcpy(nb, c->binds, (size_t)c->nbinds * sizeof *nb);
+        c->binds = nb;
+        c->cap_binds = ncap;
+    }
+    c->binds[c->nbinds++] = (cm_lower_binding){ name, slot, obj_ty, align };
+}
+
+// Innermost-first lookup (a shadowing local wins over an outer one).
+static const cm_lower_binding *binds_find(cm_lower_ctx *c, cm_strid name) {
+    for (uint32_t i = c->nbinds; i-- > 0;) {
+        if (c->binds[i].name == name) return &c->binds[i];
+    }
+    return nullptr;
+}
+
+// ===========================================================================
+// Type mapping: frontend cm_type -> CMIR cm_type.
+// ===========================================================================
+
+// Object size of a frontend type in bytes (best-effort from the layout view).
+// Falls back to the cached t->size when set. Returns 0 if unknown.
+static uint32_t fe_size_of(cm_lower_ctx *c, cm_fe_type *t) {
+    cm_fe_type *d = cm_type_canonical(c->types, t);
+    if (!d) return 0;
+    if (d->kind == CM_TYPE_POINTER || d->kind == CM_TYPE_NULLPTR_T)
+        return c->target->pointer_size;
+    if (d->kind < CM_TYPE__BUILTIN_COUNT && c->target->size_of[d->kind])
+        return c->target->size_of[d->kind];
+    if (d->size != CM_SIZE_UNKNOWN) return d->size;
+    return 0;
+}
+
+static uint32_t fe_align_of(cm_lower_ctx *c, cm_fe_type *t) {
+    cm_fe_type *d = cm_type_canonical(c->types, t);
+    if (!d) return 1;
+    if (d->kind == CM_TYPE_POINTER || d->kind == CM_TYPE_NULLPTR_T)
+        return c->target->pointer_align;
+    if (d->kind < CM_TYPE__BUILTIN_COUNT && c->target->align_of[d->kind])
+        return c->target->align_of[d->kind];
+    if (d->align) return d->align;
+    return 1;
+}
+
+static bool fe_is_signed(cm_lower_ctx *c, cm_fe_type *t) {
+    return cm_type_int_is_signed(c->types, c->target, t);
+}
+
+// Pick the CMIR floating kind for a frontend floating type, honoring the target's
+// long-double format (x87-80 on x86, binary128 on arm64).
+static cm_fpkind fp_kind_for(cm_lower_ctx *c, cm_fe_type *d) {
+    switch (d->kind) {
+        case CM_TYPE_FLOAT:  return CM_FP_F32;
+        case CM_TYPE_DOUBLE: return CM_FP_F64;
+        case CM_TYPE_LDOUBLE:
+            return c->target->id == CM_TARGET_X86_64_LINUX ? CM_FP_F80
+                                                           : CM_FP_F128;
+        default:             return CM_FP_F64;
+    }
+}
+
+// Map a frontend type to a CMIR type. Returns null (and diagnoses) for shapes
+// outside the M4 slice. `node` is for diagnostics only.
+static const cm_type *map_type(cm_lower_ctx *c, cm_fe_type *t, cm_ast_node *node) {
+    cm_module *m = c->module;
+    cm_fe_type *d = cm_type_canonical(c->types, t);
+    if (!d) { lower_errf(c, node, "type (unresolved)"); return nullptr; }
+
+    switch (d->kind) {
+        case CM_TYPE_VOID:
+            return cm_ty_void(m);
+        case CM_TYPE_BOOL:
+            return cm_ty_int(m, 1);
+        case CM_TYPE_CHAR: case CM_TYPE_SCHAR: case CM_TYPE_UCHAR:
+        case CM_TYPE_SHORT: case CM_TYPE_USHORT:
+        case CM_TYPE_INT: case CM_TYPE_UINT:
+        case CM_TYPE_LONG: case CM_TYPE_ULONG:
+        case CM_TYPE_LLONG: case CM_TYPE_ULLONG:
+        case CM_TYPE_INT128: case CM_TYPE_UINT128: {
+            uint32_t sz = fe_size_of(c, d);
+            if (!sz) { lower_errf(c, node, "integer type (unsized)"); return nullptr; }
+            return cm_ty_int(m, sz * 8u);
+        }
+        case CM_TYPE_BITINT: {
+            uint32_t w = d->u.bitint.width;
+            if (!w) { lower_errf(c, node, "_BitInt(0)"); return nullptr; }
+            return cm_ty_int(m, w);
+        }
+        case CM_TYPE_ENUM: {
+            // Lower as the underlying integer (sema fixes the width); default int.
+            uint32_t sz = fe_size_of(c, d);
+            return cm_ty_int(m, (sz ? sz : 4u) * 8u);
+        }
+        case CM_TYPE_FLOAT: case CM_TYPE_DOUBLE: case CM_TYPE_LDOUBLE:
+            return cm_ty_float(m, fp_kind_for(c, d));
+        case CM_TYPE_POINTER: case CM_TYPE_NULLPTR_T:
+            return cm_ty_ptr(m, 0);
+        case CM_TYPE_ARRAY: {
+            const cm_type *elt = map_type(c, d->u.array.elem, node);
+            if (!elt) return nullptr;
+            uint64_t n = 0;
+            if (d->size != CM_SIZE_UNKNOWN) {
+                uint32_t esz = fe_size_of(c, d->u.array.elem);
+                if (esz) n = d->size / esz;
+            }
+            return cm_ty_array(m, elt, n);
+        }
+        case CM_TYPE_FUNCTION: {
+            const cm_type *ret = map_type(c, d->u.func.ret, node);
+            if (!ret) return nullptr;
+            uint32_t np = d->u.func.param_count;
+            const cm_type **ps = np
+                ? cm_arena_alloc(c->arena, (size_t)np * sizeof *ps,
+                                 alignof(const cm_type *))
+                : nullptr;
+            for (uint32_t i = 0; i < np; i++) {
+                const cm_type *pt = map_type(c, d->u.func.params[i].type, node);
+                if (!pt) return nullptr;
+                ps[i] = pt;
+            }
+            return cm_ty_func(m, ret, ps, np, d->u.func.variadic);
+        }
+        case CM_TYPE_STRUCT: case CM_TYPE_UNION:
+            lower_errf(c, node, "aggregate (struct/union) type");
+            return nullptr;
+        default:
+            lower_errf(c, node, "type");
+            return nullptr;
+    }
+}
+
+// ===========================================================================
+// Constant helpers.
+// ===========================================================================
+static const cm_value *const_int_node(cm_lower_ctx *c, cm_ast_node *n,
+                                      const cm_type *iN) {
+    // sema decoded the integer value into n->u.lit.v.u64 (form != FLOAT).
+    return cm_const_int_u64(c->module, iN, n->u.lit.v.u64);
+}
+
+// Build an integer zero of CMIR type iN (for boolean-result widening etc.).
+static const cm_value *const_zero(cm_lower_ctx *c, const cm_type *iN) {
+    return cm_const_int_u64(c->module, iN, 0);
+}
+
+// ===========================================================================
+// Expression lowering. Two modes:
+//   lower_rvalue  -> the loaded/computed VALUE of an expression.
+//   lower_lvalue  -> the ADDRESS (a pointer cm_value) of an lvalue expression.
+// ===========================================================================
+static const cm_value *lower_rvalue(cm_lower_ctx *c, cm_ast_node *e);
+static const cm_value *lower_lvalue(cm_lower_ctx *c, cm_ast_node *e,
+                                    const cm_type **out_obj_ty,
+                                    uint32_t *out_align);
+
+// Get the CMIR type of an expression node from its (sema-filled) frontend type.
+static const cm_type *expr_cmty(cm_lower_ctx *c, cm_ast_node *e) {
+    if (!e || !e->type) { lower_errf(c, e, "expression (untyped)"); return nullptr; }
+    return map_type(c, e->type, e);
+}
+
+// True if the (canonical) frontend type of `e` is a floating type.
+static bool expr_is_float(cm_lower_ctx *c, cm_ast_node *e) {
+    if (!e || !e->type) return false;
+    cm_fe_type *d = cm_type_canonical(c->types, e->type);
+    return d && cm_type_is_floating(d);
+}
+static bool expr_is_signed(cm_lower_ctx *c, cm_ast_node *e) {
+    return e && e->type && fe_is_signed(c, e->type);
+}
+
+// Map an AST comparison op + signedness to an icmp predicate.
+static bool icmp_pred_for(cm_tokkind op, bool is_signed, cm_icmp_pred *out) {
+    switch (op) {
+        case CM_TOK_EQEQ: *out = CM_ICMP_EQ; return true;
+        case CM_TOK_NE:   *out = CM_ICMP_NE; return true;
+        case CM_TOK_LT:   *out = is_signed ? CM_ICMP_SLT : CM_ICMP_ULT; return true;
+        case CM_TOK_GT:   *out = is_signed ? CM_ICMP_SGT : CM_ICMP_UGT; return true;
+        case CM_TOK_LE:   *out = is_signed ? CM_ICMP_SLE : CM_ICMP_ULE; return true;
+        case CM_TOK_GE:   *out = is_signed ? CM_ICMP_SGE : CM_ICMP_UGE; return true;
+        default: return false;
+    }
+}
+static bool fcmp_pred_for(cm_tokkind op, cm_fcmp_pred *out) {
+    // Ordered predicates (C: comparisons are quiet, false-on-unordered for </>/==).
+    switch (op) {
+        case CM_TOK_EQEQ: *out = CM_FCMP_OEQ; return true;
+        case CM_TOK_NE:   *out = CM_FCMP_UNE; return true;
+        case CM_TOK_LT:   *out = CM_FCMP_OLT; return true;
+        case CM_TOK_GT:   *out = CM_FCMP_OGT; return true;
+        case CM_TOK_LE:   *out = CM_FCMP_OLE; return true;
+        case CM_TOK_GE:   *out = CM_FCMP_OGE; return true;
+        default: return false;
+    }
+}
+
+static cm_ast_node *kid(cm_ast_node *n, uint32_t i) {
+    return (n && i < n->kid_count) ? n->kids[i] : nullptr;
+}
+
+// Apply a plain arithmetic/bitwise/shift binary op to two already-lowered
+// values. `op` is the BASE operator token (CM_TOK_PLUS, ..., CM_TOK_RSHIFT);
+// `flt`/`sgn` select fp vs int and signed vs unsigned. Returns null (and emits a
+// diagnostic via `e`) for an unsupported operator. Comparisons are NOT handled
+// here (they need result-type widening); see lower_binary.
+static const cm_value *apply_arith(cm_lower_ctx *c, cm_ast_node *e,
+                                   cm_tokkind op, const cm_value *l,
+                                   const cm_value *r, bool flt, bool sgn) {
+    switch (op) {
+        case CM_TOK_PLUS:  return flt ? cm_build_fadd(c->b, l, r, 0)
+                                      : cm_build_add(c->b, l, r, 0);
+        case CM_TOK_MINUS: return flt ? cm_build_fsub(c->b, l, r, 0)
+                                      : cm_build_sub(c->b, l, r, 0);
+        case CM_TOK_STAR:  return flt ? cm_build_fmul(c->b, l, r, 0)
+                                      : cm_build_mul(c->b, l, r, 0);
+        case CM_TOK_SLASH:
+            return flt ? cm_build_fdiv(c->b, l, r, 0)
+                       : (sgn ? cm_build_sdiv(c->b, l, r, 0)
+                              : cm_build_udiv(c->b, l, r, 0));
+        case CM_TOK_PERCENT:
+            return flt ? cm_build_frem_unsupported(c, e)
+                       : (sgn ? cm_build_srem(c->b, l, r)
+                              : cm_build_urem(c->b, l, r));
+        case CM_TOK_AMP:    return cm_build_and(c->b, l, r);
+        case CM_TOK_PIPE:   return cm_build_or(c->b, l, r);
+        case CM_TOK_CARET:  return cm_build_xor(c->b, l, r);
+        case CM_TOK_LSHIFT: return cm_build_shl(c->b, l, r, 0);
+        case CM_TOK_RSHIFT: return sgn ? cm_build_ashr(c->b, l, r, 0)
+                                       : cm_build_lshr(c->b, l, r, 0);
+        default:
+            lower_errf(c, e, "binary operator");
+            return nullptr;
+    }
+}
+
+// Map a compound-assignment token (+=, <<=, ...) to its base operator token.
+static bool compound_base_op(cm_tokkind op, cm_tokkind *out) {
+    switch (op) {
+        case CM_TOK_PLUSEQ:    *out = CM_TOK_PLUS;    return true;
+        case CM_TOK_MINUSEQ:   *out = CM_TOK_MINUS;   return true;
+        case CM_TOK_STAREQ:    *out = CM_TOK_STAR;    return true;
+        case CM_TOK_SLASHEQ:   *out = CM_TOK_SLASH;   return true;
+        case CM_TOK_PERCENTEQ: *out = CM_TOK_PERCENT; return true;
+        case CM_TOK_AMPEQ:     *out = CM_TOK_AMP;     return true;
+        case CM_TOK_PIPEEQ:    *out = CM_TOK_PIPE;    return true;
+        case CM_TOK_CARETEQ:   *out = CM_TOK_CARET;   return true;
+        case CM_TOK_LSHIFTEQ:  *out = CM_TOK_LSHIFT;  return true;
+        case CM_TOK_RSHIFTEQ:  *out = CM_TOK_RSHIFT;  return true;
+        default: return false;
+    }
+}
+
+// Lower an arithmetic/bitwise/relational binary op.
+static const cm_value *lower_binary(cm_lower_ctx *c, cm_ast_node *e) {
+    cm_ast_node *lhs = kid(e, 0), *rhs = kid(e, 1);
+    cm_tokkind op = e->u.binop.op;
+
+    // Logical && / || are short-circuiting control flow; handle separately.
+    if (op == CM_TOK_AMPAMP || op == CM_TOK_PIPEPIPE) {
+        lower_errf(c, e, "short-circuit && / ||");
+        return nullptr;
+    }
+
+    bool flt = expr_is_float(c, lhs) || expr_is_float(c, rhs);
+    bool sgn = expr_is_signed(c, lhs);
+
+    const cm_value *l = lower_rvalue(c, lhs);
+    const cm_value *r = lower_rvalue(c, rhs);
+    if (!l || !r) return nullptr;
+
+    switch (op) {
+        case CM_TOK_PLUS: case CM_TOK_MINUS: case CM_TOK_STAR:
+        case CM_TOK_SLASH: case CM_TOK_PERCENT:
+        case CM_TOK_AMP: case CM_TOK_PIPE: case CM_TOK_CARET:
+        case CM_TOK_LSHIFT: case CM_TOK_RSHIFT:
+            return apply_arith(c, e, op, l, r, flt, sgn);
+        case CM_TOK_LT: case CM_TOK_GT: case CM_TOK_LE: case CM_TOK_GE:
+        case CM_TOK_EQEQ: case CM_TOK_NE: {
+            const cm_value *cmp;
+            if (flt) {
+                cm_fcmp_pred p;
+                if (!fcmp_pred_for(op, &p)) { lower_errf(c, e, "fcmp"); return nullptr; }
+                cmp = cm_build_fcmp(c->b, p, l, r);
+            } else {
+                cm_icmp_pred p;
+                bool cs = sgn || expr_is_signed(c, rhs);
+                if (!icmp_pred_for(op, cs, &p)) { lower_errf(c, e, "icmp"); return nullptr; }
+                cmp = cm_build_icmp(c->b, p, l, r);
+            }
+            // icmp/fcmp produce i1; the C result type is `int`. Widen via zext.
+            const cm_type *rt = expr_cmty(c, e);
+            if (!rt) return nullptr;
+            if (rt->kind == CM_TY_INT && rt->u.i.bits > 1)
+                return cm_build_cast(c->b, CM_OP_ZEXT, cmp, rt);
+            return cmp;
+        }
+        default:
+            lower_errf(c, e, "binary operator");
+            return nullptr;
+    }
+}
+
+// frem placeholder: floating '%' is not valid C; report cleanly if it appears.
+static const cm_value *cm_build_frem_unsupported(cm_lower_ctx *c, cm_ast_node *e) {
+    lower_errf(c, e, "floating remainder");
+    return nullptr;
+}
+
+// Lower a cast/implicit-conv from a source value to a destination CMIR type,
+// using the source/destination FRONTEND types for the cast-kind decision.
+// CMIR-only conversion fallback used when the frontend source type is missing
+// (a known sema gap: some explicit-cast operands are left untyped). Classifies
+// purely on the CMIR value type and target CMIR type. Signedness for an integer
+// WIDENING is taken from `src_signed` (caller's best knowledge); narrowing /
+// fp / ptr conversions do not need it.
+static const cm_value *lower_conv_cmir(cm_lower_ctx *c, cm_ast_node *node,
+                                       const cm_value *src, const cm_type *to,
+                                       bool src_signed) {
+    const cm_type *ft = cm_value_type(src);
+    if (!ft || !to) { lower_errf(c, node, "conversion (unresolved)"); return nullptr; }
+    if (ft == to) return src;
+    if (ft->kind == CM_TY_INT && to->kind == CM_TY_INT) {
+        uint32_t fw = ft->u.i.bits, tw = to->u.i.bits;
+        if (tw < fw) return cm_build_cast(c->b, CM_OP_TRUNC, src, to);
+        if (tw > fw) return cm_build_cast(c->b, src_signed ? CM_OP_SEXT : CM_OP_ZEXT, src, to);
+        return src;
+    }
+    if (ft->kind == CM_TY_FLOAT && to->kind == CM_TY_FLOAT) {
+        uint8_t fk = ft->u.f.fp, tk = to->u.f.fp;
+        if (tk < fk) return cm_build_cast(c->b, CM_OP_FPTRUNC, src, to);
+        if (tk > fk) return cm_build_cast(c->b, CM_OP_FPEXT, src, to);
+        return src;
+    }
+    if (ft->kind == CM_TY_INT && to->kind == CM_TY_FLOAT)
+        return cm_build_cast(c->b, src_signed ? CM_OP_SITOFP : CM_OP_UITOFP, src, to);
+    if (ft->kind == CM_TY_FLOAT && to->kind == CM_TY_INT)
+        return cm_build_cast(c->b, CM_OP_FPTOSI, src, to);
+    if (ft->kind == CM_TY_PTR && to->kind == CM_TY_PTR)
+        return cm_build_cast(c->b, CM_OP_BITCAST, src, to);
+    if (ft->kind == CM_TY_PTR && to->kind == CM_TY_INT)
+        return cm_build_cast(c->b, CM_OP_PTRTOINT, src, to);
+    if (ft->kind == CM_TY_INT && to->kind == CM_TY_PTR)
+        return cm_build_cast(c->b, CM_OP_INTTOPTR, src, to);
+    lower_errf(c, node, "conversion");
+    return nullptr;
+}
+
+static const cm_value *lower_conv(cm_lower_ctx *c, cm_ast_node *node,
+                                  const cm_value *src,
+                                  cm_fe_type *from_fe, cm_fe_type *to_fe) {
+    if (!src) return nullptr;
+    const cm_type *to = map_type(c, to_fe, node);
+    if (!to) return nullptr;
+
+    cm_fe_type *fd = from_fe ? cm_type_canonical(c->types, from_fe) : nullptr;
+    cm_fe_type *td = cm_type_canonical(c->types, to_fe);
+    if (!td) { lower_errf(c, node, "conversion (unresolved)"); return nullptr; }
+    // Source frontend type unavailable (sema gap on some cast operands): fall
+    // back to a CMIR-type-driven conversion. Use the target's signedness as the
+    // best guess for any widening (rare/benign for the M4 exec subset).
+    if (!fd) return lower_conv_cmir(c, node, src, to, fe_is_signed(c, to_fe));
+
+    bool from_flt = cm_type_is_floating(fd);
+    bool to_flt   = cm_type_is_floating(td);
+    bool from_int = cm_type_is_integer(fd) || fd->kind == CM_TYPE_BOOL ||
+                    fd->kind == CM_TYPE_ENUM;
+    bool to_int   = cm_type_is_integer(td) || td->kind == CM_TYPE_BOOL ||
+                    td->kind == CM_TYPE_ENUM;
+    bool from_ptr = fd->kind == CM_TYPE_POINTER || fd->kind == CM_TYPE_NULLPTR_T;
+    bool to_ptr   = td->kind == CM_TYPE_POINTER || td->kind == CM_TYPE_NULLPTR_T;
+
+    // No-op conversion: same CMIR type.
+    if (cm_value_type(src) == to) return src;
+
+    if (from_int && to_int) {
+        uint32_t fw = src->type->kind == CM_TY_INT ? src->type->u.i.bits : 0;
+        uint32_t tw = to->u.i.bits;
+        if (tw < fw)  return cm_build_cast(c->b, CM_OP_TRUNC, src, to);
+        if (tw > fw)  return cm_build_cast(c->b,
+                                           fe_is_signed(c, from_fe) ? CM_OP_SEXT
+                                                                    : CM_OP_ZEXT,
+                                           src, to);
+        return src; // same width
+    }
+    if (from_flt && to_flt) {
+        // Compare fp widths by kind ordering (F16<BF16<F32<F64<F80<F128).
+        uint8_t fk = src->type->u.f.fp, tk = to->u.f.fp;
+        if (tk < fk) return cm_build_cast(c->b, CM_OP_FPTRUNC, src, to);
+        if (tk > fk) return cm_build_cast(c->b, CM_OP_FPEXT, src, to);
+        return src;
+    }
+    if (from_int && to_flt)
+        return cm_build_cast(c->b, fe_is_signed(c, from_fe) ? CM_OP_SITOFP
+                                                            : CM_OP_UITOFP,
+                             src, to);
+    if (from_flt && to_int)
+        return cm_build_cast(c->b, fe_is_signed(c, to_fe) ? CM_OP_FPTOSI
+                                                          : CM_OP_FPTOUI,
+                             src, to);
+    if (from_ptr && to_ptr)
+        return cm_build_cast(c->b, CM_OP_BITCAST, src, to);
+    if (from_ptr && to_int)
+        return cm_build_cast(c->b, CM_OP_PTRTOINT, src, to);
+    if (from_int && to_ptr)
+        return cm_build_cast(c->b, CM_OP_INTTOPTR, src, to);
+
+    lower_errf(c, node, "conversion");
+    return nullptr;
+}
+
+// Lower a unary expression as an rvalue.
+static const cm_value *lower_unary(cm_lower_ctx *c, cm_ast_node *e) {
+    cm_tokkind op = e->u.unary.op;
+    cm_ast_node *sub = kid(e, 0);
+
+    switch (op) {
+        case CM_TOK_AMP: {                 // &lvalue -> address
+            const cm_type *oty; uint32_t al;
+            return lower_lvalue(c, sub, &oty, &al);
+        }
+        case CM_TOK_STAR: {                // *ptr -> load
+            const cm_type *oty; uint32_t al;
+            const cm_value *addr = lower_lvalue(c, e, &oty, &al);
+            if (!addr || !oty) return nullptr;
+            return cm_build_load(c->b, oty, addr, al, 0);
+        }
+        case CM_TOK_PLUS:                  // unary + : value unchanged
+            return lower_rvalue(c, sub);
+        case CM_TOK_MINUS: {               // unary - : 0 - x  / fneg
+            const cm_value *v = lower_rvalue(c, sub);
+            if (!v) return nullptr;
+            if (expr_is_float(c, sub)) return cm_build_fneg(c->b, v, 0);
+            return cm_build_sub(c->b, const_zero(c, cm_value_type(v)), v, 0);
+        }
+        case CM_TOK_TILDE: {               // ~x : x ^ -1
+            const cm_value *v = lower_rvalue(c, sub);
+            if (!v) return nullptr;
+            const cm_type *vt = cm_value_type(v);
+            return cm_build_xor(c->b, v, cm_const_int_u64(c->module, vt, UINT64_MAX));
+        }
+        case CM_TOK_BANG: {                // !x : (x == 0) widened to int
+            const cm_value *v = lower_rvalue(c, sub);
+            if (!v) return nullptr;
+            const cm_value *cmp;
+            if (expr_is_float(c, sub)) {
+                cm_apfloat z = cm_apfloat_zero(CM_APFLOAT_BINARY64, false);
+                const cm_value *zero = cm_const_fp(c->module, cm_value_type(v), z);
+                cmp = cm_build_fcmp(c->b, CM_FCMP_OEQ, v, zero);
+            } else {
+                cmp = cm_build_icmp(c->b, CM_ICMP_EQ, v,
+                                    const_zero(c, cm_value_type(v)));
+            }
+            const cm_type *rt = expr_cmty(c, e);
+            if (rt && rt->kind == CM_TY_INT && rt->u.i.bits > 1)
+                return cm_build_cast(c->b, CM_OP_ZEXT, cmp, rt);
+            return cmp;
+        }
+        default:
+            lower_errf(c, e, "unary operator");
+            return nullptr;
+    }
+}
+
+// Lower a call expression.
+static const cm_value *lower_call(cm_lower_ctx *c, cm_ast_node *e) {
+    // kid[0] is the callee (often wrapped in an implicit fn->ptr conv); the rest
+    // are the arguments.
+    cm_ast_node *callee = kid(e, 0);
+    if (!callee) { lower_errf(c, e, "call (no callee)"); return nullptr; }
+
+    // Unwrap implicit-conv around the callee to reach the DECLREF.
+    cm_ast_node *cref = callee;
+    while (cref && cref->kind == CM_AST_IMPLICIT_CONV) cref = kid(cref, 0);
+    if (!cref || cref->kind != CM_AST_DECLREF) {
+        lower_errf(c, e, "indirect call");
+        return nullptr;
+    }
+
+    // Resolve the function type from the callee's frontend type.
+    cm_fe_type *fe_callee = cref->type ? cm_type_canonical(c->types, cref->type)
+                                    : nullptr;
+    if (fe_callee && fe_callee->kind == CM_TYPE_POINTER)
+        fe_callee = cm_type_canonical(c->types, fe_callee->u.ptr.pointee);
+    if (!fe_callee || fe_callee->kind != CM_TYPE_FUNCTION) {
+        lower_errf(c, e, "call (non-function callee)");
+        return nullptr;
+    }
+    const cm_type *fnty = map_type(c, fe_callee, e);
+    if (!fnty) return nullptr;
+
+    // The callee value: a global function reference.
+    size_t nl = 0;
+    const char *fname = cm_lower_strid(c, cref->u.declref.name, &nl);
+    cm_func *target = nullptr;
+    for (cm_func *f = c->module->funcs; f; f = f->next) {
+        if (f->name && strcmp(f->name, fname) == 0) { target = f; break; }
+    }
+    if (!target) {
+        // Forward/undeclared at IR level: synthesize an external declaration.
+        target = cm_func_create(c->module, fname, fnty, CM_LINK_EXTERNAL, false);
+        if (!target) { lower_errf(c, e, "call target"); return nullptr; }
+    }
+    const cm_value *callee_val = cm_func_ref(c, target);
+    if (!callee_val) return nullptr;
+
+    uint32_t nargs = e->kid_count > 1 ? e->kid_count - 1 : 0;
+    const cm_value **args = nargs
+        ? cm_arena_alloc(c->arena, (size_t)nargs * sizeof *args,
+                         alignof(const cm_value *))
+        : nullptr;
+    for (uint32_t i = 0; i < nargs; i++) {
+        const cm_value *a = lower_rvalue(c, kid(e, i + 1));
+        if (!a) return nullptr;
+        args[i] = a;
+    }
+    return cm_build_call(c->b, fnty, callee_val, args, nargs, nullptr);
+}
+
+// ===========================================================================
+// Lvalue lowering: returns a pointer cm_value to the object, plus its object
+// CMIR type and alignment (for the surrounding load/store).
+// ===========================================================================
+static const cm_value *lower_lvalue(cm_lower_ctx *c, cm_ast_node *e,
+                                    const cm_type **out_obj_ty,
+                                    uint32_t *out_align) {
+    if (!e) { lower_errf(c, e, "lvalue (null)"); return nullptr; }
+    switch (e->kind) {
+        case CM_AST_DECLREF: {
+            const cm_lower_binding *bd = binds_find(c, e->u.declref.name);
+            if (!bd) {
+                // A reference to a non-local (global) object: out of the M4 slice.
+                lower_errf(c, e, "reference to non-local object");
+                return nullptr;
+            }
+            if (out_obj_ty) *out_obj_ty = bd->obj_ty;
+            if (out_align)  *out_align  = bd->align;
+            return bd->slot;
+        }
+        case CM_AST_UNARY:
+            if (e->u.unary.op == CM_TOK_STAR) {
+                // *p : the address IS the rvalue of p.
+                cm_ast_node *sub = kid(e, 0);
+                const cm_value *p = lower_rvalue(c, sub);
+                if (!p) return nullptr;
+                if (out_obj_ty) {
+                    const cm_type *ot = e->type ? map_type(c, e->type, e) : nullptr;
+                    *out_obj_ty = ot;
+                }
+                if (out_align) *out_align = e->type ? fe_align_of(c, e->type) : 1u;
+                return p;
+            }
+            lower_errf(c, e, "lvalue (unary)");
+            return nullptr;
+        case CM_AST_IMPLICIT_CONV:
+            // An lvalue should not normally be conv-wrapped; peel for safety.
+            return lower_lvalue(c, kid(e, 0), out_obj_ty, out_align);
+        default:
+            lower_errf(c, e, "lvalue");
+            return nullptr;
+    }
+}
+
+// ===========================================================================
+// Rvalue lowering.
+// ===========================================================================
+static const cm_value *lower_rvalue(cm_lower_ctx *c, cm_ast_node *e) {
+    if (!e) { lower_errf(c, e, "expression (null)"); return nullptr; }
+    switch (e->kind) {
+        case CM_AST_INT_LIT: {
+            const cm_type *it = expr_cmty(c, e);
+            if (!it) return nullptr;
+            return const_int_node(c, e, it);
+        }
+        case CM_AST_BOOL_LIT: {
+            const cm_type *it = expr_cmty(c, e);
+            if (!it) return nullptr;
+            return cm_const_int_u64(c->module, it, e->u.bool_value ? 1u : 0u);
+        }
+        case CM_AST_CHAR_LIT: {
+            const cm_type *it = expr_cmty(c, e);
+            if (!it) return nullptr;
+            return cm_const_int_u64(c->module, it, e->u.lit.v.u64);
+        }
+        case CM_AST_FLOAT_LIT: {
+            const cm_type *ft = expr_cmty(c, e);
+            if (!ft || ft->kind != CM_TY_FLOAT) {
+                lower_errf(c, e, "float literal"); return nullptr;
+            }
+            cm_apfloat_format fmt =
+                ft->u.f.fp == CM_FP_F32 ? CM_APFLOAT_BINARY32 :
+                ft->u.f.fp == CM_FP_F80 ? CM_APFLOAT_X87_F80  :
+                ft->u.f.fp == CM_FP_F128 ? CM_APFLOAT_BINARY128 :
+                                          CM_APFLOAT_BINARY64;
+            cm_apfloat v = cm_apfloat_from_double(c, e->u.lit.v.f64, fmt);
+            return cm_const_fp(c->module, ft, v);
+        }
+        case CM_AST_NULLPTR: {
+            const cm_type *pt = expr_cmty(c, e);
+            if (!pt) return nullptr;
+            return cm_const_null(c->module, pt);
+        }
+        case CM_AST_DECLREF: {
+            const cm_lower_binding *bd = binds_find(c, e->u.declref.name);
+            if (!bd) { lower_errf(c, e, "reference to non-local object"); return nullptr; }
+            return cm_build_load(c->b, bd->obj_ty, bd->slot, bd->align, 0);
+        }
+        case CM_AST_IMPLICIT_CONV: case CM_AST_CAST: {
+            // IMPLICIT_CONV wraps its operand as the sole child; an explicit
+            // CM_AST_CAST has [type-expr, operand], so the operand is the LAST
+            // child in both spellings.
+            cm_ast_node *sub = kid(e, e->kid_count ? e->kid_count - 1 : 0);
+            if (!sub) { lower_errf(c, e, "cast (no operand)"); return nullptr; }
+            // A function-designator decaying to a pointer (call callee) is handled
+            // by lower_call; if it reaches here, treat as the bare designator.
+            if (sub->type) {
+                cm_fe_type *sd = cm_type_canonical(c->types, sub->type);
+                if (sd && sd->kind == CM_TYPE_FUNCTION) {
+                    lower_errf(c, e, "function-pointer value");
+                    return nullptr;
+                }
+            }
+            const cm_value *v = lower_rvalue(c, sub);
+            if (!v) return nullptr;
+            return lower_conv(c, e, v, sub->type, e->type);
+        }
+        case CM_AST_UNARY:
+            return lower_unary(c, e);
+        case CM_AST_BINARY:
+            return lower_binary(c, e);
+        case CM_AST_CALL:
+            return lower_call(c, e);
+        case CM_AST_ASSIGN: {
+            cm_ast_node *lhs = kid(e, 0), *rhs = kid(e, 1);
+            const cm_type *oty; uint32_t al;
+            const cm_value *addr = lower_lvalue(c, lhs, &oty, &al);
+            if (!addr || !oty) return nullptr;
+
+            if (e->u.binop.op == CM_TOK_EQ) {
+                const cm_value *val = lower_rvalue(c, rhs);
+                if (!val) return nullptr;
+                cm_build_store(c->b, val, addr, al, 0);
+                return val;   // the value of an assignment expression
+            }
+
+            // Compound assignment `lhs OP= rhs`: load lhs, apply OP, store back.
+            // At -O0 we operate at the object type's width (the operands carry
+            // the C-arithmetic-converted types via sema's implicit-conv nodes).
+            cm_tokkind base;
+            if (!compound_base_op(e->u.binop.op, &base)) {
+                lower_errf(c, e, "compound assignment");
+                return nullptr;
+            }
+            const cm_value *cur = cm_build_load(c->b, oty, addr, al, 0);
+            const cm_value *rv  = lower_rvalue(c, rhs);
+            if (!cur || !rv) return nullptr;
+            bool flt = expr_is_float(c, lhs) || expr_is_float(c, rhs);
+            bool sgn = expr_is_signed(c, lhs);
+            const cm_value *res = apply_arith(c, e, base, cur, rv, flt, sgn);
+            if (!res) return nullptr;
+            cm_build_store(c->b, res, addr, al, 0);
+            return res;
+        }
+        case CM_AST_COMMA: {
+            (void)lower_rvalue(c, kid(e, 0));
+            return lower_rvalue(c, kid(e, 1));
+        }
+        case CM_AST_ERROR:
+            lower_errf(c, e, "error node");
+            return nullptr;
+        default:
+            lower_errf(c, e, cm_ast_kind_name(e->kind));
+            return nullptr;
+    }
+}
+
+// ===========================================================================
+// Statement lowering.
+// ===========================================================================
+static cm_status lower_stmt(cm_lower_ctx *c, cm_ast_node *s);
+
+// Lower a local variable declaration: alloca + optional initializer store.
+static cm_status lower_var_decl(cm_lower_ctx *c, cm_ast_node *vd) {
+    cm_fe_type *fe = vd->u.decl.decl_type ? vd->u.decl.decl_type : vd->type;
+    if (!fe) { lower_errf(c, vd, "local (untyped)"); return CM_ERR_UNSUPPORTED; }
+    const cm_type *obj = map_type(c, fe, vd);
+    if (!obj) return CM_ERR_UNSUPPORTED;
+    uint32_t al = fe_align_of(c, fe);
+
+    // Allocas live in the entry block. Temporarily redirect insertion there, add
+    // the alloca, then restore the current insertion point.
+    cm_block *cur = cm_builder_block(c->b);
+    cm_builder_set_insert(c->b, c->entry);
+    const cm_value *slot = cm_build_alloca(c->b, obj, nullptr, al);
+    cm_builder_set_insert(c->b, cur);
+    if (!slot) { lower_errf(c, vd, "alloca"); return CM_ERR_UNSUPPORTED; }
+
+    binds_push(c, vd->u.decl.name, slot, obj, al);
+
+    // Initializer: the var-decl's first kid is the initializer expression.
+    // NOTE: sema (Area D) checks scalar initializers but does NOT type the value
+    // node nor insert the declared-type conversion (it only folds constant ones).
+    // So an untyped scalar initializer is typed here against the declared type,
+    // and we convert the lowered value to the object type if they differ.
+    cm_ast_node *init = kid(vd, 0);
+    if (init) {
+        // Unwrap a single-element brace around a scalar: { expr } -> expr.
+        if (init->kind == CM_AST_INIT_LIST) {
+            if (init->kid_count == 0) {
+                // Empty braces: zero-initialize the scalar slot.
+                if (obj->kind == CM_TY_INT) {
+                    cm_build_store(c->b, const_zero(c, obj), slot, al, 0);
+                    return CM_OK;
+                }
+                lower_errf(c, init, "aggregate zero-initializer");
+                return CM_ERR_UNSUPPORTED;
+            }
+            if (init->kid_count == 1) init = init->kids[0];
+            else { lower_errf(c, init, "aggregate initializer"); return CM_ERR_UNSUPPORTED; }
+        }
+        cm_fe_type *init_fe = init->type ? init->type : fe;  // fall back to decl
+        if (!init->type) init->type = fe;                    // type bare literals
+        const cm_value *v = lower_rvalue(c, init);
+        if (!v) return CM_ERR_UNSUPPORTED;
+        // Convert the initializer value to the object type if it differs.
+        if (cm_value_type(v) != obj) {
+            const cm_value *cv = lower_conv(c, init, v, init_fe, fe);
+            if (!cv) return CM_ERR_UNSUPPORTED;
+            v = cv;
+        }
+        cm_build_store(c->b, v, slot, al, 0);
+    }
+    return CM_OK;
+}
+
+// True if the current insertion block already has a terminator (so we must not
+// append more instructions / can skip an implicit fallthrough branch).
+static bool cur_terminated(cm_lower_ctx *c) {
+    cm_block *bb = cm_builder_block(c->b);
+    return bb && cm_block_terminator(bb) != nullptr;
+}
+
+static cm_status lower_compound(cm_lower_ctx *c, cm_ast_node *cs) {
+    uint32_t mark = c->nbinds;          // scope enter
+    for (uint32_t i = 0; i < cs->kid_count; i++) {
+        CM_TRY(lower_stmt(c, cs->kids[i]));
+        if (cur_terminated(c)) break;   // unreachable tail (e.g. after return)
+    }
+    c->nbinds = mark;                   // scope leave (truncate bindings)
+    return CM_OK;
+}
+
+static cm_status lower_if(cm_lower_ctx *c, cm_ast_node *s) {
+    cm_ast_node *cond = kid(s, 0), *then_s = kid(s, 1), *else_s = kid(s, 2);
+    const cm_value *cv = lower_rvalue(c, cond);
+    if (!cv) return CM_ERR_UNSUPPORTED;
+    // Reduce the condition to i1 if it is wider.
+    const cm_value *c1 = cv;
+    if (cm_value_type(cv)->kind == CM_TY_INT && cm_value_type(cv)->u.i.bits != 1)
+        c1 = cm_build_icmp(c->b, CM_ICMP_NE, cv,
+                           const_zero(c, cm_value_type(cv)));
+
+    cm_block *then_b = cm_block_create(c->func, "if.then");
+    cm_block *else_b = else_s ? cm_block_create(c->func, "if.else") : nullptr;
+    cm_block *cont_b = cm_block_create(c->func, "if.end");
+    cm_build_condbr(c->b, c1, then_b, else_b ? else_b : cont_b);
+
+    cm_builder_set_insert(c->b, then_b);
+    if (then_s) CM_TRY(lower_stmt(c, then_s));
+    if (!cur_terminated(c)) cm_build_br(c->b, cont_b);
+
+    if (else_b) {
+        cm_builder_set_insert(c->b, else_b);
+        CM_TRY(lower_stmt(c, else_s));
+        if (!cur_terminated(c)) cm_build_br(c->b, cont_b);
+    }
+    cm_builder_set_insert(c->b, cont_b);
+    return CM_OK;
+}
+
+static cm_status lower_while(cm_lower_ctx *c, cm_ast_node *s) {
+    cm_ast_node *cond = kid(s, 0), *body = kid(s, 1);
+    cm_block *head = cm_block_create(c->func, "while.cond");
+    cm_block *bodyb = cm_block_create(c->func, "while.body");
+    cm_block *cont = cm_block_create(c->func, "while.end");
+    cm_build_br(c->b, head);
+
+    cm_builder_set_insert(c->b, head);
+    const cm_value *cv = lower_rvalue(c, cond);
+    if (!cv) return CM_ERR_UNSUPPORTED;
+    const cm_value *c1 = cv;
+    if (cm_value_type(cv)->kind == CM_TY_INT && cm_value_type(cv)->u.i.bits != 1)
+        c1 = cm_build_icmp(c->b, CM_ICMP_NE, cv, const_zero(c, cm_value_type(cv)));
+    cm_build_condbr(c->b, c1, bodyb, cont);
+
+    cm_block *sb = c->break_target, *sc = c->continue_target;
+    c->break_target = cont; c->continue_target = head;
+    cm_builder_set_insert(c->b, bodyb);
+    if (body) CM_TRY(lower_stmt(c, body));
+    if (!cur_terminated(c)) cm_build_br(c->b, head);
+    c->break_target = sb; c->continue_target = sc;
+
+    cm_builder_set_insert(c->b, cont);
+    return CM_OK;
+}
+
+static cm_status lower_do(cm_lower_ctx *c, cm_ast_node *s) {
+    cm_ast_node *body = kid(s, 0), *cond = kid(s, 1);
+    cm_block *bodyb = cm_block_create(c->func, "do.body");
+    cm_block *condb = cm_block_create(c->func, "do.cond");
+    cm_block *cont = cm_block_create(c->func, "do.end");
+    cm_build_br(c->b, bodyb);
+
+    cm_block *sb = c->break_target, *sc = c->continue_target;
+    c->break_target = cont; c->continue_target = condb;
+    cm_builder_set_insert(c->b, bodyb);
+    if (body) CM_TRY(lower_stmt(c, body));
+    if (!cur_terminated(c)) cm_build_br(c->b, condb);
+    c->break_target = sb; c->continue_target = sc;
+
+    cm_builder_set_insert(c->b, condb);
+    const cm_value *cv = lower_rvalue(c, cond);
+    if (!cv) return CM_ERR_UNSUPPORTED;
+    const cm_value *c1 = cv;
+    if (cm_value_type(cv)->kind == CM_TY_INT && cm_value_type(cv)->u.i.bits != 1)
+        c1 = cm_build_icmp(c->b, CM_ICMP_NE, cv, const_zero(c, cm_value_type(cv)));
+    cm_build_condbr(c->b, c1, bodyb, cont);
+
+    cm_builder_set_insert(c->b, cont);
+    return CM_OK;
+}
+
+static cm_status lower_for(cm_lower_ctx *c, cm_ast_node *s) {
+    // for (init; cond; inc) body  — kids: [init?, cond?, inc?, body].
+    cm_ast_node *init = kid(s, 0), *cond = kid(s, 1), *inc = kid(s, 2),
+                *body = kid(s, 3);
+    uint32_t mark = c->nbinds;   // for-init declarations are scoped to the loop
+
+    if (init) {
+        if (init->kind == CM_AST_VAR_DECL) {
+            CM_TRY(lower_var_decl(c, init));
+        } else if (init->kind == CM_AST_DECL_STMT) {
+            CM_TRY(lower_stmt(c, init));
+        } else {
+            (void)lower_rvalue(c, init);   // expression init (discarded value)
+        }
+    }
+    cm_block *head = cm_block_create(c->func, "for.cond");
+    cm_block *bodyb = cm_block_create(c->func, "for.body");
+    cm_block *incb = cm_block_create(c->func, "for.inc");
+    cm_block *cont = cm_block_create(c->func, "for.end");
+    cm_build_br(c->b, head);
+
+    cm_builder_set_insert(c->b, head);
+    if (cond) {
+        const cm_value *cv = lower_rvalue(c, cond);
+        if (!cv) return CM_ERR_UNSUPPORTED;
+        const cm_value *c1 = cv;
+        if (cm_value_type(cv)->kind == CM_TY_INT && cm_value_type(cv)->u.i.bits != 1)
+            c1 = cm_build_icmp(c->b, CM_ICMP_NE, cv, const_zero(c, cm_value_type(cv)));
+        cm_build_condbr(c->b, c1, bodyb, cont);
+    } else {
+        cm_build_br(c->b, bodyb);          // infinite (no condition)
+    }
+
+    cm_block *sb = c->break_target, *sc = c->continue_target;
+    c->break_target = cont; c->continue_target = incb;
+    cm_builder_set_insert(c->b, bodyb);
+    if (body) CM_TRY(lower_stmt(c, body));
+    if (!cur_terminated(c)) cm_build_br(c->b, incb);
+    c->break_target = sb; c->continue_target = sc;
+
+    cm_builder_set_insert(c->b, incb);
+    if (inc) (void)lower_rvalue(c, inc);
+    if (!cur_terminated(c)) cm_build_br(c->b, head);
+
+    cm_builder_set_insert(c->b, cont);
+    c->nbinds = mark;
+    return CM_OK;
+}
+
+static cm_status lower_return(cm_lower_ctx *c, cm_ast_node *s) {
+    cm_ast_node *val = kid(s, 0);
+    if (!val) { cm_build_ret(c->b, nullptr); return CM_OK; }
+    const cm_value *v = lower_rvalue(c, val);
+    if (!v) return CM_ERR_UNSUPPORTED;
+    cm_build_ret(c->b, v);
+    return CM_OK;
+}
+
+static cm_status lower_stmt(cm_lower_ctx *c, cm_ast_node *s) {
+    if (!s) return CM_OK;
+    if (cur_terminated(c)) return CM_OK;   // dead code after a terminator
+    switch (s->kind) {
+        case CM_AST_COMPOUND:   return lower_compound(c, s);
+        case CM_AST_IF:         return lower_if(c, s);
+        case CM_AST_WHILE:      return lower_while(c, s);
+        case CM_AST_DO:         return lower_do(c, s);
+        case CM_AST_FOR:        return lower_for(c, s);
+        case CM_AST_RETURN:     return lower_return(c, s);
+        case CM_AST_NULL_STMT:  return CM_OK;
+        case CM_AST_EXPR_STMT:  {
+            cm_ast_node *e = kid(s, 0);
+            if (e) (void)lower_rvalue(c, e);
+            return c->had_error ? CM_ERR_UNSUPPORTED : CM_OK;
+        }
+        case CM_AST_DECL_STMT: {
+            for (uint32_t i = 0; i < s->kid_count; i++) {
+                cm_ast_node *d = s->kids[i];
+                if (d && d->kind == CM_AST_VAR_DECL)
+                    CM_TRY(lower_var_decl(c, d));
+                else if (d && d->kind == CM_AST_DECL_STMT)
+                    // Multi-declarator declarations (e.g. `int a=6, b=7;`) nest a
+                    // declaration group inside the statement; recurse.
+                    CM_TRY(lower_stmt(c, d));
+                else if (d && (d->kind == CM_AST_TYPEDEF_DECL ||
+                               d->kind == CM_AST_RECORD_DECL ||
+                               d->kind == CM_AST_ENUM_DECL ||
+                               d->kind == CM_AST_STATIC_ASSERT ||
+                               d->kind == CM_AST_EMPTY_DECL)) {
+                    // No runtime effect at -O0; skip.
+                } else {
+                    lower_errf(c, d, "local declaration");
+                    return CM_ERR_UNSUPPORTED;
+                }
+            }
+            return CM_OK;
+        }
+        case CM_AST_BREAK:
+            if (!c->break_target) { lower_errf(c, s, "break outside loop"); return CM_ERR_UNSUPPORTED; }
+            cm_build_br(c->b, c->break_target);
+            return CM_OK;
+        case CM_AST_CONTINUE:
+            if (!c->continue_target) { lower_errf(c, s, "continue outside loop"); return CM_ERR_UNSUPPORTED; }
+            cm_build_br(c->b, c->continue_target);
+            return CM_OK;
+        case CM_AST_VAR_DECL:
+            return lower_var_decl(c, s);
+        case CM_AST_ERROR:
+            lower_errf(c, s, "error node");
+            return CM_ERR_UNSUPPORTED;
+        default:
+            lower_errf(c, s, cm_ast_kind_name(s->kind));
+            return CM_ERR_UNSUPPORTED;
+    }
+}
+
+// ===========================================================================
+// Function lowering.
+// ===========================================================================
+static cm_status lower_function(cm_lower_ctx *c, cm_ast_node *fd) {
+    cm_fe_type *fe = fd->u.decl.decl_type ? fd->u.decl.decl_type : fd->type;
+    if (!fe) { lower_errf(c, fd, "function (untyped)"); return CM_ERR_UNSUPPORTED; }
+    cm_fe_type *fc = cm_type_canonical(c->types, fe);
+    if (!fc || fc->kind != CM_TYPE_FUNCTION) {
+        lower_errf(c, fd, "function (not a function type)");
+        return CM_ERR_UNSUPPORTED;
+    }
+    const cm_type *fnty = map_type(c, fc, fd);
+    if (!fnty) return CM_ERR_UNSUPPORTED;
+
+    size_t nl = 0;
+    const char *name = cm_lower_strid(c, fd->u.decl.name, &nl);
+
+    // The body is the (single) compound-statement kid, if present.
+    cm_ast_node *body = nullptr;
+    for (uint32_t i = 0; i < fd->kid_count; i++) {
+        if (fd->kids[i] && fd->kids[i]->kind == CM_AST_COMPOUND) {
+            body = fd->kids[i]; break;
+        }
+    }
+
+    cm_linkage link = (fd->u.decl.flags & CM_DECLF_STATIC) ? CM_LINK_INTERNAL
+                                                           : CM_LINK_EXTERNAL;
+
+    // Reuse a forward declaration if one already exists for this name.
+    cm_func *f = nullptr;
+    for (cm_func *it = c->module->funcs; it; it = it->next)
+        if (it->name && strcmp(it->name, name) == 0) { f = it; break; }
+    if (f) {
+        f->type = fnty;
+        f->linkage = link;
+        f->is_definition = (body != nullptr);
+    } else {
+        f = cm_func_create(c->module, name, fnty, link, body != nullptr);
+        if (!f) { lower_errf(c, fd, "function create"); return CM_ERR_UNSUPPORTED; }
+    }
+    if (!body) return CM_OK;   // declaration only
+
+    // Build the body.
+    cm_builder *b = cm_builder_new(f);
+    if (!b) { lower_errf(c, fd, "builder"); return CM_ERR_UNSUPPORTED; }
+    cm_block *entry = cm_block_create(f, "entry");
+
+    c->func = f; c->b = b; c->entry = entry;
+    c->break_target = nullptr; c->continue_target = nullptr;
+    uint32_t mark = c->nbinds;
+
+    cm_builder_set_insert(b, entry);
+
+    // Materialize parameters: each CM_VAL_ARG is stored into an alloca slot so the
+    // body's loads/stores are uniform (-O0). Param names come from the func type.
+    uint32_t np = fc->u.func.param_count;
+    for (uint32_t i = 0; i < np && i < f->nparams; i++) {
+        cm_fe_type *pfe = fc->u.func.params[i].type;
+        const cm_type *pty = map_type(c, pfe, fd);
+        if (!pty) return CM_ERR_UNSUPPORTED;
+        uint32_t al = fe_align_of(c, pfe);
+        const cm_value *slot = cm_build_alloca(c->b, pty, nullptr, al);
+        if (!slot) { lower_errf(c, fd, "param alloca"); return CM_ERR_UNSUPPORTED; }
+        cm_build_store(c->b, f->params[i], slot, al, 0);
+        cm_strid pn = fc->u.func.params[i].name;
+        binds_push(c, pn, slot, pty, al);
+    }
+
+    if (body) CM_TRY(lower_compound(c, body));
+
+    // Implicit return for a falling-off-the-end function (C: main returns 0; any
+    // void function returns void; other functions are UB but we must terminate
+    // the block to satisfy the verifier — emit a defined ret of zero/undef).
+    if (!cur_terminated(c)) {
+        const cm_type *rt = fnty->u.fn.ret;
+        if (rt->kind == CM_TY_VOID) {
+            cm_build_ret(c->b, nullptr);
+        } else if (rt->kind == CM_TY_INT) {
+            cm_build_ret(c->b, cm_const_int_u64(c->module, rt, 0));
+        } else if (rt->kind == CM_TY_FLOAT) {
+            cm_apfloat z = cm_apfloat_zero(CM_APFLOAT_BINARY64, false);
+            cm_build_ret(c->b, cm_const_fp(c->module, rt, z));
+        } else {
+            cm_build_ret(c->b, cm_undef(c->module, rt));
+        }
+    }
+
+    c->nbinds = mark;
+    c->func = nullptr; c->b = nullptr; c->entry = nullptr;
+    return CM_OK;
+}
+
+// ===========================================================================
+// Public entry.
+// ===========================================================================
+cm_lower_opts cm_lower_opts_default(void) {
+    return (cm_lower_opts){ .triple = nullptr, .datalayout = nullptr,
+                            .assumptions = (cm_ub_set){ 0 } };
+}
+
+cm_status cm_lower_tu(cm_arena *arena, cm_type_ctx *types, cm_interner *in,
+                      const cm_target_layout *target, cm_diag_engine *diag,
+                      cm_ast_node *tu, const cm_lower_opts *opts,
+                      cm_module **out_module) {
+    if (!arena || !types || !in || !target || !tu || !out_module)
+        return CM_ERR_INVALID_ARG;
+    *out_module = nullptr;
+
+    cm_lower_opts o = opts ? *opts : cm_lower_opts_default();
+    const char *triple = o.triple
+        ? o.triple
+        : (target->id == CM_TARGET_X86_64_LINUX
+               ? "x86_64-unknown-linux-gnu"
+               : "aarch64-unknown-linux-gnu");
+    const char *dl = o.datalayout ? o.datalayout : "e-m:e-p:64:64-i64:64-n8:16:32:64-S128";
+
+    cm_module *m = cm_module_new(arena, triple, dl, o.assumptions);
+    if (!m) return CM_ERR_INVALID_ARG;
+    *out_module = m;
+
+    cm_lower_ctx c = {
+        .arena = arena, .types = types, .in = in, .target = target,
+        .diag = diag, .module = m,
+    };
+
+    if (tu->kind != CM_AST_TU) {
+        lower_errf(&c, tu, "translation unit (root)");
+        return CM_ERR_UNSUPPORTED;
+    }
+
+    // Pass 1: declare all functions so calls can resolve before definitions.
+    for (uint32_t i = 0; i < tu->kid_count; i++) {
+        cm_ast_node *d = tu->kids[i];
+        if (d && d->kind == CM_AST_FUNC_DECL) {
+            (void)lower_function(&c, d);   // best-effort; errors flagged via diag
+        }
+        // Globals/typedefs/records etc. at file scope are out of the M4 slice and
+        // simply skipped (no runtime object emission yet).
+    }
+
+    if (c.had_error) return CM_ERR_UNSUPPORTED;
+    return CM_OK;
+}
