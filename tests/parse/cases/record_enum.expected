@@ -1,0 +1,20 @@
+;; cm-dump ast v1 std=c23 target=x86_64-linux
+translation-unit#8
+  record-decl#3 struct tag=S
+    field-member name=a type=int bitfield
+      int-lit#1 raw=3
+    field-member name=b type=unsigned int bitfield
+      int-lit#2 raw=5
+    field-member (anon) type=struct (anon)
+    field-member name=name type=ptr to char
+  record-decl#4 union tag=U
+    field-member name=i type=int
+    field-member name=f type=float
+  enum-decl#6 enum tag=Color
+    enumerator name=RED
+    enumerator name=GREEN
+      int-lit#5 raw=5
+    enumerator name=BLUE
+  enum-decl#7 enum tag=E
+    enumerator name=A
+    enumerator name=B

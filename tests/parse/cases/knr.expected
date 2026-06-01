@@ -1,0 +1,10 @@
+;; cm-dump ast v1 std=gnu17 target=x86_64-linux
+translation-unit#9
+  func-decl#8 name=add type=func(<pending>, <pending>(unproto)) returning int
+    var-decl#1 name=a type=int
+    var-decl#2 name=b type=int
+    compound#7
+      return#6
+        binary#5 op=+
+          declref#3 name=a
+          declref#4 name=b

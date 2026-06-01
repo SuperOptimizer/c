@@ -1,0 +1,9 @@
+;; cm-dump ast v1 std=c23 target=x86_64-linux
+translation-unit#13
+  var-decl#2 name=p type=ptr to array[N] of int
+  func-decl#3 name=f type=func() returning ptr to int
+  var-decl#4 name=g type=ptr to func() returning ptr to int
+  var-decl#6 name=table type=array[N] of ptr to func(int) returning ptr to char
+  var-decl#8 name=fp type=ptr to func() returning ptr to array[N] of int
+  var-decl#9 name=cp type=ptr const to int const
+  var-decl#12 name=arr type=array[N] of array[N] of int

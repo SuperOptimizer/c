@@ -1,0 +1,509 @@
+// cm_token.c — phase-7a pp-token -> token conversion (docs/04 §6.1).
+//
+// Phase 1 (the AST seam) provides: the full keyword-gating table (area agents and
+// tests depend on it), punctuator mapping, and a working converter skeleton that
+// classifies keywords/punctuators/idents and carries literal spellings through.
+// Full literal DECODING (pp-number validation/typing, escape/UCN decoding,
+// string concatenation value arrays) is filled in by the token-area agent in
+// Phase 2; for now literals carry their raw interned spelling and the converter
+// records form/encoding flags it can determine cheaply. This compiles and links.
+#include "cm_token.h"
+
+#include <string.h>
+
+// ---------------------------------------------------------------------------
+// Keyword gating table (docs/04 §5.2, §6.1). Each entry: spelling, the token
+// kind, the minimum standard at which the spelling is a keyword, and extension
+// gates (gnu/ms). A spelling that is not a keyword under the active dialect
+// stays CM_TOK_IDENT.
+// ---------------------------------------------------------------------------
+typedef struct {
+    const char *spelling;
+    cm_tokkind  kind;
+    cm_std      min_std;   // keyword from this std onward (CM_STD_C89 = always)
+    uint8_t     gate;      // 0 = std-gated; 1 = gnu only; 2 = ms only
+} cm_kw_entry;
+
+enum { CM_KWGATE_STD = 0, CM_KWGATE_GNU = 1, CM_KWGATE_MS = 2 };
+
+// Sorted-by-spelling is NOT required (we linear/exact match by interned bytes via
+// a small fixed table); kept in a readable grouping. Determinism is unaffected:
+// the table is const and lookups are by exact spelling, never iteration order.
+static const cm_kw_entry CM_KEYWORDS[] = {
+    // C89/C99/C11 core (always keywords from their std).
+    { "auto",      CM_TOK_KW_AUTO,     CM_STD_C89, CM_KWGATE_STD },
+    { "break",     CM_TOK_KW_BREAK,    CM_STD_C89, CM_KWGATE_STD },
+    { "case",      CM_TOK_KW_CASE,     CM_STD_C89, CM_KWGATE_STD },
+    { "char",      CM_TOK_KW_CHAR,     CM_STD_C89, CM_KWGATE_STD },
+    { "const",     CM_TOK_KW_CONST,    CM_STD_C89, CM_KWGATE_STD },
+    { "continue",  CM_TOK_KW_CONTINUE, CM_STD_C89, CM_KWGATE_STD },
+    { "default",   CM_TOK_KW_DEFAULT,  CM_STD_C89, CM_KWGATE_STD },
+    { "do",        CM_TOK_KW_DO,       CM_STD_C89, CM_KWGATE_STD },
+    { "double",    CM_TOK_KW_DOUBLE,   CM_STD_C89, CM_KWGATE_STD },
+    { "else",      CM_TOK_KW_ELSE,     CM_STD_C89, CM_KWGATE_STD },
+    { "enum",      CM_TOK_KW_ENUM,     CM_STD_C89, CM_KWGATE_STD },
+    { "extern",    CM_TOK_KW_EXTERN,   CM_STD_C89, CM_KWGATE_STD },
+    { "float",     CM_TOK_KW_FLOAT,    CM_STD_C89, CM_KWGATE_STD },
+    { "for",       CM_TOK_KW_FOR,      CM_STD_C89, CM_KWGATE_STD },
+    { "goto",      CM_TOK_KW_GOTO,     CM_STD_C89, CM_KWGATE_STD },
+    { "if",        CM_TOK_KW_IF,       CM_STD_C89, CM_KWGATE_STD },
+    { "inline",    CM_TOK_KW_INLINE,   CM_STD_C99, CM_KWGATE_STD },
+    { "int",       CM_TOK_KW_INT,      CM_STD_C89, CM_KWGATE_STD },
+    { "long",      CM_TOK_KW_LONG,     CM_STD_C89, CM_KWGATE_STD },
+    { "register",  CM_TOK_KW_REGISTER, CM_STD_C89, CM_KWGATE_STD },
+    { "restrict",  CM_TOK_KW_RESTRICT, CM_STD_C99, CM_KWGATE_STD },
+    { "return",    CM_TOK_KW_RETURN,   CM_STD_C89, CM_KWGATE_STD },
+    { "short",     CM_TOK_KW_SHORT,    CM_STD_C89, CM_KWGATE_STD },
+    { "signed",    CM_TOK_KW_SIGNED,   CM_STD_C89, CM_KWGATE_STD },
+    { "sizeof",    CM_TOK_KW_SIZEOF,   CM_STD_C89, CM_KWGATE_STD },
+    { "static",    CM_TOK_KW_STATIC,   CM_STD_C89, CM_KWGATE_STD },
+    { "struct",    CM_TOK_KW_STRUCT,   CM_STD_C89, CM_KWGATE_STD },
+    { "switch",    CM_TOK_KW_SWITCH,   CM_STD_C89, CM_KWGATE_STD },
+    { "typedef",   CM_TOK_KW_TYPEDEF,  CM_STD_C89, CM_KWGATE_STD },
+    { "union",     CM_TOK_KW_UNION,    CM_STD_C89, CM_KWGATE_STD },
+    { "unsigned",  CM_TOK_KW_UNSIGNED, CM_STD_C89, CM_KWGATE_STD },
+    { "void",      CM_TOK_KW_VOID,     CM_STD_C89, CM_KWGATE_STD },
+    { "volatile",  CM_TOK_KW_VOLATILE, CM_STD_C89, CM_KWGATE_STD },
+    { "while",     CM_TOK_KW_WHILE,    CM_STD_C89, CM_KWGATE_STD },
+
+    // _Underscore spellings (always keywords from their introducing std).
+    { "_Bool",          CM_TOK_KW_BOOL_,          CM_STD_C99, CM_KWGATE_STD },
+    { "_Complex",       CM_TOK_KW_COMPLEX_,       CM_STD_C99, CM_KWGATE_STD },
+    { "_Imaginary",     CM_TOK_KW_IMAGINARY_,     CM_STD_C99, CM_KWGATE_STD },
+    { "_Alignas",       CM_TOK_KW_ALIGNAS_,       CM_STD_C11, CM_KWGATE_STD },
+    { "_Alignof",       CM_TOK_KW_ALIGNOF_,       CM_STD_C11, CM_KWGATE_STD },
+    { "_Atomic",        CM_TOK_KW_ATOMIC_,        CM_STD_C11, CM_KWGATE_STD },
+    { "_Generic",       CM_TOK_KW_GENERIC_,       CM_STD_C11, CM_KWGATE_STD },
+    { "_Noreturn",      CM_TOK_KW_NORETURN_,      CM_STD_C11, CM_KWGATE_STD },
+    { "_Static_assert", CM_TOK_KW_STATIC_ASSERT_, CM_STD_C11, CM_KWGATE_STD },
+    { "_Thread_local",  CM_TOK_KW_THREAD_LOCAL_,  CM_STD_C11, CM_KWGATE_STD },
+    { "_BitInt",        CM_TOK_KW_BITINT_,        CM_STD_C23, CM_KWGATE_STD },
+    { "_Decimal32",     CM_TOK_KW_DECIMAL32_,     CM_STD_C23, CM_KWGATE_STD },
+    { "_Decimal64",     CM_TOK_KW_DECIMAL64_,     CM_STD_C23, CM_KWGATE_STD },
+    { "_Decimal128",    CM_TOK_KW_DECIMAL128_,    CM_STD_C23, CM_KWGATE_STD },
+
+    // C23 lowercase spellings.
+    { "bool",          CM_TOK_KW_BOOL,          CM_STD_C23, CM_KWGATE_STD },
+    { "true",          CM_TOK_KW_TRUE,          CM_STD_C23, CM_KWGATE_STD },
+    { "false",         CM_TOK_KW_FALSE,         CM_STD_C23, CM_KWGATE_STD },
+    { "nullptr",       CM_TOK_KW_NULLPTR,       CM_STD_C23, CM_KWGATE_STD },
+    { "typeof",        CM_TOK_KW_TYPEOF,        CM_STD_C23, CM_KWGATE_STD },
+    { "typeof_unqual", CM_TOK_KW_TYPEOF_UNQUAL, CM_STD_C23, CM_KWGATE_STD },
+    { "static_assert", CM_TOK_KW_STATIC_ASSERT, CM_STD_C23, CM_KWGATE_STD },
+    { "thread_local",  CM_TOK_KW_THREAD_LOCAL,  CM_STD_C23, CM_KWGATE_STD },
+    { "alignas",       CM_TOK_KW_ALIGNAS,       CM_STD_C23, CM_KWGATE_STD },
+    { "alignof",       CM_TOK_KW_ALIGNOF,       CM_STD_C23, CM_KWGATE_STD },
+    { "constexpr",     CM_TOK_KW_CONSTEXPR,     CM_STD_C23, CM_KWGATE_STD },
+
+    // GNU / common extensions (gnu mode, any std). Both spellings map to the
+    // same kind; the double-underscore alternates are always available in gnu.
+    { "__attribute__", CM_TOK_KW_ATTRIBUTE,   CM_STD_C89, CM_KWGATE_GNU },
+    { "__attribute",   CM_TOK_KW_ATTRIBUTE,   CM_STD_C89, CM_KWGATE_GNU },
+    { "asm",           CM_TOK_KW_ASM,         CM_STD_C89, CM_KWGATE_GNU },
+    { "__asm__",       CM_TOK_KW_ASM,         CM_STD_C89, CM_KWGATE_GNU },
+    { "__asm",         CM_TOK_KW_ASM,         CM_STD_C89, CM_KWGATE_GNU },
+    { "__typeof__",    CM_TOK_KW_TYPEOF_GNU,  CM_STD_C89, CM_KWGATE_GNU },
+    { "__typeof",      CM_TOK_KW_TYPEOF_GNU,  CM_STD_C89, CM_KWGATE_GNU },
+    { "__int128",      CM_TOK_KW_INT128,      CM_STD_C89, CM_KWGATE_GNU },
+    { "__thread",      CM_TOK_KW_THREAD_GNU,  CM_STD_C89, CM_KWGATE_GNU },
+    { "__label__",     CM_TOK_KW_LABEL,       CM_STD_C89, CM_KWGATE_GNU },
+    { "__builtin_va_arg", CM_TOK_KW_BUILTIN_VA_ARG, CM_STD_C89, CM_KWGATE_GNU },
+    { "__extension__", CM_TOK_KW_EXTENSION,   CM_STD_C89, CM_KWGATE_GNU },
+    { "__real__",      CM_TOK_KW_REAL_GNU,    CM_STD_C89, CM_KWGATE_GNU },
+    { "__real",        CM_TOK_KW_REAL_GNU,    CM_STD_C89, CM_KWGATE_GNU },
+    { "__imag__",      CM_TOK_KW_IMAG_GNU,    CM_STD_C89, CM_KWGATE_GNU },
+    { "__imag",        CM_TOK_KW_IMAG_GNU,    CM_STD_C89, CM_KWGATE_GNU },
+    // GNU also always provides the __const__/__inline__/__volatile__/__restrict__
+    // alternates; these map to the standard keyword kinds.
+    { "__const__",     CM_TOK_KW_CONST,       CM_STD_C89, CM_KWGATE_GNU },
+    { "__const",       CM_TOK_KW_CONST,       CM_STD_C89, CM_KWGATE_GNU },
+    { "__inline__",    CM_TOK_KW_INLINE,      CM_STD_C89, CM_KWGATE_GNU },
+    { "__inline",      CM_TOK_KW_INLINE,      CM_STD_C89, CM_KWGATE_GNU },
+    { "__volatile__",  CM_TOK_KW_VOLATILE,    CM_STD_C89, CM_KWGATE_GNU },
+    { "__volatile",    CM_TOK_KW_VOLATILE,    CM_STD_C89, CM_KWGATE_GNU },
+    { "__restrict__",  CM_TOK_KW_RESTRICT,    CM_STD_C89, CM_KWGATE_GNU },
+    { "__restrict",    CM_TOK_KW_RESTRICT,    CM_STD_C89, CM_KWGATE_GNU },
+    { "__signed__",    CM_TOK_KW_SIGNED,      CM_STD_C89, CM_KWGATE_GNU },
+    { "__signed",      CM_TOK_KW_SIGNED,      CM_STD_C89, CM_KWGATE_GNU },
+    { "__alignof__",   CM_TOK_KW_ALIGNOF,     CM_STD_C89, CM_KWGATE_GNU },
+    { "__alignof",     CM_TOK_KW_ALIGNOF,     CM_STD_C89, CM_KWGATE_GNU },
+
+    // MS extensions (ms mode).
+    { "__declspec",    CM_TOK_KW_DECLSPEC,    CM_STD_C89, CM_KWGATE_MS },
+    { "__try",         CM_TOK_KW_TRY,         CM_STD_C89, CM_KWGATE_MS },
+    { "__except",      CM_TOK_KW_EXCEPT,      CM_STD_C89, CM_KWGATE_MS },
+    { "__finally",     CM_TOK_KW_FINALLY,     CM_STD_C89, CM_KWGATE_MS },
+    { "__leave",       CM_TOK_KW_LEAVE,       CM_STD_C89, CM_KWGATE_MS },
+};
+static const size_t CM_KEYWORD_COUNT = sizeof CM_KEYWORDS / sizeof CM_KEYWORDS[0];
+
+cm_tokkind cm_token_keyword_lookup(const cm_interner *in, const cm_langopts *lo,
+                                   cm_strid id) {
+    if (id == CM_STRID_NONE) return CM_TOK_IDENT;
+    size_t len = 0;
+    const char *s = cm_intern_str(in, id, &len);
+    for (size_t i = 0; i < CM_KEYWORD_COUNT; i++) {
+        const cm_kw_entry *e = &CM_KEYWORDS[i];
+        if (strlen(e->spelling) != len || memcmp(e->spelling, s, len) != 0) {
+            continue;
+        }
+        switch (e->gate) {
+            case CM_KWGATE_GNU: if (!lo->gnu) continue; break;
+            case CM_KWGATE_MS:  if (!lo->ms)  continue; break;
+            case CM_KWGATE_STD: if (lo->std < e->min_std) continue; break;
+            default: continue;
+        }
+        return e->kind;
+    }
+    return CM_TOK_IDENT;
+}
+
+// ---------------------------------------------------------------------------
+// Punctuator mapping: cm_punct_id -> cm_tokkind. `::` is not a pp-punctuator in
+// M1's set; the parser assembles it from two ':' if needed, but we also accept a
+// direct mapping placeholder. Digraphs already canonicalized by M1.
+// ---------------------------------------------------------------------------
+static cm_tokkind punct_to_tok(cm_punct_id p) {
+    switch (p) {
+        case CM_PUNCT_LBRACKET:   return CM_TOK_LBRACKET;
+        case CM_PUNCT_RBRACKET:   return CM_TOK_RBRACKET;
+        case CM_PUNCT_LPAREN:     return CM_TOK_LPAREN;
+        case CM_PUNCT_RPAREN:     return CM_TOK_RPAREN;
+        case CM_PUNCT_LBRACE:     return CM_TOK_LBRACE;
+        case CM_PUNCT_RBRACE:     return CM_TOK_RBRACE;
+        case CM_PUNCT_DOT:        return CM_TOK_DOT;
+        case CM_PUNCT_ARROW:      return CM_TOK_ARROW;
+        case CM_PUNCT_ELLIPSIS:   return CM_TOK_ELLIPSIS;
+        case CM_PUNCT_SEMI:       return CM_TOK_SEMI;
+        case CM_PUNCT_COMMA:      return CM_TOK_COMMA;
+        case CM_PUNCT_COLON:      return CM_TOK_COLON;
+        case CM_PUNCT_QUESTION:   return CM_TOK_QUESTION;
+        case CM_PUNCT_PLUSPLUS:   return CM_TOK_PLUSPLUS;
+        case CM_PUNCT_MINUSMINUS: return CM_TOK_MINUSMINUS;
+        case CM_PUNCT_PLUS:       return CM_TOK_PLUS;
+        case CM_PUNCT_MINUS:      return CM_TOK_MINUS;
+        case CM_PUNCT_STAR:       return CM_TOK_STAR;
+        case CM_PUNCT_SLASH:      return CM_TOK_SLASH;
+        case CM_PUNCT_PERCENT:    return CM_TOK_PERCENT;
+        case CM_PUNCT_AMP:        return CM_TOK_AMP;
+        case CM_PUNCT_PIPE:       return CM_TOK_PIPE;
+        case CM_PUNCT_CARET:      return CM_TOK_CARET;
+        case CM_PUNCT_TILDE:      return CM_TOK_TILDE;
+        case CM_PUNCT_BANG:       return CM_TOK_BANG;
+        case CM_PUNCT_AMPAMP:     return CM_TOK_AMPAMP;
+        case CM_PUNCT_PIPEPIPE:   return CM_TOK_PIPEPIPE;
+        case CM_PUNCT_LSHIFT:     return CM_TOK_LSHIFT;
+        case CM_PUNCT_RSHIFT:     return CM_TOK_RSHIFT;
+        case CM_PUNCT_LT:         return CM_TOK_LT;
+        case CM_PUNCT_GT:         return CM_TOK_GT;
+        case CM_PUNCT_LE:         return CM_TOK_LE;
+        case CM_PUNCT_GE:         return CM_TOK_GE;
+        case CM_PUNCT_EQEQ:       return CM_TOK_EQEQ;
+        case CM_PUNCT_NE:         return CM_TOK_NE;
+        case CM_PUNCT_EQ:         return CM_TOK_EQ;
+        case CM_PUNCT_PLUSEQ:     return CM_TOK_PLUSEQ;
+        case CM_PUNCT_MINUSEQ:    return CM_TOK_MINUSEQ;
+        case CM_PUNCT_STAREQ:     return CM_TOK_STAREQ;
+        case CM_PUNCT_SLASHEQ:    return CM_TOK_SLASHEQ;
+        case CM_PUNCT_PERCENTEQ:  return CM_TOK_PERCENTEQ;
+        case CM_PUNCT_AMPEQ:      return CM_TOK_AMPEQ;
+        case CM_PUNCT_PIPEEQ:     return CM_TOK_PIPEEQ;
+        case CM_PUNCT_CARETEQ:    return CM_TOK_CARETEQ;
+        case CM_PUNCT_LSHIFTEQ:   return CM_TOK_LSHIFTEQ;
+        case CM_PUNCT_RSHIFTEQ:   return CM_TOK_RSHIFTEQ;
+        // '#'/'##' are phase-4-only; they should not reach phase 7a. Map to EOF
+        // so the parser treats a stray one as an error token via the diag path.
+        case CM_PUNCT_HASH:
+        case CM_PUNCT_HASHHASH:
+        case CM_PUNCT_NONE:
+        default:                  return CM_TOK_EOF;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The converter.
+// ---------------------------------------------------------------------------
+struct cm_token_converter {
+    cm_arena         *arena;
+    const cm_langopts *lo;
+    cm_interner      *in;
+    cm_diag_engine   *dg;
+    cm_pptok_next_fn  src_next;
+    void             *src_ctx;
+    bool              have_pending;   // a pp-token pulled but not yet consumed
+    cm_pptok          pending;
+};
+
+cm_status cm_token_converter_create(cm_token_converter **out, cm_arena *arena,
+                                    const cm_langopts *lo, cm_interner *in,
+                                    cm_diag_engine *dg,
+                                    cm_pptok_next_fn src_next, void *src_ctx) {
+    if (out == nullptr || arena == nullptr || lo == nullptr || in == nullptr ||
+        src_next == nullptr) {
+        return CM_ERR_INVALID_ARG;
+    }
+    cm_token_converter *cv = CM_ARENA_NEW(arena, cm_token_converter);
+    *cv = (cm_token_converter){
+        .arena = arena, .lo = lo, .in = in, .dg = dg,
+        .src_next = src_next, .src_ctx = src_ctx,
+    };
+    *out = cv;
+    return CM_OK;
+}
+
+static cm_pptok pull(cm_token_converter *cv) {
+    if (cv->have_pending) {
+        cv->have_pending = false;
+        return cv->pending;
+    }
+    return cv->src_next(cv->src_ctx);
+}
+
+static void unpull(cm_token_converter *cv, cm_pptok t) {
+    cv->pending = t;
+    cv->have_pending = true;
+}
+
+cm_token cm_token_next(cm_token_converter *cv) {
+    for (;;) {
+        cm_pptok pt = pull(cv);
+        cm_token tok = {
+            .range = pt.range,
+            .at_bol = pt.at_bol,
+            .has_leading_space = pt.has_leading_space,
+        };
+        switch (pt.kind) {
+            case CM_PPTOK_EOF:
+                tok.kind = CM_TOK_EOF;
+                return tok;
+
+            case CM_PPTOK_NEWLINE:
+                // Phase 7a discards significant-newline markers (they mattered
+                // only to the directive layer). Skip and continue.
+                continue;
+
+            case CM_PPTOK_IDENT: {
+                cm_tokkind kw = cm_token_keyword_lookup(cv->in, cv->lo,
+                                                        pt.spelling);
+                tok.kind = kw;             // CM_TOK_IDENT if not a keyword
+                tok.ident = pt.spelling;   // keyword nodes still carry spelling
+                return tok;
+            }
+
+            case CM_PPTOK_NUMBER: {
+                // Phase-2 token agent decodes/validates and types this. For the
+                // skeleton: classify int vs float by a cheap spelling scan and
+                // carry the raw spelling. Value left zero (pending sema/decode).
+                size_t len = 0;
+                const char *s = cm_intern_str(cv->in, pt.spelling, &len);
+                bool is_float = false;
+                for (size_t i = 0; i < len; i++) {
+                    char c = s[i];
+                    if (c == '.') { is_float = true; break; }
+                    if ((c == 'e' || c == 'E') &&
+                        !(len >= 2 && (s[0] == '0') &&
+                          (s[1] == 'x' || s[1] == 'X'))) {
+                        is_float = true; break;
+                    }
+                    if ((c == 'p' || c == 'P')) { is_float = true; break; }
+                }
+                tok.kind = is_float ? CM_TOK_FLOAT_LIT : CM_TOK_INT_LIT;
+                tok.lit = (cm_literal){
+                    .flags = is_float ? CM_LITF_FLOAT_FORM : CM_LITF_NONE,
+                    .raw = pt.spelling,
+                };
+                return tok;
+            }
+
+            case CM_PPTOK_CHARCONST:
+                tok.kind = CM_TOK_CHAR_LIT;
+                tok.lit = (cm_literal){ .raw = pt.spelling, .unit_size = 1 };
+                return tok;
+
+            case CM_PPTOK_STRINGLIT: {
+                // Phase 6: concatenate adjacent string literals. The skeleton
+                // gathers the run and records the count; value-array decoding is
+                // the Phase-2 token agent's job. Mixing-prefix constraint checks
+                // are deferred (M3/agent).
+                tok.kind = CM_TOK_STRING_LIT;
+                tok.lit = (cm_literal){ .raw = pt.spelling, .unit_size = 1 };
+                for (;;) {
+                    cm_pptok nx = pull(cv);
+                    if (nx.kind == CM_PPTOK_STRINGLIT) {
+                        // Absorb (decoded concatenation deferred); extend range.
+                        tok.range = cm_range_hull(tok.range, nx.range);
+                        continue;
+                    }
+                    unpull(cv, nx);
+                    break;
+                }
+                return tok;
+            }
+
+            case CM_PPTOK_PUNCT:
+                tok.kind = punct_to_tok(pt.punct);
+                // Assemble `::` from two adjacent ':' pp-punctuators (M1 does not
+                // emit a `::` punctuator; it is a phase-7a token, used by C23
+                // attribute namespaces `[[ns::name]]`). Adjacency is required:
+                // the second ':' must have no intervening whitespace.
+                if (tok.kind == CM_TOK_COLON) {
+                    cm_pptok nx = pull(cv);
+                    if (nx.kind == CM_PPTOK_PUNCT &&
+                        punct_to_tok(nx.punct) == CM_TOK_COLON &&
+                        !nx.has_leading_space) {
+                        tok.kind = CM_TOK_COLONCOLON;
+                        tok.range = cm_range_hull(pt.range, nx.range);
+                    } else {
+                        unpull(cv, nx);
+                    }
+                }
+                return tok;
+
+            case CM_PPTOK_HEADERNAME:
+            case CM_PPTOK_OTHER:
+            default:
+                // A header-name should never reach phase 7a; a stray byte is an
+                // error. Emit an EOF-classified error token's slot; the parser
+                // surfaces a diagnostic. (Diag emission added with the converter
+                // agent's real literal path.)
+                tok.kind = CM_TOK_EOF;
+                return tok;
+        }
+    }
+}
+
+const char *cm_tokkind_name(cm_tokkind k) {
+    switch (k) {
+        case CM_TOK_EOF:            return "eof";
+        case CM_TOK_IDENT:          return "ident";
+        case CM_TOK_TYPEDEF_NAME:   return "typedef-name";
+        case CM_TOK_INT_LIT:        return "int-lit";
+        case CM_TOK_FLOAT_LIT:      return "float-lit";
+        case CM_TOK_CHAR_LIT:       return "char-lit";
+        case CM_TOK_STRING_LIT:     return "string-lit";
+        case CM_TOK_KW_AUTO:        return "auto";
+        case CM_TOK_KW_BREAK:       return "break";
+        case CM_TOK_KW_CASE:        return "case";
+        case CM_TOK_KW_CHAR:        return "char";
+        case CM_TOK_KW_CONST:       return "const";
+        case CM_TOK_KW_CONTINUE:    return "continue";
+        case CM_TOK_KW_DEFAULT:     return "default";
+        case CM_TOK_KW_DO:          return "do";
+        case CM_TOK_KW_DOUBLE:      return "double";
+        case CM_TOK_KW_ELSE:        return "else";
+        case CM_TOK_KW_ENUM:        return "enum";
+        case CM_TOK_KW_EXTERN:      return "extern";
+        case CM_TOK_KW_FLOAT:       return "float";
+        case CM_TOK_KW_FOR:         return "for";
+        case CM_TOK_KW_GOTO:        return "goto";
+        case CM_TOK_KW_IF:          return "if";
+        case CM_TOK_KW_INLINE:      return "inline";
+        case CM_TOK_KW_INT:         return "int";
+        case CM_TOK_KW_LONG:        return "long";
+        case CM_TOK_KW_REGISTER:    return "register";
+        case CM_TOK_KW_RESTRICT:    return "restrict";
+        case CM_TOK_KW_RETURN:      return "return";
+        case CM_TOK_KW_SHORT:       return "short";
+        case CM_TOK_KW_SIGNED:      return "signed";
+        case CM_TOK_KW_SIZEOF:      return "sizeof";
+        case CM_TOK_KW_STATIC:      return "static";
+        case CM_TOK_KW_STRUCT:      return "struct";
+        case CM_TOK_KW_SWITCH:      return "switch";
+        case CM_TOK_KW_TYPEDEF:     return "typedef";
+        case CM_TOK_KW_UNION:       return "union";
+        case CM_TOK_KW_UNSIGNED:    return "unsigned";
+        case CM_TOK_KW_VOID:        return "void";
+        case CM_TOK_KW_VOLATILE:    return "volatile";
+        case CM_TOK_KW_WHILE:       return "while";
+        case CM_TOK_KW_BOOL_:       return "_Bool";
+        case CM_TOK_KW_COMPLEX_:    return "_Complex";
+        case CM_TOK_KW_IMAGINARY_:  return "_Imaginary";
+        case CM_TOK_KW_ALIGNAS_:    return "_Alignas";
+        case CM_TOK_KW_ALIGNOF_:    return "_Alignof";
+        case CM_TOK_KW_ATOMIC_:     return "_Atomic";
+        case CM_TOK_KW_GENERIC_:    return "_Generic";
+        case CM_TOK_KW_NORETURN_:   return "_Noreturn";
+        case CM_TOK_KW_STATIC_ASSERT_: return "_Static_assert";
+        case CM_TOK_KW_THREAD_LOCAL_:  return "_Thread_local";
+        case CM_TOK_KW_BITINT_:     return "_BitInt";
+        case CM_TOK_KW_DECIMAL32_:  return "_Decimal32";
+        case CM_TOK_KW_DECIMAL64_:  return "_Decimal64";
+        case CM_TOK_KW_DECIMAL128_: return "_Decimal128";
+        case CM_TOK_KW_BOOL:        return "bool";
+        case CM_TOK_KW_TRUE:        return "true";
+        case CM_TOK_KW_FALSE:       return "false";
+        case CM_TOK_KW_NULLPTR:     return "nullptr";
+        case CM_TOK_KW_TYPEOF:      return "typeof";
+        case CM_TOK_KW_TYPEOF_UNQUAL: return "typeof_unqual";
+        case CM_TOK_KW_STATIC_ASSERT: return "static_assert";
+        case CM_TOK_KW_THREAD_LOCAL:  return "thread_local";
+        case CM_TOK_KW_ALIGNAS:     return "alignas";
+        case CM_TOK_KW_ALIGNOF:     return "alignof";
+        case CM_TOK_KW_CONSTEXPR:   return "constexpr";
+        case CM_TOK_KW_ATTRIBUTE:   return "__attribute__";
+        case CM_TOK_KW_ASM:         return "asm";
+        case CM_TOK_KW_TYPEOF_GNU:  return "__typeof__";
+        case CM_TOK_KW_INT128:      return "__int128";
+        case CM_TOK_KW_THREAD_GNU:  return "__thread";
+        case CM_TOK_KW_LABEL:       return "__label__";
+        case CM_TOK_KW_BUILTIN_VA_ARG: return "__builtin_va_arg";
+        case CM_TOK_KW_EXTENSION:   return "__extension__";
+        case CM_TOK_KW_REAL_GNU:    return "__real__";
+        case CM_TOK_KW_IMAG_GNU:    return "__imag__";
+        case CM_TOK_KW_DECLSPEC:    return "__declspec";
+        case CM_TOK_KW_TRY:         return "__try";
+        case CM_TOK_KW_EXCEPT:      return "__except";
+        case CM_TOK_KW_FINALLY:     return "__finally";
+        case CM_TOK_KW_LEAVE:       return "__leave";
+        case CM_TOK_LBRACKET:       return "[";
+        case CM_TOK_RBRACKET:       return "]";
+        case CM_TOK_LPAREN:         return "(";
+        case CM_TOK_RPAREN:         return ")";
+        case CM_TOK_LBRACE:         return "{";
+        case CM_TOK_RBRACE:         return "}";
+        case CM_TOK_DOT:            return ".";
+        case CM_TOK_ARROW:          return "->";
+        case CM_TOK_ELLIPSIS:       return "...";
+        case CM_TOK_SEMI:           return ";";
+        case CM_TOK_COMMA:          return ",";
+        case CM_TOK_COLON:          return ":";
+        case CM_TOK_COLONCOLON:     return "::";
+        case CM_TOK_QUESTION:       return "?";
+        case CM_TOK_PLUSPLUS:       return "++";
+        case CM_TOK_MINUSMINUS:     return "--";
+        case CM_TOK_PLUS:           return "+";
+        case CM_TOK_MINUS:          return "-";
+        case CM_TOK_STAR:           return "*";
+        case CM_TOK_SLASH:          return "/";
+        case CM_TOK_PERCENT:        return "%";
+        case CM_TOK_AMP:            return "&";
+        case CM_TOK_PIPE:           return "|";
+        case CM_TOK_CARET:          return "^";
+        case CM_TOK_TILDE:          return "~";
+        case CM_TOK_BANG:           return "!";
+        case CM_TOK_AMPAMP:         return "&&";
+        case CM_TOK_PIPEPIPE:       return "||";
+        case CM_TOK_LSHIFT:         return "<<";
+        case CM_TOK_RSHIFT:         return ">>";
+        case CM_TOK_LT:             return "<";
+        case CM_TOK_GT:             return ">";
+        case CM_TOK_LE:             return "<=";
+        case CM_TOK_GE:             return ">=";
+        case CM_TOK_EQEQ:           return "==";
+        case CM_TOK_NE:             return "!=";
+        case CM_TOK_EQ:             return "=";
+        case CM_TOK_PLUSEQ:         return "+=";
+        case CM_TOK_MINUSEQ:        return "-=";
+        case CM_TOK_STAREQ:         return "*=";
+        case CM_TOK_SLASHEQ:        return "/=";
+        case CM_TOK_PERCENTEQ:      return "%=";
+        case CM_TOK_AMPEQ:          return "&=";
+        case CM_TOK_PIPEEQ:         return "|=";
+        case CM_TOK_CARETEQ:        return "^=";
+        case CM_TOK_LSHIFTEQ:       return "<<=";
+        case CM_TOK_RSHIFTEQ:       return ">>=";
+        case CM_TOK_LABEL_ADDR:     return "&&label";
+        case CM_TOK__COUNT:         break;
+    }
+    return "<bad-tok-kind>";
+}

@@ -1,0 +1,7 @@
+;; cm-dump ast v1 std=c23 target=x86_64-linux
+translation-unit#6
+  var-decl#1 name=T type=int
+  var-decl#5 name=x type=int
+    binary#4 op=*
+      declref#2 name=T
+      int-lit#3 raw=3

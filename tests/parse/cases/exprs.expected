@@ -1,0 +1,54 @@
+;; cm-dump ast v1 std=c23 target=x86_64-linux
+translation-unit#53
+  func-decl#52 name=f type=func(int, int, int) returning int
+    compound#51
+      decl-stmt#11
+        var-decl#10 name=r type=int
+          binary#9 op=-
+            binary#5 op=+
+              declref#1 name=a
+              binary#4 op=*
+                declref#2 name=b
+                declref#3 name=c
+            binary#8 op=<<
+              declref#6 name=a
+              int-lit#7 raw=2
+      expr-stmt#18
+        assign#17 op==
+          declref#12 name=r
+          cond#16
+            declref#13 name=a
+            declref#14 name=b
+            declref#15 name=c
+      expr-stmt#31
+        assign#30 op==
+          declref#19 name=r
+          binary#29 op=||
+            binary#26 op=&&
+              binary#22 op===
+                declref#20 name=a
+                declref#21 name=b
+              binary#25 op=!=
+                declref#23 name=b
+                declref#24 name=c
+            unary#28 op=!
+              declref#27 name=a
+      expr-stmt#39
+        comma#38
+          comma#36
+            assign#34 op==
+              declref#32 name=r
+              declref#33 name=a
+            declref#35 name=b
+          declref#37 name=c
+      decl-stmt#46
+        var-decl#45 name=d type=int
+          cast#44
+            type-expr#43 type=int
+            binary#42 op=+
+              declref#40 name=a
+              declref#41 name=b
+      return#50
+        binary#49 op=+
+          declref#47 name=r
+          declref#48 name=d

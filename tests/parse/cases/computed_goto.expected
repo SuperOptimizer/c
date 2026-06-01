@@ -1,0 +1,19 @@
+;; cm-dump ast v1 std=gnu23 target=x86_64-linux
+translation-unit#19
+  func-decl#18 name=f type=func(int) returning int
+    compound#17
+      decl-stmt#6
+        var-decl#5 name=targets type=array[N] of ptr to void
+          init-list#4
+            label-addr#2 name=one
+            label-addr#3 name=two
+      indirect-goto#10
+        array-sub#9
+          declref#7 name=targets
+          declref#8 name=n
+      label#13 name=one
+        return#12
+          int-lit#11 raw=1
+      label#16 name=two
+        return#15
+          int-lit#14 raw=2

@@ -212,20 +212,106 @@ static const char *const CPP_include_in[]   = { "src/cpp/cm_include.c", nullptr 
 static const char *const CPP_include_out[]  = { "out/cm_include.o", nullptr };
 static const char *const CPP_ppout_in[]     = { "src/cpp/cm_ppout.c", nullptr };
 static const char *const CPP_ppout_out[]    = { "out/cm_ppout.o", nullptr };
+static const char *const CPP_cppdrv_in[]    = { "src/cpp/cm_cppdrv.c", nullptr };
+static const char *const CPP_cppdrv_out[]   = { "out/cm_cppdrv.o", nullptr };
 static const char *const CPP_main_in[]      = { "src/cpp/cmcpp_main.c", nullptr };
 static const char *const CPP_main_out[]     = { "out/cmcpp_main.o", nullptr };
 
+// --- parse (M2 frontend) compile inputs/outputs ---
+static const char *const PARSE_token_in[]   = { "src/parse/cm_token.c", nullptr };
+static const char *const PARSE_token_out[]  = { "out/cm_token.o", nullptr };
+static const char *const PARSE_type_in[]    = { "src/parse/cm_type.c", nullptr };
+static const char *const PARSE_type_out[]   = { "out/cm_type.o", nullptr };
+static const char *const PARSE_ast_in[]     = { "src/parse/cm_ast.c", nullptr };
+static const char *const PARSE_ast_out[]    = { "out/cm_ast.o", nullptr };
+static const char *const PARSE_scope_in[]   = { "src/parse/cm_scope.c", nullptr };
+static const char *const PARSE_scope_out[]  = { "out/cm_scope.o", nullptr };
+static const char *const PARSE_parser_in[]  = { "src/parse/cm_parser.c", nullptr };
+static const char *const PARSE_parser_out[] = { "out/cm_parser.o", nullptr };
+static const char *const PARSE_stmt_in[]    = { "src/parse/cm_parse_stmt.c", nullptr };
+static const char *const PARSE_stmt_out[]   = { "out/cm_parse_stmt.o", nullptr };
+static const char *const PARSE_expr_in[]    = { "src/parse/cm_parse_expr.c", nullptr };
+static const char *const PARSE_expr_out[]   = { "out/cm_parse_expr.o", nullptr };
+static const char *const PARSE_init_in[]    = { "src/parse/cm_parse_init.c", nullptr };
+static const char *const PARSE_init_out[]   = { "out/cm_parse_init.o", nullptr };
+static const char *const PARSE_generic_in[] = { "src/parse/cm_parse_generic.c", nullptr };
+static const char *const PARSE_generic_out[]= { "out/cm_parse_generic.o", nullptr };
+static const char *const PARSE_attr_in[]    = { "src/parse/cm_parse_attr.c", nullptr };
+static const char *const PARSE_attr_out[]   = { "out/cm_parse_attr.o", nullptr };
+static const char *const PARSE_decl_in[]    = { "src/parse/cm_parse_decl.c", nullptr };
+static const char *const PARSE_decl_out[]   = { "out/cm_parse_decl.o", nullptr };
+static const char *const PARSE_dump_in[]    = { "src/parse/cm_ast_dump.c", nullptr };
+static const char *const PARSE_dump_out[]   = { "out/cm_ast_dump.o", nullptr };
+static const char *const PARSE_main_in[]    = { "src/parse/cmparse_main.c", nullptr };
+static const char *const PARSE_main_out[]   = { "out/cmparse_main.o", nullptr };
+
+// Phony aggregate that builds the whole M2 parse seam (objects only for now).
+static const char *const PARSE_ALL_in[] = {
+    "out/cm_token.o", "out/cm_type.o", "out/cm_ast.o",
+    "out/cm_scope.o", "out/cm_parser.o",
+    "out/cm_parse_stmt.o", "out/cm_parse_expr.o",
+    "out/cm_parse_init.o", "out/cm_parse_generic.o", "out/cm_parse_attr.o",
+    "out/cm_parse_decl.o", "out/cm_ast_dump.o",
+    "out/cmparse",
+    nullptr,
+};
+
+// The cmparse binary: parser + dumper + ast/type/token + the shared cpp driver
+// (cm_cppdrv + cpp objects) + the support archive. This is the M2 front-end the
+// conformance harness drives (cpp -> phase7a -> parse -> --dump-ast).
+static const char *const CMPARSE_in[] = {
+    "out/cmparse_main.o", "out/cm_ast_dump.o",
+    "out/cm_token.o", "out/cm_type.o", "out/cm_ast.o", "out/cm_scope.o",
+    "out/cm_parser.o", "out/cm_parse_decl.o", "out/cm_parse_expr.o",
+    "out/cm_parse_stmt.o", "out/cm_parse_init.o", "out/cm_parse_generic.o",
+    "out/cm_parse_attr.o",
+    "out/cm_cppdrv.o", "out/cm_lex.o", "out/cm_macro.o", "out/cm_ppexpr.o",
+    "out/cm_directive.o", "out/cm_include.o", "out/cm_ppout.o",
+    "out/libcm_support.a", nullptr,
+};
+static const char *const CMPARSE_out[] = { "out/cmparse", nullptr };
+static const char *const CMPARSE_argv[] = {
+    CM_CC, CM_CSTD, CM_CWARN_0, CM_CWARN_1, CM_CWARN_2,
+    "out/cmparse_main.o", "out/cm_ast_dump.o",
+    "out/cm_token.o", "out/cm_type.o", "out/cm_ast.o", "out/cm_scope.o",
+    "out/cm_parser.o", "out/cm_parse_decl.o", "out/cm_parse_expr.o",
+    "out/cm_parse_stmt.o", "out/cm_parse_init.o", "out/cm_parse_generic.o",
+    "out/cm_parse_attr.o",
+    "out/cm_cppdrv.o", "out/cm_lex.o", "out/cm_macro.o", "out/cm_ppexpr.o",
+    "out/cm_directive.o", "out/cm_include.o", "out/cm_ppout.o",
+    "out/libcm_support.a", "-o", "out/cmparse", nullptr,
+};
+
+// parse-conformance: the M2 accept/reject golden + determinism suite (docs/12 M2
+// gate). The harness shells the cmparse binary over tests/parse/*, diffs accept
+// goldens, asserts reject cases produce bounded diagnostics, and re-runs to
+// assert byte-identical determinism.
+static const char *const PCONF_in[]  = {
+    "tests/parse/run_parse_conformance.c", "out/cmparse", nullptr,
+};
+static const char *const PCONF_out[] = { "out/parse_conformance", nullptr };
+static const char *const PCONF_argv[] = {
+    CM_CC, CM_CSTD, CM_CWARN_0, CM_CWARN_1, CM_CWARN_2,
+    "tests/parse/run_parse_conformance.c", "-o", "out/parse_conformance", nullptr,
+};
+static const char *const PCONF_RUN_in[] = {
+    "out/parse_conformance", "out/cmparse", nullptr,
+};
+static const char *const PCONF_RUN_argv[] = {
+    "out/parse_conformance", "out/cmparse", "tests/parse", nullptr,
+};
+
 // The cmcpp binary: all cpp objects + the support archive.
 static const char *const CMCPP_in[] = {
-    "out/cmcpp_main.o", "out/cm_lex.o", "out/cm_macro.o", "out/cm_ppexpr.o",
-    "out/cm_directive.o", "out/cm_include.o", "out/cm_ppout.o",
+    "out/cmcpp_main.o", "out/cm_cppdrv.o", "out/cm_lex.o", "out/cm_macro.o",
+    "out/cm_ppexpr.o", "out/cm_directive.o", "out/cm_include.o", "out/cm_ppout.o",
     "out/libcm_support.a", nullptr,
 };
 static const char *const CMCPP_out[] = { "out/cmcpp", nullptr };
 static const char *const CMCPP_argv[] = {
     CM_CC, CM_CSTD, CM_CWARN_0, CM_CWARN_1, CM_CWARN_2,
-    "out/cmcpp_main.o", "out/cm_lex.o", "out/cm_macro.o", "out/cm_ppexpr.o",
-    "out/cm_directive.o", "out/cm_include.o", "out/cm_ppout.o",
+    "out/cmcpp_main.o", "out/cm_cppdrv.o", "out/cm_lex.o", "out/cm_macro.o",
+    "out/cm_ppexpr.o", "out/cm_directive.o", "out/cm_include.o", "out/cm_ppout.o",
     "out/libcm_support.a", "-o", "out/cmcpp", nullptr,
 };
 
@@ -295,11 +381,12 @@ static const char *const DET_argv[] = {
 static const char *const PHONY_none[] = { nullptr };
 static const char *const ALL_in[]  = {
     "out/libcm_support.a", "out/test_support_smoke",
-    "out/cm_determinism_check", "out/cmcpp", "out/cpp_torture", nullptr,
+    "out/cm_determinism_check", "out/cmcpp", "out/cpp_torture",
+    "out/cmparse", "out/parse_conformance", nullptr,
 };
 static const char *const TEST_in[] = {
     "out/test_support_smoke", "out/cm_determinism_check",
-    "out/cpp_torture", nullptr,
+    "out/cpp_torture", "out/parse_conformance", nullptr,
 };
 
 // One compile step's argv. Each compile node owns its own argv array so the
@@ -341,6 +428,30 @@ CM_COMPILE_CPP_ARGV(AV_cpp_inc,    "src/cpp/cm_include.c",   "out/cm_include.o")
 CM_COMPILE_CPP_ARGV(AV_cpp_ppout,  "src/cpp/cm_ppout.c",     "out/cm_ppout.o");
 CM_COMPILE_CPP_ARGV(AV_cpp_main,   "src/cpp/cmcpp_main.c",   "out/cmcpp_main.o");
 
+// parse objects need the cpp + parse include dirs (cm_pptok.h / cm_token.h / ...).
+#define CM_COMPILE_PARSE_ARGV(name, src, obj)                                 \
+    static const char *const name[] = {                                       \
+        CM_CC, CM_CSTD, CM_CWARN_0, CM_CWARN_1, CM_CWARN_2,                    \
+        "-Isrc/support", "-Isrc/diag", "-Isrc/cpp", "-Isrc/parse",            \
+        "-c", (src), "-o", (obj), nullptr,                                    \
+    }
+CM_COMPILE_PARSE_ARGV(AV_parse_token,  "src/parse/cm_token.c",  "out/cm_token.o");
+CM_COMPILE_PARSE_ARGV(AV_parse_type,   "src/parse/cm_type.c",   "out/cm_type.o");
+CM_COMPILE_PARSE_ARGV(AV_parse_ast,    "src/parse/cm_ast.c",    "out/cm_ast.o");
+CM_COMPILE_PARSE_ARGV(AV_parse_scope,  "src/parse/cm_scope.c",  "out/cm_scope.o");
+CM_COMPILE_PARSE_ARGV(AV_parse_parser, "src/parse/cm_parser.c", "out/cm_parser.o");
+CM_COMPILE_PARSE_ARGV(AV_parse_stmt,    "src/parse/cm_parse_stmt.c",    "out/cm_parse_stmt.o");
+CM_COMPILE_PARSE_ARGV(AV_parse_expr,    "src/parse/cm_parse_expr.c",    "out/cm_parse_expr.o");
+CM_COMPILE_PARSE_ARGV(AV_parse_init,    "src/parse/cm_parse_init.c",    "out/cm_parse_init.o");
+CM_COMPILE_PARSE_ARGV(AV_parse_generic, "src/parse/cm_parse_generic.c", "out/cm_parse_generic.o");
+CM_COMPILE_PARSE_ARGV(AV_parse_attr,    "src/parse/cm_parse_attr.c",    "out/cm_parse_attr.o");
+CM_COMPILE_PARSE_ARGV(AV_parse_decl,    "src/parse/cm_parse_decl.c",    "out/cm_parse_decl.o");
+CM_COMPILE_PARSE_ARGV(AV_parse_dump,    "src/parse/cm_ast_dump.c",      "out/cm_ast_dump.o");
+CM_COMPILE_PARSE_ARGV(AV_parse_main,    "src/parse/cmparse_main.c",     "out/cmparse_main.o");
+
+// cm_cppdrv shares the cpp include surface.
+CM_COMPILE_CPP_ARGV(AV_cpp_cppdrv, "src/cpp/cm_cppdrv.c", "out/cm_cppdrv.o");
+
 // THE graph. Node names are the stable sort key (docs/11 §2.5). Names are chosen
 // so the lexicographic order respects dependencies (compiles < archive < link <
 // phony), but the scheduler also enforces real edges below.
@@ -371,17 +482,37 @@ static const cm_step cm_graph[] = {
     { "cpp/cm_macro",        CPP_macro_in,    CPP_macro_out,    AV_cpp_macro,  0 },
     { "cpp/cm_ppexpr",       CPP_ppexpr_in,   CPP_ppexpr_out,   AV_cpp_ppexpr, 0 },
     { "cpp/cm_ppout",        CPP_ppout_in,    CPP_ppout_out,    AV_cpp_ppout,  0 },
+    { "cpp/cm_cppdrv",       CPP_cppdrv_in,   CPP_cppdrv_out,   AV_cpp_cppdrv, 0 },
     { "cpp/cmcpp_main",      CPP_main_in,     CPP_main_out,     AV_cpp_main,   0 },
+    // --- parse (M2 frontend) compiles ---
+    { "parse/cm_ast",        PARSE_ast_in,    PARSE_ast_out,    AV_parse_ast,    0 },
+    { "parse/cm_parser",     PARSE_parser_in, PARSE_parser_out, AV_parse_parser, 0 },
+    { "parse/cm_parse_expr",    PARSE_expr_in,    PARSE_expr_out,    AV_parse_expr,    0 },
+    { "parse/cm_parse_stmt",    PARSE_stmt_in,    PARSE_stmt_out,    AV_parse_stmt,    0 },
+    { "parse/cm_scope",      PARSE_scope_in,  PARSE_scope_out,  AV_parse_scope,  0 },
+    { "parse/cm_token",      PARSE_token_in,  PARSE_token_out,  AV_parse_token,  0 },
+    { "parse/cm_type",       PARSE_type_in,   PARSE_type_out,   AV_parse_type,   0 },
+    { "parse/cm_parse_init",    PARSE_init_in,    PARSE_init_out,    AV_parse_init,    0 },
+    { "parse/cm_parse_generic", PARSE_generic_in, PARSE_generic_out, AV_parse_generic, 0 },
+    { "parse/cm_parse_attr",    PARSE_attr_in,    PARSE_attr_out,    AV_parse_attr,    0 },
+    { "parse/cm_parse_decl",    PARSE_decl_in,    PARSE_decl_out,    AV_parse_decl,    0 },
+    { "parse/cm_ast_dump",      PARSE_dump_in,    PARSE_dump_out,    AV_parse_dump,    0 },
+    { "parse/cmparse_main",     PARSE_main_in,    PARSE_main_out,    AV_parse_main,    0 },
     // --- cmcpp binary ---
     { "bin/cmcpp",           CMCPP_in,        CMCPP_out,        CMCPP_argv,  0 },
+    // --- cmparse binary (M2 front-end) ---
+    { "bin/cmparse",         CMPARSE_in,      CMPARSE_out,      CMPARSE_argv, 0 },
     // --- test binaries ---
     { "test/support_smoke",  TEST_smoke_in,   TEST_smoke_out,   TEST_smoke_argv, 0 },
     { "test/determinism",    DET_in,          DET_out,          DET_argv,    0 },
     { "test/cpp_torture",    CPPT_in,         CPPT_out,         CPPT_argv,   0 },
+    { "test/parse_conformance", PCONF_in,     PCONF_out,        PCONF_argv,  0 },
     // --- phony aggregates ---
+    { "parse",               PARSE_ALL_in,    PHONY_none,       PHONY_none,  CM_STEP_PHONY },
     { "test",                TEST_in,         PHONY_none,       PHONY_none,  CM_STEP_PHONY },
     { "all",                 ALL_in,          PHONY_none,       PHONY_none,  CM_STEP_PHONY },
     { "cpp-torture",         CPPT_RUN_in,     PHONY_none,       CPPT_RUN_argv, CM_STEP_ALWAYS },
+    { "parse-conformance",   PCONF_RUN_in,    PHONY_none,       PCONF_RUN_argv, CM_STEP_ALWAYS },
 };
 static constexpr size_t CM_GRAPH_N = sizeof cm_graph / sizeof cm_graph[0];
 

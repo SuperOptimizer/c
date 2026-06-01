@@ -1,0 +1,17 @@
+;; cm-dump ast v1 std=gnu23 target=x86_64-linux
+translation-unit#16
+  func-decl#15 name=outer type=func(int) returning int
+    compound#14
+      decl-stmt#7
+        func-decl#6 name=inner type=func(int) returning int
+          compound#5
+            return#4
+              binary#3 op=*
+                declref#1 name=y
+                int-lit#2 raw=2
+      return#13
+        binary#12 op=+
+          call#10
+            declref#8 name=inner
+            declref#9 name=x
+          int-lit#11 raw=1

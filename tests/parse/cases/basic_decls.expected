@@ -1,0 +1,14 @@
+;; cm-dump ast v1 std=c23 target=x86_64-linux
+translation-unit#13
+  var-decl#2 name=g type=int
+    int-lit#1 raw=7
+  var-decl#4 name=name static type=ptr to char const
+    string-lit#3 raw="cm"
+  var-decl#5 name=pi extern type=double
+  decl-stmt#9
+    var-decl#6 name=a type=int
+    var-decl#7 name=b type=int
+    var-decl#8 name=c type=int
+  typedef-decl#10 name=ulong_t typedef type=unsigned long
+  func-decl#12 name=noop type=func() returning void
+    compound#11

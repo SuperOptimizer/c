@@ -1,0 +1,42 @@
+;; cm-dump ast v1 std=c23 target=x86_64-linux
+translation-unit#41
+  record-decl#1 struct tag=P
+    field-member name=x type=int
+    field-member name=y type=int
+  var-decl#19 name=pts type=array[N] of struct P (incomplete)
+    init-list#18
+      designated-init#7
+        designator-index#4
+          int-lit#3 raw=0
+        designator-field#5
+        int-lit#6 raw=1
+      designated-init#17
+        designator-index#9
+          int-lit#8 raw=1
+        init-list#16
+          designated-init#12
+            designator-field#10
+            int-lit#11 raw=2
+          designated-init#15
+            designator-field#13
+            int-lit#14 raw=3
+  var-decl#30 name=arr type=array[N] of int
+    init-list#29
+      designated-init#24
+        designator-index#22
+          int-lit#21 raw=2
+        int-lit#23 raw=9
+      designated-init#28
+        designator-index#26
+          int-lit#25 raw=4
+        int-lit#27 raw=1
+  var-decl#40 name=q type=struct P (incomplete)
+    compound-lit#39
+      type-expr#38 type=struct P (incomplete)
+      init-list#37
+        designated-init#33
+          designator-field#31
+          int-lit#32 raw=5
+        designated-init#36
+          designator-field#34
+          int-lit#35 raw=6

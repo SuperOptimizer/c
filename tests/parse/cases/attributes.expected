@@ -1,0 +1,8 @@
+;; cm-dump ast v1 std=gnu23 target=x86_64-linux
+translation-unit#13
+  func-decl#3 name=f type=func() returning int
+  var-decl#6 name=old_var type=int
+  record-decl#9 struct tag=S
+    field-member name=a type=int
+    field-member name=b type=char
+  func-decl#12 name=h type=func() returning int

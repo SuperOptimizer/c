@@ -1,0 +1,12 @@
+;; cm-dump ast v1 std=c23 target=x86_64-linux
+translation-unit#11
+  typedef-decl#1 name=T typedef type=int
+  var-decl#2 name=a type=ptr to typedef-name T
+  var-decl#3 name=b type=typedef-name T
+  func-decl#10 name=main type=func() returning int
+    compound#9
+      decl-stmt#6
+        var-decl#5 name=x type=typedef-name T
+          int-lit#4 raw=0
+      return#8
+        declref#7 name=x

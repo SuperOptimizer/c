@@ -1,0 +1,60 @@
+;; cm-dump ast v1 std=c23 target=x86_64-linux
+translation-unit#59
+  func-decl#58 name=f type=func(int) returning int
+    compound#57
+      decl-stmt#3
+        var-decl#2 name=s type=int
+          int-lit#1 raw=0
+      for#15
+        var-decl#5 name=i type=int
+          int-lit#4 raw=0
+        binary#8 op=<
+          declref#6 name=i
+          declref#7 name=n
+        unary#10 postfix op=++
+          declref#9 name=i
+        expr-stmt#14
+          assign#13 op=+=
+            declref#11 name=s
+            declref#12 name=i
+      while#29
+        binary#18 op=>
+          declref#16 name=s
+          int-lit#17 raw=0
+        compound#28
+          expr-stmt#21
+            unary#20 postfix op=--
+              declref#19 name=s
+          if#27
+            binary#24 op===
+              declref#22 name=s
+              int-lit#23 raw=3
+            break#25
+            continue#26
+      do#37
+        compound#33
+          expr-stmt#32
+            unary#31 postfix op=++
+              declref#30 name=s
+        binary#36 op=<
+          declref#34 name=s
+          int-lit#35 raw=5
+      switch#52
+        declref#38 name=n
+        compound#51
+          case#44
+            int-lit#39 raw=1
+            expr-stmt#43
+              assign#42 op==
+                declref#40 name=s
+                int-lit#41 raw=1
+          break#45
+          default#50
+            expr-stmt#49
+              assign#48 op==
+                declref#46 name=s
+                int-lit#47 raw=0
+      goto#53 name=done
+      label#56 name=done
+        return#55
+          declref#54 name=s

@@ -1,0 +1,15 @@
+;; cm-dump ast v1 std=c23 target=x86_64-linux
+translation-unit#14
+  func-decl#13 name=f type=func(int) returning int
+    compound#12
+      return#11
+        generic#10
+          declref#1 name=x
+          generic-assoc#4
+            type-expr#2 type=int
+            int-lit#3 raw=1
+          generic-assoc#7
+            type-expr#5 type=long
+            int-lit#6 raw=2
+          generic-assoc#9
+            int-lit#8 raw=0
