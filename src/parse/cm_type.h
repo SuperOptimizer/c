@@ -190,6 +190,10 @@ typedef struct cm_type_ctx cm_type_ctx;
 
 [[nodiscard]] cm_status cm_type_ctx_create(cm_type_ctx **out, cm_arena *arena);
 
+// The arena backing `tc` (for sema's type-rule allocations: canonical nodes,
+// promoted/UAC result types, composite types). Additive accessor; M2 unaffected.
+[[nodiscard]] cm_arena *cm_type_ctx_arena(cm_type_ctx *tc);
+
 // Get the shared unqualified builtin singleton for a builtin `kind` (VOID..NULLPTR_T,
 // not the derived kinds). For derived/qualified types use the constructors below.
 // Aborts (programmer error) if `kind` is not a builtin scalar kind.

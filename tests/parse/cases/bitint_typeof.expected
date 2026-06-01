@@ -1,7 +1,7 @@
 ;; cm-dump ast v1 std=c23 target=x86_64-linux
 translation-unit#11
-  var-decl#1 name=big type=_BitInt(0)
-  var-decl#2 name=small type=_BitInt(0)
+  var-decl#1 name=big type=_BitInt(128)
+  var-decl#2 name=small type=_BitInt(7)
   var-decl#4 name=x type=int
     int-lit#3 raw=3
   var-decl#7 name=y type=typeof(...)

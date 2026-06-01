@@ -1,0 +1,2 @@
+int conflict;
+float conflict;

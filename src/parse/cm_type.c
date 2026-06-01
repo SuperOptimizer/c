@@ -17,6 +17,10 @@ cm_status cm_type_ctx_create(cm_type_ctx **out, cm_arena *arena) {
     return CM_OK;
 }
 
+cm_arena *cm_type_ctx_arena(cm_type_ctx *tc) {
+    return tc ? tc->arena : nullptr;
+}
+
 static bool is_builtin_scalar(cm_type_kind k) {
     return k >= CM_TYPE_VOID && k < CM_TYPE__BUILTIN_COUNT;
 }

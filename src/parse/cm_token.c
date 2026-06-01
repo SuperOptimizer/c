@@ -251,6 +251,98 @@ cm_status cm_token_converter_create(cm_token_converter **out, cm_arena *arena,
     return CM_OK;
 }
 
+// ---------------------------------------------------------------------------
+// Integer pp-number decoding (docs/04 §6.1). Determines base + suffix flags and
+// folds the integer value into lit->v.u64. Pure (no host strtoull into output):
+// digit-by-digit accumulation in uint64_t with wraparound matching cm_apint at
+// 64 bits (sema widens/diagnoses overflow against the chosen type later). This
+// only FILLS previously-zero value/flags; the AST dump prints only `raw`, so M2
+// goldens are unaffected.
+static void decode_int_literal(const char *s, size_t len, cm_literal *lit) {
+    size_t i = 0;
+    unsigned base = 10;
+    cm_litflags bflag = CM_LITF_NONE;
+    if (len >= 2 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) {
+        base = 16; i = 2; bflag = CM_LITF_HEX;
+    } else if (len >= 2 && s[0] == '0' && (s[1] == 'b' || s[1] == 'B')) {
+        base = 2; i = 2; bflag = CM_LITF_BINARY;
+    } else if (len >= 1 && s[0] == '0') {
+        // A lone "0" is decimal-valued but octal-form; flag only when >1 digit.
+        base = 8; bflag = CM_LITF_OCTAL;
+    }
+    uint64_t v = 0;
+    size_t digits_end = i;
+    for (size_t j = i; j < len; ++j) {
+        char c = s[j];
+        unsigned d;
+        if (c >= '0' && c <= '9') d = (unsigned)(c - '0');
+        else if (c >= 'a' && c <= 'f') d = (unsigned)(c - 'a') + 10u;
+        else if (c >= 'A' && c <= 'F') d = (unsigned)(c - 'A') + 10u;
+        else if (c == '\'') continue;   // C23 digit separator
+        else break;                      // start of suffix
+        if (d >= base) break;
+        v = v * base + d;
+        digits_end = j + 1;
+    }
+    // Suffix scan over the remainder (order-independent: u/l/ll/wb).
+    cm_litflags sflag = CM_LITF_NONE;
+    for (size_t j = digits_end; j < len; ++j) {
+        char c = s[j];
+        if (c == 'u' || c == 'U') sflag |= CM_LITF_U;
+        else if (c == 'l' || c == 'L') {
+            if (j + 1 < len && (s[j + 1] == 'l' || s[j + 1] == 'L')) {
+                sflag |= CM_LITF_LL; ++j;
+            } else sflag |= CM_LITF_L;
+        } else if ((c == 'w' || c == 'W') &&
+                   j + 1 < len && (s[j + 1] == 'b' || s[j + 1] == 'B')) {
+            sflag |= CM_LITF_WB; ++j;
+        }
+    }
+    lit->flags = bflag | sflag;
+    lit->v.u64 = v;
+}
+
+// Character-constant code value (docs/04 §6.1). Handles the common single-char
+// and simple escape forms; multichar packs big-endian per docs/13 §04-OQ5. This
+// is best-effort for value folding; full UCN decoding is the token area's remit.
+static void decode_char_literal(const char *s, size_t len, cm_literal *lit) {
+    size_t i = 0;
+    // Skip an encoding prefix (L, u, U, u8).
+    if (i < len && (s[i] == 'L' || s[i] == 'u' || s[i] == 'U')) {
+        if (s[i] == 'u' && i + 1 < len && s[i + 1] == '8') i += 2; else i += 1;
+    }
+    if (i < len && s[i] == '\'') ++i;
+    uint64_t v = 0;
+    unsigned count = 0;
+    while (i < len && s[i] != '\'') {
+        unsigned char ch;
+        if (s[i] == '\\' && i + 1 < len) {
+            ++i;
+            char e = s[i++];
+            switch (e) {
+                case 'n': ch = '\n'; break;
+                case 't': ch = '\t'; break;
+                case 'r': ch = '\r'; break;
+                case '0': ch = '\0'; break;
+                case '\\': ch = '\\'; break;
+                case '\'': ch = '\''; break;
+                case '"': ch = '"'; break;
+                case 'a': ch = '\a'; break;
+                case 'b': ch = '\b'; break;
+                case 'f': ch = '\f'; break;
+                case 'v': ch = '\v'; break;
+                default: ch = (unsigned char)e; break;
+            }
+        } else {
+            ch = (unsigned char)s[i++];
+        }
+        v = (v << 8) | ch;   // big-endian multichar pack
+        ++count;
+    }
+    (void)count;
+    lit->v.u64 = v;
+}
+
 static cm_pptok pull(cm_token_converter *cv) {
     if (cv->have_pending) {
         cv->have_pending = false;
@@ -312,13 +404,19 @@ cm_token cm_token_next(cm_token_converter *cv) {
                     .flags = is_float ? CM_LITF_FLOAT_FORM : CM_LITF_NONE,
                     .raw = pt.spelling,
                 };
+                if (!is_float)
+                    decode_int_literal(s, len, &tok.lit);
                 return tok;
             }
 
-            case CM_PPTOK_CHARCONST:
+            case CM_PPTOK_CHARCONST: {
                 tok.kind = CM_TOK_CHAR_LIT;
                 tok.lit = (cm_literal){ .raw = pt.spelling, .unit_size = 1 };
+                size_t clen = 0;
+                const char *cs = cm_intern_str(cv->in, pt.spelling, &clen);
+                decode_char_literal(cs, clen, &tok.lit);
                 return tok;
+            }
 
             case CM_PPTOK_STRINGLIT: {
                 // Phase 6: concatenate adjacent string literals. The skeleton

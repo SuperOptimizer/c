@@ -182,6 +182,11 @@ static const char *const SUP_status_in[]   = { "src/support/cm_status.c", nullpt
 static const char *const SUP_status_out[]  = { "out/cm_status.o", nullptr };
 static const char *const SUP_plat_in[]     = { "src/support/cm_platform_posix.c", nullptr };
 static const char *const SUP_plat_out[]    = { "out/cm_platform_posix.o", nullptr };
+// M3 arbitrary-precision arithmetic (docs/04 §8.5) — part of libcm_support.
+static const char *const SUP_apint_in[]    = { "src/support/cm_apint.c", nullptr };
+static const char *const SUP_apint_out[]   = { "out/cm_apint.o", nullptr };
+static const char *const SUP_apfloat_in[]  = { "src/support/cm_apfloat.c", nullptr };
+static const char *const SUP_apfloat_out[] = { "out/cm_apfloat.o", nullptr };
 
 // diag sub-area of libcm_support (docs/03).
 static const char *const DIAG_loc_in[]     = { "src/diag/cm_loc.c", nullptr };
@@ -245,6 +250,26 @@ static const char *const PARSE_dump_out[]   = { "out/cm_ast_dump.o", nullptr };
 static const char *const PARSE_main_in[]    = { "src/parse/cmparse_main.c", nullptr };
 static const char *const PARSE_main_out[]   = { "out/cmparse_main.o", nullptr };
 
+// --- sema (M3 frontend) compile inputs/outputs ---
+static const char *const SEMA_layout_in[]  = { "src/sema/cm_target_layout.c", nullptr };
+static const char *const SEMA_layout_out[] = { "out/cm_target_layout.o", nullptr };
+static const char *const SEMA_rules_in[]   = { "src/sema/cm_type_rules.c", nullptr };
+static const char *const SEMA_rules_out[]  = { "out/cm_type_rules.o", nullptr };
+static const char *const SEMA_sema_in[]    = { "src/sema/cm_sema.c", nullptr };
+static const char *const SEMA_sema_out[]   = { "out/cm_sema.o", nullptr };
+static const char *const SEMA_decl_in[]    = { "src/sema/cm_sema_decl.c", nullptr };
+static const char *const SEMA_decl_out[]   = { "out/cm_sema_decl.o", nullptr };
+static const char *const SEMA_expr_in[]    = { "src/sema/cm_sema_expr.c", nullptr };
+static const char *const SEMA_expr_out[]   = { "out/cm_sema_expr.o", nullptr };
+static const char *const SEMA_stmt_in[]    = { "src/sema/cm_sema_stmt.c", nullptr };
+static const char *const SEMA_stmt_out[]   = { "out/cm_sema_stmt.o", nullptr };
+static const char *const SEMA_const_in[]   = { "src/sema/cm_sema_const.c", nullptr };
+static const char *const SEMA_const_out[]  = { "out/cm_sema_const.o", nullptr };
+static const char *const SEMA_init_in[]    = { "src/sema/cm_sema_init.c", nullptr };
+static const char *const SEMA_init_out[]   = { "out/cm_sema_init.o", nullptr };
+static const char *const SEMA_main_in[]    = { "src/sema/cmcc_main.c", nullptr };
+static const char *const SEMA_main_out[]   = { "out/cmcc_main.o", nullptr };
+
 // Phony aggregate that builds the whole M2 parse seam (objects only for now).
 static const char *const PARSE_ALL_in[] = {
     "out/cm_token.o", "out/cm_type.o", "out/cm_ast.o",
@@ -253,6 +278,12 @@ static const char *const PARSE_ALL_in[] = {
     "out/cm_parse_init.o", "out/cm_parse_generic.o", "out/cm_parse_attr.o",
     "out/cm_parse_decl.o", "out/cm_ast_dump.o",
     "out/cmparse",
+    // M3 sema seam objects (build alongside the parse seam).
+    "out/cm_target_layout.o", "out/cm_type_rules.o", "out/cm_sema.o",
+    "out/cm_sema_decl.o",
+    "out/cm_sema_expr.o", "out/cm_sema_stmt.o",
+    "out/cm_sema_const.o", "out/cm_sema_init.o",
+    "out/cmcc",
     nullptr,
 };
 
@@ -280,6 +311,59 @@ static const char *const CMPARSE_argv[] = {
     "out/cm_cppdrv.o", "out/cm_lex.o", "out/cm_macro.o", "out/cm_ppexpr.o",
     "out/cm_directive.o", "out/cm_include.o", "out/cm_ppout.o",
     "out/libcm_support.a", "-o", "out/cmparse", nullptr,
+};
+
+// The cmcc binary: the M3 frontend (cpp -> phase7a -> parse -> SEMA). Links the
+// parse seam + all sema objects + the shared cpp driver + the support archive.
+static const char *const CMCC_in[] = {
+    "out/cmcc_main.o",
+    "out/cm_ast_dump.o",
+    "out/cm_token.o", "out/cm_type.o", "out/cm_ast.o", "out/cm_scope.o",
+    "out/cm_parser.o", "out/cm_parse_decl.o", "out/cm_parse_expr.o",
+    "out/cm_parse_stmt.o", "out/cm_parse_init.o", "out/cm_parse_generic.o",
+    "out/cm_parse_attr.o",
+    "out/cm_target_layout.o", "out/cm_type_rules.o", "out/cm_sema.o",
+    "out/cm_sema_decl.o", "out/cm_sema_expr.o", "out/cm_sema_stmt.o",
+    "out/cm_sema_const.o", "out/cm_sema_init.o",
+    "out/cm_cppdrv.o", "out/cm_lex.o", "out/cm_macro.o", "out/cm_ppexpr.o",
+    "out/cm_directive.o", "out/cm_include.o", "out/cm_ppout.o",
+    "out/libcm_support.a", nullptr,
+};
+static const char *const CMCC_out[] = { "out/cmcc", nullptr };
+static const char *const CMCC_argv[] = {
+    CM_CC, CM_CSTD, CM_CWARN_0, CM_CWARN_1, CM_CWARN_2,
+    "out/cmcc_main.o",
+    "out/cm_ast_dump.o",
+    "out/cm_token.o", "out/cm_type.o", "out/cm_ast.o", "out/cm_scope.o",
+    "out/cm_parser.o", "out/cm_parse_decl.o", "out/cm_parse_expr.o",
+    "out/cm_parse_stmt.o", "out/cm_parse_init.o", "out/cm_parse_generic.o",
+    "out/cm_parse_attr.o",
+    "out/cm_target_layout.o", "out/cm_type_rules.o", "out/cm_sema.o",
+    "out/cm_sema_decl.o", "out/cm_sema_expr.o", "out/cm_sema_stmt.o",
+    "out/cm_sema_const.o", "out/cm_sema_init.o",
+    "out/cm_cppdrv.o", "out/cm_lex.o", "out/cm_macro.o", "out/cm_ppexpr.o",
+    "out/cm_directive.o", "out/cm_include.o", "out/cm_ppout.o",
+    "out/libcm_support.a", "-o", "out/cmcc", nullptr,
+};
+
+// sema-conformance: the M3 accept/reject/std-gating golden + determinism suite
+// (docs/12 M3 gate). The harness shells the cmcc binary over tests/sema/*,
+// asserts the accept corpus type-checks with zero errors, asserts each reject
+// case emits the expected diagnostic substring, checks std-gating, and re-runs
+// to assert byte-identical determinism.
+static const char *const SCONF_in[]  = {
+    "tests/sema/run_sema_conformance.c", "out/cmcc", nullptr,
+};
+static const char *const SCONF_out[] = { "out/sema_conformance", nullptr };
+static const char *const SCONF_argv[] = {
+    CM_CC, CM_CSTD, CM_CWARN_0, CM_CWARN_1, CM_CWARN_2,
+    "tests/sema/run_sema_conformance.c", "-o", "out/sema_conformance", nullptr,
+};
+static const char *const SCONF_RUN_in[] = {
+    "out/sema_conformance", "out/cmcc", nullptr,
+};
+static const char *const SCONF_RUN_argv[] = {
+    "out/sema_conformance", "out/cmcc", "tests/sema", nullptr,
 };
 
 // parse-conformance: the M2 accept/reject golden + determinism suite (docs/12 M2
@@ -342,7 +426,8 @@ static const char *const SUP_ar_in[] = {
     "out/cm_arena.o", "out/cm_vector.o", "out/cm_hashmap.o",
     "out/cm_interner.o", "out/cm_sort.o", "out/cm_bytesink.o",
     "out/cm_textout.o", "out/cm_io.o", "out/cm_status.o",
-    "out/cm_platform_posix.o", "out/cm_loc.o", "out/cm_source.o",
+    "out/cm_platform_posix.o", "out/cm_apint.o", "out/cm_apfloat.o",
+    "out/cm_loc.o", "out/cm_source.o",
     "out/cm_diag.o", "out/cm_diag_engine.o", "out/cm_diag_render.o", nullptr,
 };
 static const char *const SUP_ar_out[] = { "out/libcm_support.a", nullptr };
@@ -351,7 +436,8 @@ static const char *const SUP_ar_argv[] = {
     "out/cm_arena.o", "out/cm_vector.o", "out/cm_hashmap.o",
     "out/cm_interner.o", "out/cm_sort.o", "out/cm_bytesink.o",
     "out/cm_textout.o", "out/cm_io.o", "out/cm_status.o",
-    "out/cm_platform_posix.o", "out/cm_loc.o", "out/cm_source.o",
+    "out/cm_platform_posix.o", "out/cm_apint.o", "out/cm_apfloat.o",
+    "out/cm_loc.o", "out/cm_source.o",
     "out/cm_diag.o", "out/cm_diag_engine.o", "out/cm_diag_render.o", nullptr,
 };
 
@@ -382,11 +468,12 @@ static const char *const PHONY_none[] = { nullptr };
 static const char *const ALL_in[]  = {
     "out/libcm_support.a", "out/test_support_smoke",
     "out/cm_determinism_check", "out/cmcpp", "out/cpp_torture",
-    "out/cmparse", "out/parse_conformance", nullptr,
+    "out/cmparse", "out/parse_conformance",
+    "out/cmcc", "out/sema_conformance", nullptr,
 };
 static const char *const TEST_in[] = {
     "out/test_support_smoke", "out/cm_determinism_check",
-    "out/cpp_torture", "out/parse_conformance", nullptr,
+    "out/cpp_torture", "out/parse_conformance", "out/sema_conformance", nullptr,
 };
 
 // One compile step's argv. Each compile node owns its own argv array so the
@@ -407,6 +494,8 @@ CM_COMPILE_ARGV(AV_textout,  "src/support/cm_textout.c",        "out/cm_textout.
 CM_COMPILE_ARGV(AV_io,       "src/support/cm_io.c",             "out/cm_io.o");
 CM_COMPILE_ARGV(AV_status,   "src/support/cm_status.c",         "out/cm_status.o");
 CM_COMPILE_ARGV(AV_plat,     "src/support/cm_platform_posix.c", "out/cm_platform_posix.o");
+CM_COMPILE_ARGV(AV_apint,    "src/support/cm_apint.c",          "out/cm_apint.o");
+CM_COMPILE_ARGV(AV_apfloat,  "src/support/cm_apfloat.c",        "out/cm_apfloat.o");
 CM_COMPILE_ARGV(AV_loc,      "src/diag/cm_loc.c",               "out/cm_loc.o");
 CM_COMPILE_ARGV(AV_srcmgr,   "src/diag/cm_source.c",            "out/cm_source.o");
 CM_COMPILE_ARGV(AV_diag,     "src/diag/cm_diag.c",              "out/cm_diag.o");
@@ -452,11 +541,45 @@ CM_COMPILE_PARSE_ARGV(AV_parse_main,    "src/parse/cmparse_main.c",     "out/cmp
 // cm_cppdrv shares the cpp include surface.
 CM_COMPILE_CPP_ARGV(AV_cpp_cppdrv, "src/cpp/cm_cppdrv.c", "out/cm_cppdrv.o");
 
+// sema objects (M3) need the support + diag + cpp + parse + sema include dirs.
+#define CM_COMPILE_SEMA_ARGV(name, src, obj)                                  \
+    static const char *const name[] = {                                       \
+        CM_CC, CM_CSTD, CM_CWARN_0, CM_CWARN_1, CM_CWARN_2,                    \
+        "-Isrc/support", "-Isrc/diag", "-Isrc/cpp", "-Isrc/parse",            \
+        "-Isrc/sema", "-c", (src), "-o", (obj), nullptr,                      \
+    }
+CM_COMPILE_SEMA_ARGV(AV_sema_layout, "src/sema/cm_target_layout.c", "out/cm_target_layout.o");
+CM_COMPILE_SEMA_ARGV(AV_sema_rules,  "src/sema/cm_type_rules.c",    "out/cm_type_rules.o");
+CM_COMPILE_SEMA_ARGV(AV_sema_decl,   "src/sema/cm_sema_decl.c",     "out/cm_sema_decl.o");
+CM_COMPILE_SEMA_ARGV(AV_sema_expr,   "src/sema/cm_sema_expr.c",     "out/cm_sema_expr.o");
+CM_COMPILE_SEMA_ARGV(AV_sema_stmt,   "src/sema/cm_sema_stmt.c",     "out/cm_sema_stmt.o");
+CM_COMPILE_SEMA_ARGV(AV_sema_const,  "src/sema/cm_sema_const.c",    "out/cm_sema_const.o");
+CM_COMPILE_SEMA_ARGV(AV_sema_init,   "src/sema/cm_sema_init.c",     "out/cm_sema_init.o");
+CM_COMPILE_SEMA_ARGV(AV_sema_main,   "src/sema/cmcc_main.c",        "out/cmcc_main.o");
+
+// cm_sema.c is compiled with the per-area "real hook present" gates so each
+// matching stub is dropped (the real definitions live in the area objects):
+//   - CM_SEMA_HAVE_CHECK_DECL -> cm_sema_decl.o   (Area A)
+//   - CM_SEMA_HAVE_TYPE_EXPR  -> cm_sema_expr.o   (Area B)
+//   - CM_SEMA_HAVE_CHECK_STMT -> cm_sema_stmt.o   (Area C)
+//   - CM_SEMA_HAVE_EVAL       -> cm_sema_const.o  (Area D)
+//   - CM_SEMA_HAVE_CHECK_INIT -> cm_sema_init.o   (Area D)
+static const char *const AV_sema_sema[] = {
+    CM_CC, CM_CSTD, CM_CWARN_0, CM_CWARN_1, CM_CWARN_2,
+    "-Isrc/support", "-Isrc/diag", "-Isrc/cpp", "-Isrc/parse", "-Isrc/sema",
+    "-DCM_SEMA_HAVE_CHECK_DECL=1",
+    "-DCM_SEMA_HAVE_TYPE_EXPR=1", "-DCM_SEMA_HAVE_CHECK_STMT=1",
+    "-DCM_SEMA_HAVE_EVAL=1", "-DCM_SEMA_HAVE_CHECK_INIT=1",
+    "-c", "src/sema/cm_sema.c", "-o", "out/cm_sema.o", nullptr,
+};
+
 // THE graph. Node names are the stable sort key (docs/11 §2.5). Names are chosen
 // so the lexicographic order respects dependencies (compiles < archive < link <
 // phony), but the scheduler also enforces real edges below.
 static const cm_step cm_graph[] = {
     // --- libcm_support compiles ---
+    { "support/cm_apfloat",  SUP_apfloat_in,  SUP_apfloat_out,  AV_apfloat,  0 },
+    { "support/cm_apint",    SUP_apint_in,    SUP_apint_out,    AV_apint,    0 },
     { "support/cm_arena",    SUP_arena_in,    SUP_arena_out,    AV_arena,    0 },
     { "support/cm_bytesink", SUP_bytesink_in, SUP_bytesink_out, AV_bytesink, 0 },
     { "support/cm_hashmap",  SUP_hashmap_in,  SUP_hashmap_out,  AV_hashmap,  0 },
@@ -498,21 +621,35 @@ static const cm_step cm_graph[] = {
     { "parse/cm_parse_decl",    PARSE_decl_in,    PARSE_decl_out,    AV_parse_decl,    0 },
     { "parse/cm_ast_dump",      PARSE_dump_in,    PARSE_dump_out,    AV_parse_dump,    0 },
     { "parse/cmparse_main",     PARSE_main_in,    PARSE_main_out,    AV_parse_main,    0 },
+    // --- sema (M3 frontend) compiles ---
+    { "sema/cm_target_layout", SEMA_layout_in, SEMA_layout_out, AV_sema_layout, 0 },
+    { "sema/cm_type_rules",    SEMA_rules_in,  SEMA_rules_out,  AV_sema_rules,  0 },
+    { "sema/cm_sema",          SEMA_sema_in,   SEMA_sema_out,   AV_sema_sema,   0 },
+    { "sema/cm_sema_decl",     SEMA_decl_in,   SEMA_decl_out,   AV_sema_decl,   0 },
+    { "sema/cm_sema_expr",     SEMA_expr_in,   SEMA_expr_out,   AV_sema_expr,   0 },
+    { "sema/cm_sema_stmt",     SEMA_stmt_in,   SEMA_stmt_out,   AV_sema_stmt,   0 },
+    { "sema/cm_sema_const",    SEMA_const_in,  SEMA_const_out,  AV_sema_const,  0 },
+    { "sema/cm_sema_init",     SEMA_init_in,   SEMA_init_out,   AV_sema_init,   0 },
+    { "sema/cmcc_main",        SEMA_main_in,   SEMA_main_out,   AV_sema_main,   0 },
     // --- cmcpp binary ---
     { "bin/cmcpp",           CMCPP_in,        CMCPP_out,        CMCPP_argv,  0 },
     // --- cmparse binary (M2 front-end) ---
     { "bin/cmparse",         CMPARSE_in,      CMPARSE_out,      CMPARSE_argv, 0 },
+    // --- cmcc binary (M3 front-end) ---
+    { "bin/cmcc",            CMCC_in,         CMCC_out,         CMCC_argv,   0 },
     // --- test binaries ---
     { "test/support_smoke",  TEST_smoke_in,   TEST_smoke_out,   TEST_smoke_argv, 0 },
     { "test/determinism",    DET_in,          DET_out,          DET_argv,    0 },
     { "test/cpp_torture",    CPPT_in,         CPPT_out,         CPPT_argv,   0 },
     { "test/parse_conformance", PCONF_in,     PCONF_out,        PCONF_argv,  0 },
+    { "test/sema_conformance", SCONF_in,      SCONF_out,        SCONF_argv,  0 },
     // --- phony aggregates ---
     { "parse",               PARSE_ALL_in,    PHONY_none,       PHONY_none,  CM_STEP_PHONY },
     { "test",                TEST_in,         PHONY_none,       PHONY_none,  CM_STEP_PHONY },
     { "all",                 ALL_in,          PHONY_none,       PHONY_none,  CM_STEP_PHONY },
     { "cpp-torture",         CPPT_RUN_in,     PHONY_none,       CPPT_RUN_argv, CM_STEP_ALWAYS },
     { "parse-conformance",   PCONF_RUN_in,    PHONY_none,       PCONF_RUN_argv, CM_STEP_ALWAYS },
+    { "sema-conformance",    SCONF_RUN_in,    PHONY_none,       SCONF_RUN_argv, CM_STEP_ALWAYS },
 };
 static constexpr size_t CM_GRAPH_N = sizeof cm_graph / sizeof cm_graph[0];
 

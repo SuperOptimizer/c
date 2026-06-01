@@ -1,0 +1,1038 @@
+// cm_sema_decl.c — M3 Area A: declaration semantics (docs/04 §8.1).
+//
+// Implements sema_check_decl: the §8.1 machinery for the verified-typed-AST.
+// Responsibilities (post-parse AST walk, no CMIR):
+//   * storage class + function-specifier validation, linkage (external/internal/
+//     none) and storage-duration computation;
+//   * redeclaration: name-space lookup, compatibility + composite-type merge,
+//     tentative-definition / multiple-definition diagnostics;
+//   * tag handling: struct/union/enum declaration + completion, member layout via
+//     cm_target_layout, enum-constant value assignment with cm_apint and C23
+//     fixed-underlying-type;
+//   * typedef redefinition rules (C11+ identical-type redef allowed);
+//   * C23 'auto' object type inference from the initializer, and 'constexpr'
+//     objects requiring a constant initializer;
+//   * _Static_assert evaluation;
+//   * alignment specifiers (alignas);
+//   * attribute SEMANTICS via a small registry (applicability + a handful of real
+//     ones; unknown attribute -> -Wattributes warning, not error);
+//   * -std lineage gating of declaration features, with -pedantic-errors turning
+//     the relevant extension diagnostics into errors.
+//
+// All diagnostics route through the M0 engine; every checked node keeps its
+// cm_srcrange. No global mutable state; all storage arena-owned.
+
+#include "cm_sema.h"
+
+#include <stdint.h>
+#include <string.h>
+
+#include "cm_arena.h"
+#include "cm_sema_const.h"
+#include "cm_diag.h"
+#include "cm_diag_engine.h"
+#include "cm_panic.h"
+
+// ---------------------------------------------------------------------------
+// Diagnostic ids + groups local to the sema decl checker. The global catalog
+// assigns canonical numbers later; these only need to be stable for goldens.
+// ---------------------------------------------------------------------------
+enum {
+    CM_DIAG_SEMA_DECL_BASE = 5000,
+    CM_DIAG_REDECL_INCOMPAT,        // conflicting redeclaration (type mismatch)
+    CM_DIAG_REDECL_LINKAGE,         // static after non-static / vice versa
+    CM_DIAG_REDEFINITION,           // two definitions of the same object/function
+    CM_DIAG_TYPEDEF_REDEF,          // incompatible typedef redefinition
+    CM_DIAG_TAG_REDEFINED,          // struct/union/enum tag defined twice
+    CM_DIAG_TAG_KIND_MISMATCH,      // 'struct X' then 'union X'
+    CM_DIAG_STATIC_ASSERT_FAIL,     // _Static_assert failed
+    CM_DIAG_STATIC_ASSERT_NONCONST, // _Static_assert operand not an iconst expr
+    CM_DIAG_CONSTEXPR_NONCONST,     // constexpr object without constant init
+    CM_DIAG_CONSTEXPR_NOINIT,       // constexpr object missing initializer
+    CM_DIAG_AUTO_NOINIT,            // C23 'auto' object without initializer
+    CM_DIAG_AUTO_MULTI,             // 'auto' with extra declarators (not allowed)
+    CM_DIAG_ENUM_VALUE_NONCONST,    // enumerator value not an iconst expr
+    CM_DIAG_ENUM_VALUE_OVERFLOW,    // enumerator value not representable
+    CM_DIAG_DUP_MEMBER,             // duplicate struct/union member name
+    CM_DIAG_BAD_STORAGE,            // invalid storage class in this context
+    CM_DIAG_BAD_ALIGNAS,            // bad alignment specifier
+    CM_DIAG_INIT_BAD_LINKAGE,       // initializer on extern/block-extern decl
+    CM_DIAG_VOID_OBJECT,            // object declared with (incomplete) void type
+    CM_DIAG_ATTR_UNKNOWN,           // unknown attribute -> -Wattributes
+    CM_DIAG_ATTR_NOT_APPLICABLE,    // attribute on wrong entity
+    CM_DIAG_ATTR_DEPRECATED_USE,    // use of a deprecated entity
+    CM_DIAG_EXT_FEATURE,            // a feature beyond the selected -std (extension)
+    CM_DIAG_SEMA_NEG_SIZE,          // negative / zero / non-constant array size
+    CM_DIAG_CONSTEXPR_NARROW,       // constexpr initializer narrows the value
+};
+
+// Warning groups (catalog assigns canonical ids; stable here for goldens).
+enum {
+    CM_SEMA_WGROUP_NONE = 0,
+    CM_SEMA_WGROUP_ATTRIBUTES,      // -Wattributes
+    CM_SEMA_WGROUP_DEPRECATED,      // -Wdeprecated-declarations
+};
+
+// ---------------------------------------------------------------------------
+// Small diagnostic helpers (all route through the M0 engine).
+// ---------------------------------------------------------------------------
+static cm_strview sv_cstr(const char *s) {
+    return (cm_strview){ .ptr = s, .len = s ? strlen(s) : 0 };
+}
+
+// The diag engine + collect sink store the message cm_strview by reference (no
+// deep copy of the bytes). Formatted messages must therefore live in the sema
+// arena, not on the stack. Returns an arena-owned NUL-terminated copy.
+static const char *fmt_arena(cm_sema *s, const char *prefix,
+                             const char *name, size_t nlen, const char *suffix) {
+    cm_arena *a = cm_sema_arena(s);
+    size_t plen = prefix ? strlen(prefix) : 0;
+    size_t slen = suffix ? strlen(suffix) : 0;
+    size_t total = plen + nlen + slen + 1;
+    char *buf = CM_ARENA_NEW_N(a, char, total);
+    size_t o = 0;
+    if (plen) { memcpy(buf + o, prefix, plen); o += plen; }
+    if (nlen) { memcpy(buf + o, name, nlen); o += nlen; }
+    if (slen) { memcpy(buf + o, suffix, slen); o += slen; }
+    buf[o] = '\0';
+    return buf;
+}
+
+static void sema_emit(cm_sema *s, cm_severity sev, uint32_t diag_id,
+                      uint32_t group, bool is_ext, cm_range r, const char *msg) {
+    cm_diag_engine *dg = cm_sema_diag(s);
+    cm_diag_builder b = cm_diag_engine_begin(dg, sev, diag_id, group, is_ext,
+                                             r.begin, sv_cstr(msg));
+    cm_diag_span_primary(&b, r, CM_SV(""));
+    (void)cm_diag_engine_emit(dg, &b);
+}
+
+static void sema_error(cm_sema *s, uint32_t diag_id, cm_range r, const char *msg) {
+    sema_emit(s, CM_SEV_ERROR, diag_id, CM_SEMA_WGROUP_NONE, false, r, msg);
+}
+
+// An extension diagnostic: a warning normally, promoted to error under
+// -pedantic-errors (the engine handles the escalation via is_extension).
+static void sema_ext(cm_sema *s, uint32_t diag_id, cm_range r, const char *msg) {
+    const cm_langopts *lo = cm_sema_langopts(s);
+    if (!lo->pedantic && !lo->pedantic_errors) return;  // silent without -pedantic
+    sema_emit(s, CM_SEV_WARNING, diag_id, CM_SEMA_WGROUP_NONE, /*is_ext=*/true,
+              r, msg);
+}
+
+static void sema_warn(cm_sema *s, uint32_t diag_id, uint32_t group, cm_range r,
+                      const char *msg) {
+    sema_emit(s, CM_SEV_WARNING, diag_id, group, false, r, msg);
+}
+
+static void sema_note_at(cm_sema *s, cm_range r, const char *msg) {
+    sema_emit(s, CM_SEV_NOTE, CM_DIAG_SEMA_DECL_BASE, CM_SEMA_WGROUP_NONE, false,
+              r, msg);
+}
+
+// ---------------------------------------------------------------------------
+// std-lineage helpers.
+// ---------------------------------------------------------------------------
+static bool std_ge(cm_sema *s, cm_std v) { return cm_sema_langopts(s)->std >= v; }
+
+// ---------------------------------------------------------------------------
+// Type classification helpers built on cm_type_rules.
+// ---------------------------------------------------------------------------
+static cm_type *desugar(cm_sema *s, cm_type *t) {
+    if (!t) return nullptr;
+    return cm_type_canonical(cm_sema_types(s), t);
+}
+
+static bool type_is_void(cm_sema *s, cm_type *t) {
+    cm_type *c = desugar(s, t);
+    return c && c->kind == CM_TYPE_VOID;
+}
+
+static bool type_is_function(cm_sema *s, cm_type *t) {
+    cm_type *c = desugar(s, t);
+    return c && c->kind == CM_TYPE_FUNCTION;
+}
+
+// ---------------------------------------------------------------------------
+// Attribute registry (docs/04 §8.x). Each known attribute carries which entity
+// kinds it applies to + a semantic hook. Unknown attributes -> -Wattributes.
+// ---------------------------------------------------------------------------
+typedef enum : uint8_t {
+    CM_ENT_VAR     = 1u << 0,
+    CM_ENT_FUNC    = 1u << 1,
+    CM_ENT_TYPE    = 1u << 2,   // struct/union/enum/typedef
+    CM_ENT_FIELD   = 1u << 3,
+    CM_ENT_ENUMTOR = 1u << 4,
+    CM_ENT_LABEL   = 1u << 5,
+    CM_ENT_STMT    = 1u << 6,
+    CM_ENT_ANY     = 0x7Fu,
+} cm_ent_mask;
+
+typedef struct {
+    const char *name;       // attribute spelling (no namespace)
+    uint8_t     applies;    // cm_ent_mask bitset
+} cm_attr_info;
+
+// The recognized standard/common attributes. (Namespaced gnu:: attributes are
+// treated as known-but-best-effort; unknown bare names warn under -Wattributes.)
+static const cm_attr_info CM_ATTR_TABLE[] = {
+    { "deprecated",     CM_ENT_VAR | CM_ENT_FUNC | CM_ENT_TYPE | CM_ENT_FIELD |
+                        CM_ENT_ENUMTOR },
+    { "noreturn",       CM_ENT_FUNC },
+    { "_Noreturn",      CM_ENT_FUNC },
+    { "maybe_unused",   CM_ENT_VAR | CM_ENT_FUNC | CM_ENT_TYPE | CM_ENT_FIELD |
+                        CM_ENT_ENUMTOR | CM_ENT_LABEL },
+    { "unused",         CM_ENT_VAR | CM_ENT_FUNC | CM_ENT_TYPE | CM_ENT_FIELD |
+                        CM_ENT_ENUMTOR | CM_ENT_LABEL },
+    { "fallthrough",    CM_ENT_STMT },
+    { "nodiscard",      CM_ENT_FUNC | CM_ENT_TYPE },
+    { "aligned",        CM_ENT_VAR | CM_ENT_FIELD | CM_ENT_TYPE },
+    { "packed",         CM_ENT_TYPE | CM_ENT_FIELD },
+    { "always_inline",  CM_ENT_FUNC },
+    { "const",          CM_ENT_FUNC },
+    { "pure",           CM_ENT_FUNC },
+};
+
+static const cm_attr_info *attr_lookup(const char *name, size_t len) {
+    for (size_t i = 0; i < sizeof(CM_ATTR_TABLE) / sizeof(CM_ATTR_TABLE[0]); ++i) {
+        const char *n = CM_ATTR_TABLE[i].name;
+        if (strlen(n) == len && memcmp(n, name, len) == 0)
+            return &CM_ATTR_TABLE[i];
+    }
+    return nullptr;
+}
+
+// Resolve an attribute's name string from its interned id.
+static const char *attr_name_str(cm_sema *s, cm_strid id, size_t *len_out) {
+    if (id == CM_STRID_NONE) { if (len_out) *len_out = 0; return ""; }
+    return cm_intern_str(cm_sema_interner(s), id, len_out);
+}
+
+// Check one CM_AST_ATTR node against the entity mask. Returns true if the
+// attribute is "deprecated" (so the caller can record deprecation on the symbol).
+static bool check_one_attr(cm_sema *s, cm_ast_node *attr, cm_ent_mask ent) {
+    if (!attr || attr->kind != CM_AST_ATTR) return false;
+    size_t nlen = 0;
+    const char *nm = attr_name_str(s, attr->u.attr.name, &nlen);
+
+    // Namespaced attributes (gnu::, clang::, etc.) are accepted best-effort and
+    // never warned about as "unknown" (docs/04 §8.x): an implementation may have
+    // them. Only bare unknown names warn under -Wattributes.
+    bool has_ns = (attr->u.attr.ns != CM_STRID_NONE);
+
+    const cm_attr_info *info = attr_lookup(nm, nlen);
+    if (!info) {
+        if (!has_ns) {
+            const char *m = fmt_arena(s, "unknown attribute '", nm, nlen,
+                                      "' ignored");
+            sema_warn(s, CM_DIAG_ATTR_UNKNOWN, CM_SEMA_WGROUP_ATTRIBUTES,
+                      attr->range, m);
+        }
+        return false;
+    }
+
+    if ((info->applies & ent) == 0) {
+        const char *m = fmt_arena(s, "attribute '", nm, nlen,
+                                  "' cannot be applied to this declaration");
+        sema_warn(s, CM_DIAG_ATTR_NOT_APPLICABLE, CM_SEMA_WGROUP_ATTRIBUTES,
+                  attr->range, m);
+        return false;
+    }
+
+    if (nlen == strlen("deprecated") && memcmp(nm, "deprecated", nlen) == 0)
+        return true;
+    return false;
+}
+
+// Walk an attribute list (CM_AST_ATTR_LIST) applying registry checks. Sets
+// *out_deprecated if any 'deprecated' attribute is present + applicable.
+static void check_attr_list(cm_sema *s, cm_ast_node *list, cm_ent_mask ent,
+                            bool *out_deprecated) {
+    if (!list) return;
+    if (list->kind == CM_AST_ATTR) {
+        if (check_one_attr(s, list, ent) && out_deprecated) *out_deprecated = true;
+        return;
+    }
+    if (list->kind != CM_AST_ATTR_LIST) return;
+    for (uint32_t i = 0; i < list->kid_count; ++i) {
+        if (check_one_attr(s, list->kids[i], ent) && out_deprecated)
+            *out_deprecated = true;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Storage class / linkage / duration (docs/04 §8.1).
+// ---------------------------------------------------------------------------
+static bool at_file_scope(cm_sema *s) {
+    // file scope is depth 1 (cm_sema pushes FILE in create).
+    return cm_sema_scope_depth(s) == 1;
+}
+
+// Compute linkage + storage duration for an object/function declaration.
+static void compute_linkage_duration(uint32_t flags, bool is_func,
+                                     bool file_scope, cm_sema_sym *prev,
+                                     cm_linkage *out_link,
+                                     cm_storage_duration *out_dur) {
+    bool has_extern = (flags & CM_DECLF_EXTERN) != 0;
+    bool has_static = (flags & CM_DECLF_STATIC) != 0;
+    bool has_tls    = (flags & CM_DECLF_THREAD_LOCAL) != 0;
+
+    cm_linkage link;
+    if (file_scope) {
+        if (has_static)      link = CM_LINK_INTERNAL;
+        else if (has_extern) link = prev ? prev->linkage : CM_LINK_EXTERNAL;
+        else                 link = CM_LINK_EXTERNAL;   // incl. plain functions
+    } else {
+        if (is_func || has_extern) {
+            // block-scope function or `extern` object: links to a prior file-scope
+            // decl's linkage, else external (docs/04 §8.1 / C23 6.2.2p4).
+            link = prev ? prev->linkage : CM_LINK_EXTERNAL;
+        } else {
+            link = CM_LINK_NONE;
+        }
+    }
+
+    cm_storage_duration dur;
+    if (is_func) {
+        dur = CM_SD_STATIC;          // functions: not objects; treat as static-ish
+    } else if (has_tls) {
+        dur = CM_SD_THREAD;
+    } else if (file_scope || has_static || has_extern) {
+        dur = CM_SD_STATIC;
+    } else {
+        dur = CM_SD_AUTOMATIC;
+    }
+
+    *out_link = link;
+    *out_dur  = dur;
+}
+
+// ---------------------------------------------------------------------------
+// Forward decls of the per-kind decl handlers.
+// ---------------------------------------------------------------------------
+static cm_status check_object_or_func(cm_sema *s, cm_ast_node *decl);
+static cm_status check_typedef(cm_sema *s, cm_ast_node *decl);
+static cm_status check_tag(cm_sema *s, cm_ast_node *decl);
+static cm_status check_static_assert(cm_sema *s, cm_ast_node *decl);
+static cm_status check_enum_constants(cm_sema *s, cm_type *en);
+static cm_status complete_record(cm_sema *s, cm_type *rec, cm_range r);
+
+// ---------------------------------------------------------------------------
+// The entry hook: classify and dispatch.
+// ---------------------------------------------------------------------------
+cm_status sema_check_decl(cm_sema *s, cm_ast_node *decl) {
+    if (!s || !decl) return CM_OK;
+    switch (decl->kind) {
+        case CM_AST_ERROR:
+        case CM_AST_NONE:
+            return CM_OK;
+
+        case CM_AST_EMPTY_DECL: {
+            // Attribute-declaration `[[..]];` — validate its attributes but they
+            // apply to nothing in particular (statement/decl context).
+            for (uint32_t i = 0; i < decl->kid_count; ++i)
+                check_attr_list(s, decl->kids[i], CM_ENT_ANY, nullptr);
+            return CM_OK;
+        }
+
+        case CM_AST_STATIC_ASSERT:
+            return check_static_assert(s, decl);
+
+        case CM_AST_TYPEDEF_DECL:
+            return check_typedef(s, decl);
+
+        case CM_AST_RECORD_DECL:
+        case CM_AST_ENUM_DECL:
+            return check_tag(s, decl);
+
+        case CM_AST_VAR_DECL:
+        case CM_AST_FUNC_DECL:
+            return check_object_or_func(s, decl);
+
+        case CM_AST_DECL_STMT: {
+            // A multi-declarator declaration grouping (parser wraps comma lists).
+            cm_status worst = CM_OK;
+            for (uint32_t i = 0; i < decl->kid_count; ++i) {
+                cm_status st = sema_check_decl(s, decl->kids[i]);
+                if (st == CM_ERR_VERIFY) worst = CM_ERR_VERIFY;
+                else if (st != CM_OK && worst == CM_OK) worst = st;
+            }
+            return worst;
+        }
+
+        default:
+            // Unknown decl kind in this context: nothing to check (recovery-safe).
+            return CM_OK;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// _Static_assert (docs/04 §8.1). kids: [0]=cond (iconst), [1]?=message string.
+// ---------------------------------------------------------------------------
+static cm_status check_static_assert(cm_sema *s, cm_ast_node *decl) {
+    if (decl->kid_count == 0) return CM_OK;   // recovery (parse already erred)
+    cm_ast_node *cond = decl->kids[0];
+    if (!cond || cond->kind == CM_AST_ERROR) return CM_OK;
+
+    cm_apint v;
+    if (!sema_eval_iconst(s, cond, &v)) {
+        sema_error(s, CM_DIAG_STATIC_ASSERT_NONCONST, cond->range,
+                   "static assertion expression is not an integer constant "
+                   "expression");
+        return CM_ERR_VERIFY;
+    }
+    if (cm_apint_is_zero(v)) {
+        const char *msg = "static assertion failed";
+        // If a message string literal is present, surface it.
+        if (decl->kid_count >= 2 && decl->kids[1] &&
+            decl->kids[1]->kind == CM_AST_STRING_LIT) {
+            sema_error(s, CM_DIAG_STATIC_ASSERT_FAIL, decl->range,
+                       "static assertion failed");
+        } else {
+            sema_error(s, CM_DIAG_STATIC_ASSERT_FAIL, decl->range, msg);
+        }
+        return CM_ERR_VERIFY;
+    }
+    return CM_OK;
+}
+
+// ---------------------------------------------------------------------------
+// typedef (docs/04 §8.1). C11+ allows redefinition to an *identical* type.
+// ---------------------------------------------------------------------------
+static cm_status check_typedef(cm_sema *s, cm_ast_node *decl) {
+    cm_strid name = decl->u.decl.name;
+    cm_type *ty = decl->u.decl.decl_type ? decl->u.decl.decl_type : decl->type;
+
+    // Complete an inline tag definition that the typedef's base type defines.
+    if (ty) {
+        cm_type *c = desugar(s, ty);
+        if (c && (c->kind == CM_TYPE_STRUCT || c->kind == CM_TYPE_UNION) &&
+            c->u.record.is_complete)
+            (void)complete_record(s, c, decl->range);
+        if (c && c->kind == CM_TYPE_ENUM && c->u.enum_.is_complete)
+            (void)check_enum_constants(s, c);
+    }
+
+    if (name == CM_STRID_NONE) return CM_OK;
+
+    cm_sema_sym *prev = cm_sema_lookup_here(s, CM_NS_ORDINARY, name);
+    if (prev) {
+        if (!prev->is_typedef) {
+            sema_error(s, CM_DIAG_REDECL_INCOMPAT, decl->range,
+                       "redefinition of a non-typedef name as a typedef");
+            if (prev->decl)
+                sema_note_at(s, prev->decl->range, "previous declaration is here");
+            return CM_ERR_VERIFY;
+        }
+        // typedef-of-typedef: allowed iff identical type (C11+); pre-C11 it is an
+        // extension we accept but flag under -pedantic.
+        bool identical = prev->type && ty &&
+            cm_type_same(cm_sema_types(s), prev->type, ty);
+        if (!identical) {
+            sema_error(s, CM_DIAG_TYPEDEF_REDEF, decl->range,
+                       "typedef redefinition with a different type");
+            if (prev->decl)
+                sema_note_at(s, prev->decl->range, "previous definition is here");
+            return CM_ERR_VERIFY;
+        }
+        if (!std_ge(s, CM_STD_C11))
+            sema_ext(s, CM_DIAG_EXT_FEATURE, decl->range,
+                     "redefinition of typedef is a C11 feature");
+        return CM_OK;
+    }
+
+    cm_sema_sym *sym = cm_sema_declare(s, CM_NS_ORDINARY, name, decl);
+    sym->is_typedef = true;
+    sym->type = ty ? cm_type_canonical(cm_sema_types(s), ty) : nullptr;
+    sym->linkage = CM_LINK_NONE;
+    sym->duration = CM_SD_STATIC;
+
+    bool deprecated = false;
+    // typedef attribute list is folded away at M2 for the var path; nothing to
+    // walk here generically, but record/enum attrs are checked in check_tag.
+    (void)deprecated;
+    return CM_OK;
+}
+
+// ---------------------------------------------------------------------------
+// struct/union/enum tag declaration (docs/04 §8.1). Handles forward decls,
+// definition + completion, kind-mismatch and redefinition diagnostics, member
+// layout via cm_target_layout, and enum-constant value assignment.
+// ---------------------------------------------------------------------------
+static cm_type_kind tag_kind_of(cm_ast_node *decl) {
+    return decl->u.tag.su_kind;  // CM_TYPE_STRUCT/UNION/ENUM
+}
+
+static cm_status check_tag(cm_sema *s, cm_ast_node *decl) {
+    cm_type *ty = decl->type;
+    if (!ty) return CM_OK;
+    cm_strid tag = decl->u.tag.tag;
+    cm_type_kind kind = tag_kind_of(decl);
+    bool is_complete = (kind == CM_TYPE_ENUM)
+        ? ty->u.enum_.is_complete
+        : ((kind == CM_TYPE_STRUCT || kind == CM_TYPE_UNION) &&
+           ty->u.record.is_complete);
+
+    // Tag attributes (on the type node) — applies to a TYPE entity.
+    cm_ast_node *tag_attrs = (kind == CM_TYPE_ENUM) ? ty->u.enum_.attrs
+                                                    : ty->u.record.attrs;
+    check_attr_list(s, tag_attrs, CM_ENT_TYPE, nullptr);
+
+    if (tag != CM_STRID_NONE) {
+        cm_sema_sym *prev = cm_sema_lookup_here(s, CM_NS_TAG, tag);
+        if (prev) {
+            cm_type *pc = prev->type;
+            cm_type_kind pkind = pc ? pc->kind : CM_TYPE_NONE;
+            if (pkind != kind) {
+                sema_error(s, CM_DIAG_TAG_KIND_MISMATCH, decl->range,
+                           "use of tag with a different kind "
+                           "(struct/union/enum mismatch)");
+                if (prev->decl)
+                    sema_note_at(s, prev->decl->range,
+                                 "previous use is here");
+                return CM_ERR_VERIFY;
+            }
+            bool prev_complete = pc &&
+                ((pkind == CM_TYPE_ENUM) ? pc->u.enum_.is_complete
+                                         : pc->u.record.is_complete);
+            if (is_complete && prev_complete) {
+                sema_error(s, CM_DIAG_TAG_REDEFINED, decl->range,
+                           "redefinition of tag");
+                if (prev->decl)
+                    sema_note_at(s, prev->decl->range,
+                                 "previous definition is here");
+                return CM_ERR_VERIFY;
+            }
+            // A definition completing a prior forward decl: adopt the complete
+            // type as the tag's symbol type so later uses see members.
+            if (is_complete && !prev_complete) {
+                prev->type = ty;
+                prev->is_defined = true;
+                prev->decl = decl;
+            }
+        } else {
+            cm_sema_sym *sym = cm_sema_declare(s, CM_NS_TAG, tag, decl);
+            sym->type = ty;
+            sym->linkage = CM_LINK_NONE;
+            sym->is_defined = is_complete;
+        }
+    }
+
+    if (!is_complete) return CM_OK;   // forward declaration only
+
+    if (kind == CM_TYPE_ENUM)
+        return check_enum_constants(s, ty);
+    return complete_record(s, ty, decl->range);
+}
+
+// Complete a struct/union: check member names (duplicates), recurse into nested
+// tag/member types, then call the target's record-layout chokepoint.
+static cm_status complete_record(cm_sema *s, cm_type *rec, cm_range r) {
+    if (!rec || (rec->kind != CM_TYPE_STRUCT && rec->kind != CM_TYPE_UNION))
+        return CM_OK;
+    if (!rec->u.record.is_complete) return CM_OK;
+    if (rec->size != CM_SIZE_UNKNOWN) return CM_OK;   // already laid out
+
+    cm_status worst = CM_OK;
+    uint32_t n = rec->u.record.member_count;
+    cm_member *members = rec->u.record.members;
+    for (uint32_t i = 0; i < n; ++i) {
+        cm_member *m = &members[i];
+
+        // member attributes -> FIELD entity.
+        check_attr_list(s, m->attrs, CM_ENT_FIELD, nullptr);
+
+        // bit-field width must be an integer constant expression when present.
+        if (m->bitwidth && m->bitwidth->kind != CM_AST_ERROR) {
+            cm_apint w;
+            if (!sema_eval_iconst(s, m->bitwidth, &w)) {
+                sema_error(s, CM_DIAG_ENUM_VALUE_NONCONST, m->bitwidth->range,
+                           "bit-field width is not an integer constant "
+                           "expression");
+                worst = CM_ERR_VERIFY;
+            }
+        }
+
+        // duplicate named members (anonymous members may repeat CM_STRID_NONE).
+        if (m->name != CM_STRID_NONE) {
+            for (uint32_t j = 0; j < i; ++j) {
+                if (members[j].name == m->name) {
+                    sema_error(s, CM_DIAG_DUP_MEMBER, r,
+                               "duplicate member name");
+                    worst = CM_ERR_VERIFY;
+                    break;
+                }
+            }
+        }
+
+        // Recurse into a nested complete record/enum member type so its layout
+        // and enum constants are processed before we lay this record out.
+        cm_type *mc = desugar(s, m->type);
+        if (mc && (mc->kind == CM_TYPE_STRUCT || mc->kind == CM_TYPE_UNION) &&
+            mc->u.record.is_complete)
+            (void)complete_record(s, mc, r);
+        else if (mc && mc->kind == CM_TYPE_ENUM && mc->u.enum_.is_complete)
+            (void)check_enum_constants(s, mc);
+    }
+
+    // Layout chokepoint (record-layout area fills this; no-op here is fine).
+    const cm_target_layout *tl = cm_sema_target(s);
+    if (tl->layout_record) tl->layout_record(tl, rec);
+    return worst;
+}
+
+// Assign values to an enum's constants (docs/04 §8.1). Sequential from 0 unless
+// an explicit `= iconst` overrides; each becomes an ordinary-namespace symbol.
+static cm_status check_enum_constants(cm_sema *s, cm_type *en) {
+    if (!en || en->kind != CM_TYPE_ENUM || !en->u.enum_.is_complete)
+        return CM_OK;
+
+    const cm_target_layout *tl = cm_sema_target(s);
+
+    // Underlying type: C23 fixed type if present, else int (the layout area may
+    // refine narrow underlying types; for value assignment we use a wide signed
+    // accumulator and validate fit against int unless fixed-typed).
+    cm_type *fixed = en->u.enum_.underlying;
+    bool have_fixed = (fixed != nullptr);
+
+    cm_status worst = CM_OK;
+    // Running counter; default underlying is int (32-bit signed here).
+    int64_t next = 0;
+    bool have_next = true;
+
+    uint32_t n = en->u.enum_.enumerator_count;
+    cm_enumerator *ens = en->u.enum_.enumerators;
+    for (uint32_t i = 0; i < n; ++i) {
+        cm_enumerator *e = &ens[i];
+        check_attr_list(s, e->attrs, CM_ENT_ENUMTOR, nullptr);
+
+        int64_t val = 0;
+        if (e->value && e->value->kind != CM_AST_ERROR) {
+            cm_apint v;
+            if (!sema_eval_iconst(s, e->value, &v)) {
+                sema_error(s, CM_DIAG_ENUM_VALUE_NONCONST, e->value->range,
+                           "enumerator value is not an integer constant "
+                           "expression");
+                worst = CM_ERR_VERIFY;
+                have_next = false;
+            } else if (!cm_apint_fits_i64(v) && !cm_apint_fits_u64(v)) {
+                sema_error(s, CM_DIAG_ENUM_VALUE_OVERFLOW, e->value->range,
+                           "enumerator value is out of range");
+                worst = CM_ERR_VERIFY;
+                have_next = false;
+            } else {
+                val = cm_apint_fits_i64(v)
+                    ? (int64_t)cm_apint_to_u64(v)
+                    : (int64_t)cm_apint_to_u64(v);
+                next = val;
+                have_next = true;
+            }
+        } else {
+            if (!have_next) {
+                // Could not derive a successor after a bad explicit value: skip
+                // value assignment but keep declaring the name for recovery.
+                val = 0;
+            } else {
+                val = next;
+            }
+        }
+
+        // Without a fixed underlying type, plain enum constants have type int and
+        // must be representable in int (C23 6.7.2.2). Flag overflow as extension.
+        if (!have_fixed && have_next) {
+            if (val < INT32_MIN || val > INT32_MAX)
+                sema_ext(s, CM_DIAG_ENUM_VALUE_OVERFLOW,
+                         e->value ? e->value->range : (cm_range){ 0 },
+                         "enumerator value exceeds range of 'int'");
+        }
+
+        // Declare the enumerator in the ordinary name space with its folded value.
+        if (e->name != CM_STRID_NONE) {
+            cm_sema_sym *prev = cm_sema_lookup_here(s, CM_NS_ORDINARY, e->name);
+            if (prev) {
+                sema_error(s, CM_DIAG_REDECL_INCOMPAT,
+                           e->value ? e->value->range : (cm_range){ 0 },
+                           "redeclaration of enumerator");
+                worst = CM_ERR_VERIFY;
+            } else {
+                cm_sema_sym *sym = cm_sema_declare(s, CM_NS_ORDINARY, e->name,
+                                                   nullptr);
+                sym->type = have_fixed ? fixed
+                                       : cm_type_builtin(cm_sema_types(s),
+                                                         CM_TYPE_INT);
+                sym->linkage = CM_LINK_NONE;
+                sym->duration = CM_SD_STATIC;
+                sym->has_value = have_next;
+                sym->value_is_float = false;
+                if (have_next)
+                    sym->ival = cm_apint_from_i64(val, 64, true);
+            }
+        }
+
+        if (have_next) next = next + 1;
+    }
+
+    if (tl->layout_enum) tl->layout_enum(tl, en);
+    return worst;
+}
+
+// ---------------------------------------------------------------------------
+// Objects and functions (docs/04 §8.1). Linkage/duration, redeclaration merge,
+// tentative defs / multiple defs, C23 auto + constexpr, alignas, initializer,
+// and attribute semantics.
+// ---------------------------------------------------------------------------
+static bool decl_has_initializer(cm_ast_node *decl, cm_ast_node **out_init) {
+    // For VAR_DECL the initializer (if any) is kids[0]; for FUNC_DECL the body is
+    // kids[last] (a CM_AST_COMPOUND). We only treat an initializer for VAR_DECL.
+    if (decl->kind != CM_AST_VAR_DECL) { if (out_init) *out_init = nullptr; return false; }
+    if (decl->kid_count >= 1 && decl->kids[0] &&
+        decl->kids[0]->kind != CM_AST_ERROR) {
+        if (out_init) *out_init = decl->kids[0];
+        return true;
+    }
+    if (out_init) *out_init = nullptr;
+    return false;
+}
+
+static bool func_has_body(cm_ast_node *decl) {
+    if (decl->kind != CM_AST_FUNC_DECL) return false;
+    for (uint32_t i = 0; i < decl->kid_count; ++i) {
+        if (decl->kids[i] && decl->kids[i]->kind == CM_AST_COMPOUND)
+            return true;
+    }
+    return false;
+}
+
+// Validate array bounds embedded in a declared type (docs/04 §8.1, C23 6.7.6.2).
+// A sized array's length must be an integer constant expression that is > 0; a
+// non-constant length at non-block scope (or for a type that cannot be a VLA) is
+// a constraint violation. The parser models a bracketed constant-expr as an
+// ARRAY whose `length` is the unfolded expr; a clearly runtime length is a VLA.
+// We recurse through array/pointer element types so `int a[-1][2]` etc. are
+// caught. Returns CM_OK or CM_ERR_VERIFY (recovery-safe; never crashes).
+static cm_status check_array_bounds(cm_sema *s, cm_type *t, cm_range r,
+                                    bool block_scope) {
+    cm_type *d = t ? desugar(s, t) : nullptr;
+    if (!d) return CM_OK;
+    switch (d->kind) {
+        case CM_TYPE_ARRAY: {
+            cm_status worst = CM_OK;
+            cm_ast_node *len = d->u.array.length;
+            if (len && len->kind != CM_AST_ERROR) {
+                // At block scope a non-constant length is a legal VLA, so fold
+                // silently (emit=false) and accept a non-constant result. At
+                // file scope (no VLA) emit the underlying reason then our note.
+                cm_const_value cv;
+                bool is_const = cm_sema_fold(s, len, /*require_int=*/true,
+                                             /*emit=*/!block_scope, &cv);
+                if (!is_const) {
+                    if (!block_scope) {
+                        sema_error(s, CM_DIAG_SEMA_NEG_SIZE, len->range,
+                                   "size of array at file scope must be an "
+                                   "integer constant expression");
+                        worst = CM_ERR_VERIFY;
+                    }
+                } else if (cm_apint_is_negative(cv.i)) {
+                    sema_error(s, CM_DIAG_SEMA_NEG_SIZE, len->range,
+                               "array size is negative");
+                    worst = CM_ERR_VERIFY;
+                } else if (cm_apint_is_zero(cv.i)) {
+                    sema_error(s, CM_DIAG_SEMA_NEG_SIZE, len->range,
+                               "array size must be greater than zero");
+                    worst = CM_ERR_VERIFY;
+                }
+            }
+            cm_status est = check_array_bounds(s, d->u.array.elem, r,
+                                               block_scope);
+            if (est == CM_ERR_VERIFY) worst = CM_ERR_VERIFY;
+            return worst;
+        }
+        case CM_TYPE_POINTER:
+        case CM_TYPE_ATOMIC:
+            return check_array_bounds(s, d->u.ptr.pointee, r, block_scope);
+        default:
+            return CM_OK;
+    }
+}
+
+static cm_status check_object_or_func(cm_sema *s, cm_ast_node *decl) {
+    cm_strid name = decl->u.decl.name;
+    uint32_t flags = decl->u.decl.flags;
+    cm_type *ty = decl->u.decl.decl_type ? decl->u.decl.decl_type : decl->type;
+    bool file_scope = at_file_scope(s);
+    bool is_func = (decl->kind == CM_AST_FUNC_DECL) || type_is_function(s, ty);
+
+    cm_ast_node *init = nullptr;
+    bool has_init = decl_has_initializer(decl, &init);
+    bool has_body = func_has_body(decl);
+
+    cm_ent_mask ent = is_func ? CM_ENT_FUNC : CM_ENT_VAR;
+
+    // --- storage-class context validation -----------------------------------
+    bool has_extern = (flags & CM_DECLF_EXTERN) != 0;
+    bool has_static = (flags & CM_DECLF_STATIC) != 0;
+    bool has_auto   = (flags & CM_DECLF_AUTO) != 0;
+    bool has_register = (flags & CM_DECLF_REGISTER) != 0;
+    bool has_constexpr = (flags & CM_DECLF_CONSTEXPR) != 0;
+
+    if (file_scope && (has_register)) {
+        sema_error(s, CM_DIAG_BAD_STORAGE, decl->range,
+                   "illegal storage class on file-scoped declaration");
+        // continue (recovery)
+    }
+    if (has_extern && has_static) {
+        sema_error(s, CM_DIAG_BAD_STORAGE, decl->range,
+                   "cannot combine 'extern' and 'static'");
+    }
+
+    // --- C23 'auto' object type inference (docs/13) -------------------------
+    // In C23, `auto` as a declaration with no other type specifier infers the
+    // type from the initializer. The parser leaves CM_DECLF_AUTO set; when the
+    // declared type is still pending/none we attempt inference.
+    bool auto_infer = has_auto && !is_func &&
+                      (ty == nullptr || desugar(s, ty) == nullptr ||
+                       desugar(s, ty)->kind == CM_TYPE_NONE);
+    if (auto_infer) {
+        if (!std_ge(s, CM_STD_C23))
+            sema_ext(s, CM_DIAG_EXT_FEATURE, decl->range,
+                     "type inference with 'auto' is a C23 feature");
+        if (!has_init) {
+            sema_error(s, CM_DIAG_AUTO_NOINIT, decl->range,
+                       "declaration of 'auto' object requires an initializer");
+            return CM_ERR_VERIFY;
+        }
+        // Infer from the initializer expression's type.
+        cm_ast_node *out = init;
+        (void)sema_type_expr(s, init, &out);
+        if (out) decl->kids[0] = out;
+        cm_type *inferred = out ? out->type : nullptr;
+        if (inferred) {
+            ty = cm_type_canonical(cm_sema_types(s), inferred);
+            decl->type = ty;
+            decl->u.decl.decl_type = ty;
+        }
+    }
+
+    // --- constexpr objects (docs/04 §8.1 / C23) -----------------------------
+    if (has_constexpr) {
+        if (!std_ge(s, CM_STD_C23))
+            sema_ext(s, CM_DIAG_EXT_FEATURE, decl->range,
+                     "'constexpr' is a C23 feature");
+        if (is_func) {
+            sema_error(s, CM_DIAG_BAD_STORAGE, decl->range,
+                       "'constexpr' cannot be applied to a function");
+        } else if (!has_init) {
+            sema_error(s, CM_DIAG_CONSTEXPR_NOINIT, decl->range,
+                       "'constexpr' object requires an initializer");
+            return CM_ERR_VERIFY;
+        }
+    }
+
+    // --- void object check --------------------------------------------------
+    if (!is_func && ty && type_is_void(s, ty)) {
+        sema_error(s, CM_DIAG_VOID_OBJECT, decl->range,
+                   "variable has incomplete type 'void'");
+        return CM_ERR_VERIFY;
+    }
+
+    // --- array-bound constraint check (C23 6.7.6.2) -------------------------
+    if (!is_func && ty &&
+        check_array_bounds(s, ty, decl->range, !file_scope) == CM_ERR_VERIFY)
+        return CM_ERR_VERIFY;
+
+    // --- linkage + duration -------------------------------------------------
+    cm_sema_sym *prev = name != CM_STRID_NONE
+        ? cm_sema_lookup_here(s, CM_NS_ORDINARY, name) : nullptr;
+
+    cm_linkage link;
+    cm_storage_duration dur;
+    compute_linkage_duration(flags, is_func, file_scope, prev, &link, &dur);
+
+    // An initializer on a block-scope `extern` declaration is an error
+    // (C23 6.7.10p5).
+    if (has_init && has_extern && !file_scope) {
+        sema_error(s, CM_DIAG_INIT_BAD_LINKAGE, init->range,
+                   "'extern' variable cannot have an initializer at block scope");
+    }
+
+    // --- redeclaration merge ------------------------------------------------
+    if (prev) {
+        if (prev->is_typedef) {
+            sema_error(s, CM_DIAG_REDECL_INCOMPAT, decl->range,
+                       "redefinition of a typedef name as a different kind of "
+                       "symbol");
+            if (prev->decl)
+                sema_note_at(s, prev->decl->range, "previous declaration is here");
+            return CM_ERR_VERIFY;
+        }
+
+        // Linkage agreement: a `static` redeclaration after a non-static one (or
+        // vice versa, excluding the extern-after-static special case) conflicts.
+        if (link != prev->linkage &&
+            !(has_extern && prev->linkage == CM_LINK_INTERNAL)) {
+            sema_error(s, CM_DIAG_REDECL_LINKAGE, decl->range,
+                       "conflicting linkage in redeclaration");
+            if (prev->decl)
+                sema_note_at(s, prev->decl->range, "previous declaration is here");
+            return CM_ERR_VERIFY;
+        }
+
+        // Type compatibility + composite merge.
+        bool std_c23 = cm_sema_is_c23(s);
+        if (prev->type && ty &&
+            !cm_type_compatible(cm_sema_types(s), prev->type, ty, std_c23)) {
+            sema_error(s, CM_DIAG_REDECL_INCOMPAT, decl->range,
+                       "conflicting types for redeclaration");
+            if (prev->decl)
+                sema_note_at(s, prev->decl->range, "previous declaration is here");
+            return CM_ERR_VERIFY;
+        }
+        if (prev->type && ty) {
+            cm_type *comp = cm_type_composite(cm_sema_types(s), prev->type, ty,
+                                              std_c23);
+            if (comp) { prev->type = comp; decl->type = comp; }
+        } else if (ty && !prev->type) {
+            prev->type = cm_type_canonical(cm_sema_types(s), ty);
+        }
+
+        // Multiple definitions: two function bodies, or two initialized objects
+        // (a tentative definition + a real one is fine; two reals are not).
+        bool this_def = is_func ? has_body : has_init;
+        if (this_def && prev->is_defined) {
+            sema_error(s, CM_DIAG_REDEFINITION, decl->range,
+                       "redefinition");
+            if (prev->decl)
+                sema_note_at(s, prev->decl->range, "previous definition is here");
+            return CM_ERR_VERIFY;
+        }
+        if (this_def) { prev->is_defined = true; prev->decl = decl; }
+
+        // Attribute checks still apply to the redeclaration.
+        bool dep = false;
+        for (uint32_t i = 0; i < decl->kid_count; ++i) {
+            if (decl->kids[i] && decl->kids[i]->kind == CM_AST_ATTR_LIST)
+                check_attr_list(s, decl->kids[i], ent, &dep);
+        }
+    } else {
+        // Fresh declaration: declare the symbol.
+        cm_sema_sym *sym = name != CM_STRID_NONE
+            ? cm_sema_declare(s, CM_NS_ORDINARY, name, decl) : nullptr;
+        if (sym) {
+            sym->type = ty ? cm_type_canonical(cm_sema_types(s), ty) : nullptr;
+            sym->linkage = link;
+            sym->duration = dur;
+            sym->is_defined = is_func ? has_body : has_init;
+
+            bool dep = false;
+            for (uint32_t i = 0; i < decl->kid_count; ++i) {
+                if (decl->kids[i] && decl->kids[i]->kind == CM_AST_ATTR_LIST)
+                    check_attr_list(s, decl->kids[i], ent, &dep);
+            }
+            (void)dep;
+        }
+    }
+
+    // --- alignas specifier (folded value, if any) ---------------------------
+    if (decl->u.decl.align_bytes != 0) {
+        uint32_t a = decl->u.decl.align_bytes;
+        // alignment must be a power of two.
+        if ((a & (a - 1)) != 0) {
+            sema_error(s, CM_DIAG_BAD_ALIGNAS, decl->range,
+                       "requested alignment is not a power of two");
+        }
+        if (is_func) {
+            sema_error(s, CM_DIAG_BAD_ALIGNAS, decl->range,
+                       "'alignas' cannot be applied to a function");
+        }
+    }
+
+    // --- initializer checking (non-auto path) -------------------------------
+    if (has_init && !auto_infer) {
+        cm_type *target = ty ? cm_type_canonical(cm_sema_types(s), ty) : nullptr;
+        if (target)
+            (void)sema_check_initializer(s, target, init);
+        // constexpr requires a constant initializer.
+        if (has_constexpr) {
+            bool is_float = false;
+            cm_apint iv; cm_apfloat fv;
+            if (!sema_eval_const(s, init, &is_float, &iv, &fv)) {
+                sema_error(s, CM_DIAG_CONSTEXPR_NONCONST, init->range,
+                           "'constexpr' object must have a constant initializer");
+                return CM_ERR_VERIFY;
+            }
+            // A constexpr object is itself a named constant: record its folded
+            // value on the symbol so later constant expressions (array bounds,
+            // case labels, nested constexpr initializers) can use it. For an
+            // integer target, store the value cast to the declared type's
+            // representation (which also realizes any well-defined truncation).
+            cm_sema_sym *csym = name != CM_STRID_NONE
+                ? cm_sema_lookup_here(s, CM_NS_ORDINARY, name) : nullptr;
+            if (csym) {
+                csym->has_value = true;
+                csym->value_is_float = is_float;
+                cm_type *cdd = ty ? desugar(s, ty) : nullptr;
+                if (is_float) {
+                    // A floating constant initializing an integer target loses
+                    // the fractional part (and possibly the whole value): a
+                    // narrowing the C23 constexpr rule forbids.
+                    if (cdd && cm_type_is_integer(cdd)) {
+                        sema_error(s, CM_DIAG_CONSTEXPR_NARROW, init->range,
+                                   "constexpr initializer narrows to the "
+                                   "target type");
+                        return CM_ERR_VERIFY;
+                    }
+                    csym->fval = fv;
+                } else {
+                    uint16_t w; bool sgn;
+                    if (cdd && cm_type_is_integer(cdd) &&
+                        cm_sema_int_repr(s, cdd, &w, &sgn)) {
+                        bool ovf = false;
+                        cm_apint fit = cm_apint_cast(iv, w, sgn, &ovf);
+                        // C23: a constexpr initializer must not narrow (lose
+                        // value) when converted to the declared type.
+                        if (ovf) {
+                            sema_error(s, CM_DIAG_CONSTEXPR_NARROW, init->range,
+                                       "constexpr initializer narrows to the "
+                                       "target type");
+                            return CM_ERR_VERIFY;
+                        }
+                        csym->ival = fit;
+                    } else {
+                        csym->ival = iv;
+                    }
+                }
+            }
+        }
+    }
+
+    // --- recurse into a function body --------------------------------------
+    if (is_func && has_body) {
+        // Push a function scope, declare params as ordinary names, then check the
+        // body statement. Parameter types come from the function type.
+        cm_sema_push_scope(s, CM_SCOPE_FUNCTION);
+        cm_type *ft = desugar(s, ty);
+        if (ft && ft->kind == CM_TYPE_FUNCTION) {
+            for (uint32_t i = 0; i < ft->u.func.param_count; ++i) {
+                cm_param *pp = &ft->u.func.params[i];
+                if (pp->name != CM_STRID_NONE) {
+                    cm_sema_sym *psym = cm_sema_declare(s, CM_NS_ORDINARY,
+                                                        pp->name, decl);
+                    psym->type = pp->type
+                        ? cm_type_canonical(cm_sema_types(s), pp->type)
+                        : nullptr;
+                    psym->linkage = CM_LINK_NONE;
+                    psym->duration = CM_SD_AUTOMATIC;
+                }
+            }
+        }
+        // Drive the full function body through the stmt area's entry point: it
+        // sets the return-type/cur_func context, walks the body, resolves
+        // labels/gotos, and runs flow analysis (missing-return, unreachable).
+        // It pushes its own (inner) FUNCTION scope; the params we declared in the
+        // outer FUNCTION scope here remain visible to the body.
+        (void)cm_sema_check_function_body(s, decl);
+        cm_sema_pop_scope(s);
+    }
+
+    return CM_OK;
+}
