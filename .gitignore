@@ -53,3 +53,21 @@ dkms.conf
 
 # debug information files
 *.dwo
+
+# cm build tool outputs
+/build/
+/build
+/build.new
+/build/.cmbuild-db
+
+# cm build artifacts live in out/ (forced naming deviation, see build.c):
+# the compiled builder is the file `build`, so a POSIX FS cannot also hold a
+# build/ directory; artifacts and the hash db therefore live under out/.
+/out/
+out/.cmbuild-db
+
+# IDE
+.idea/
+
+# transient scheduler lock
+.claude/scheduled_tasks.lock
