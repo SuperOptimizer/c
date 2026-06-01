@@ -19,6 +19,7 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 
 #include "cm_status.h"
 #include "cm_bytesink.h"   // cm_bytes (anonymous-struct typedef; cannot forward-declare)
@@ -42,10 +43,28 @@ typedef enum cm_compile_stage : unsigned char {
     CM_STAGE_ASM,             // lower -> verify -> backend -S text
 } cm_compile_stage;
 
+// Optimization level (mirrors cm_opt_level in src/opt/cm_pipeline.h, redeclared
+// opaquely so this seam header need not pull in the optimizer/CMIR headers).
+typedef enum cm_compile_optlevel : unsigned char {
+    CM_COMPILE_O0 = 0,
+    CM_COMPILE_O1,
+    CM_COMPILE_O2,
+    CM_COMPILE_O3,
+    CM_COMPILE_OS,
+    CM_COMPILE_OZ,
+    CM_COMPILE_OFAST,
+} cm_compile_optlevel;
+
 typedef struct cm_compile_opts {
-    cm_compile_target target;
-    cm_compile_stage  stage;
-    bool              verify_full;   // CM_VERIFY_FULL vs FAST (default FULL)
+    cm_compile_target   target;
+    cm_compile_stage    stage;
+    bool                verify_full;   // CM_VERIFY_FULL vs FAST (default FULL)
+    cm_compile_optlevel optlevel;      // -O level (default CM_COMPILE_O0)
+    // Resolved UB-assumption bits (cm_ub_set.bits), already -O-defaulted and
+    // -f/-fno- overridden by the driver. Passed as raw bits to avoid pulling
+    // cm_ir.h into this seam header. Ignored at -O0.
+    uint32_t            ub_bits;
+    bool                verify_each;   // CM_VERIFY_EACH (verify between passes)
 } cm_compile_opts;
 
 // Lower the verified typed-AST translation unit `tu` (created with `ast_ctx`,
@@ -59,5 +78,26 @@ typedef struct cm_compile_opts {
                                       cm_interner *in, cm_ast_node *tu,
                                       const cm_compile_opts *opts,
                                       cm_bytes *out, cm_diag_engine *diag);
+
+// ---------------------------------------------------------------------------
+// UB-assumption resolution helper, exposed across the seam so the frontend
+// driver (which cannot include cm_ir.h / cm_pipeline.h due to the cm_type /
+// cm_linkage clash) can resolve the effective assumption bits for a -O level
+// plus a list of -f/-fno- overrides, WITHOUT replicating the §9.1 table.
+//
+// An override names an assumption by its CLI key (e.g. "strict-aliasing",
+// "strict-overflow") and whether the corresponding -f (on=true) or -fno-
+// (on=false) form was seen; they are applied in CLI order after the §9.1
+// default set for `lvl` (docs/06 §5.4). Returns the resolved cm_ub_set.bits.
+// Unknown keys are ignored (the driver reports/accepts them; this is the GCC-
+// compatible permissive behavior for -f flags it does not model).
+typedef struct cm_compile_ub_override {
+    const char *key;   // CLI key WITHOUT the -f / -fno- prefix
+    bool        on;    // -fKEY => true ; -fno-KEY => false
+} cm_compile_ub_override;
+
+[[nodiscard]] uint32_t cm_compile_resolve_ub(cm_compile_optlevel lvl,
+                                             const cm_compile_ub_override *ov,
+                                             size_t n);
 
 #endif // CM_CODEGEN_CM_COMPILE_H

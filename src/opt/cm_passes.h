@@ -1,0 +1,69 @@
+// cm_passes.h — internal declarations for the concrete v1 transform passes
+// (docs/06 §6). Each transform lives in its own src/opt/cm_<pass>.c and exposes
+// a single run entry point with the cm_pass run_func / run_module signature; the
+// pipeline (cm_pipeline.c) references these from its static cm_pass descriptors
+// under the stable kebab-case names of §9.2.
+//
+// This header is the seam between the pipeline's descriptor table and the pass
+// bodies — it carries no state and declares only the run entry points. Passes
+// that are still no-op stubs are NOT declared here (they stay local to
+// cm_pipeline.c); only the implemented Set-C passes (licm, unroll, inline,
+// globaldce) are exported.
+#ifndef CM_OPT_CM_PASSES_H
+#define CM_OPT_CM_PASSES_H
+
+#include "cm_pass.h"
+
+// ===========================================================================
+// Set A — scalar passes (docs/06 §6.1, §6.6, §6.9, §6.3, §6.10).
+// ===========================================================================
+
+// §6.1 — SSA construction / promotion (FUNC). Promotes alloca-backed scalar
+// locals whose every user is a direct load/store into SSA values, inserting
+// phis via dominance frontiers. THE first phi-creating pass. Always sound (no
+// UB assumption). Requires CFG+DOMTREE; preserves CFG+DOMTREE+POSTDOM.
+[[nodiscard]] cm_pass_result cm_pass_mem2reg_run(cm_pass_ctx *ctx, cm_func *f);
+
+// §6.6 — sparse conditional constant propagation (FUNC, Wegman-Zadeck). Folds
+// constant values and resolves branches, deleting unreachable blocks. Requires
+// CFG; preserves nothing when it folds a branch (reported at runtime).
+[[nodiscard]] cm_pass_result cm_pass_sccp_run(cm_pass_ctx *ctx, cm_func *f);
+
+// §6.9 — algebraic simplification / peephole (FUNC). Ordered pattern table run
+// to a bounded fixpoint. Many rewrites are UB-tagged (each guarded at its site
+// via cm_assume_active). Preserves CFG/DOMTREE unless it folds condbr(const).
+[[nodiscard]] cm_pass_result cm_pass_instcombine_run(cm_pass_ctx *ctx, cm_func *f);
+
+// §6.3 — dead code elimination (FUNC, mark-and-sweep, reverse-RPO worklist).
+// Deleting a side-effect-free infinite loop is gated on CM_UB_INFINITE_LOOPS_UB;
+// pure dead-value DCE is unconditional. Preserves DOMTREE/LOOPINFO if no block
+// is removed (reported at runtime).
+[[nodiscard]] cm_pass_result cm_pass_dce_run(cm_pass_ctx *ctx, cm_func *f);
+
+// §6.10 — control-flow simplification (FUNC). Folds constant conditional
+// branches, removes unreachable/empty blocks, merges single-pred/single-succ
+// chains. No UB assumptions. Invalidates CFG/DOM/LOOP when it changes the CFG.
+[[nodiscard]] cm_pass_result cm_pass_simplifycfg_run(cm_pass_ctx *ctx, cm_func *f);
+
+// §6.7 — loop-invariant code motion (FUNC). Hoists loop-invariant, always-safe
+// (or assumption-gated speculatable) computations into a freshly-materialized
+// loop preheader. Requires LOOPINFO+DOMTREE+ALIAS; preserves LOOPINFO+DOMTREE.
+[[nodiscard]] cm_pass_result cm_pass_licm_run(cm_pass_ctx *ctx, cm_func *f);
+
+// §6.8 — light loop unrolling (FUNC). v1: full unroll only, for a statically
+// known small constant trip count within the per-level budget. Requires
+// LOOPINFO+DOMTREE; preserves nothing (rewrites the CFG + loop structure).
+[[nodiscard]] cm_pass_result cm_pass_unroll_run(cm_pass_ctx *ctx, cm_func *f);
+
+// §6.5 — function inlining (MODULE). Cost-model-driven; single-call-site
+// always-inline then delete the (internal) callee. Carries callee assumption
+// metadata into the caller via the §06-Q3 intersection fallback when the
+// caller/callee assumption sets differ. Requires CALLGRAPH; preserves nothing.
+[[nodiscard]] cm_pass_result cm_pass_inline_run(cm_pass_ctx *ctx, cm_module *m);
+
+// §6.10 — global dead-code / internalize (MODULE). Removes unreferenced internal
+// functions (post-inline cleanup; LTO-critical). Requires CALLGRAPH; preserves
+// nothing at module granularity.
+[[nodiscard]] cm_pass_result cm_pass_globaldce_run(cm_pass_ctx *ctx, cm_module *m);
+
+#endif // CM_OPT_CM_PASSES_H

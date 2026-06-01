@@ -77,11 +77,11 @@ static void ra_touch(ra_interval *iv, cm_vreg v, int32_t p, bool def, uint8_t cl
     ra_slot *flat = CM_ARENA_NEW_N(a, ra_slot, ninst);
     (void)ra_linearize(f, flat, ninst);
 
-    // Build naive live intervals over linear order. At -O0 isel keeps values in
-    // simple ranges; a conservative [min,max] interval is correct (over-approx).
     ra_interval *iv = CM_ARENA_NEW_N(a, ra_interval, f->next_vreg);
     memset(iv, 0, f->next_vreg * sizeof *iv);
 
+    // First record each vreg's class plus precise def/use linear points (these
+    // anchor the interval; liveness below extends it across the CFG).
     for (uint32_t p = 0; p < ninst; p++) {
         cm_mir_inst *in = flat[p].inst;
         for (uint16_t o = 0; o < in->noperands; o++) {
@@ -96,6 +96,109 @@ static void ra_touch(ra_interval *iv, cm_vreg v, int32_t p, bool def, uint8_t cl
             }
         }
     }
+
+    // ----- CFG-correct liveness ---------------------------------------------
+    // A naive [min,max] interval over LINEAR (layout) order is UNSOUND for
+    // nested loops: an outer-loop value live across an inner loop has its last
+    // textual use (the outer latch) appear BEFORE the inner-loop blocks in
+    // layout, so [min,max] excludes the inner blocks and the allocator wrongly
+    // reuses its register inside the inner loop (a real miscompile — observed on
+    // csmith nested loops). We instead compute true live-in/live-out per block by
+    // backward dataflow over the MIR CFG (succs[]), then extend each live vreg's
+    // interval to span every linear position of every block where it is live.
+    uint32_t nb = f->nblocks;
+    // Per-block linear [start,end] index, and block index lookup by mir index.
+    int32_t *blk_start = CM_ARENA_NEW_N(a, int32_t, nb ? nb : 1);
+    int32_t *blk_end   = CM_ARENA_NEW_N(a, int32_t, nb ? nb : 1);
+    for (uint32_t i = 0; i < nb; i++) { blk_start[i] = -1; blk_end[i] = -1; }
+    {
+        uint32_t p = 0;
+        for (uint32_t bi = 0; bi < nb; bi++) {
+            blk_start[bi] = (int32_t)p;
+            for (cm_mir_inst *in = f->blocks[bi]->first; in; in = in->next) p++;
+            blk_end[bi] = (int32_t)p - 1;   // -1 if empty
+        }
+    }
+    // Per-block use[] (upward-exposed: used before any def in the block) and
+    // def[] sets, as bitsets over vregs.
+    uint32_t nw = (f->next_vreg + 63u) / 64u; if (nw == 0) nw = 1;
+    uint64_t *useb = CM_ARENA_NEW_N(a, uint64_t, (size_t)nb * nw);
+    uint64_t *defb = CM_ARENA_NEW_N(a, uint64_t, (size_t)nb * nw);
+    uint64_t *livein  = CM_ARENA_NEW_N(a, uint64_t, (size_t)nb * nw);
+    uint64_t *liveout = CM_ARENA_NEW_N(a, uint64_t, (size_t)nb * nw);
+    memset(useb, 0, (size_t)nb * nw * sizeof(uint64_t));
+    memset(defb, 0, (size_t)nb * nw * sizeof(uint64_t));
+    memset(livein, 0, (size_t)nb * nw * sizeof(uint64_t));
+    memset(liveout, 0, (size_t)nb * nw * sizeof(uint64_t));
+    #define RA_BIT_SET(arr, blk, v) ((arr)[(size_t)(blk)*nw + (v)/64u] |= (1ull << ((v)%64u)))
+    #define RA_BIT_TST(arr, blk, v) (((arr)[(size_t)(blk)*nw + (v)/64u] >> ((v)%64u)) & 1ull)
+    for (uint32_t bi = 0; bi < nb; bi++) {
+        for (cm_mir_inst *in = f->blocks[bi]->first; in; in = in->next) {
+            // uses first (upward-exposed iff not already defined in this block)
+            for (uint16_t o = 0; o < in->noperands; o++) {
+                cm_mop *m = &in->operands[o];
+                cm_vreg uses_v[2]; int nu = 0;
+                if (m->kind == CM_MOP_VREG && !m->is_def) uses_v[nu++] = m->u.vreg;
+                else if (m->kind == CM_MOP_VREG && m->is_def) { /* def handled below */ }
+                if (m->kind == CM_MOP_MEM) {
+                    if (!m->u.mem.base_is_preg && m->u.mem.base != CM_VREG_NONE) uses_v[nu++] = m->u.mem.base;
+                    if (!m->u.mem.index_is_preg && m->u.mem.index != CM_VREG_NONE) uses_v[nu++] = m->u.mem.index;
+                }
+                for (int u = 0; u < nu; u++)
+                    if (!RA_BIT_TST(defb, bi, uses_v[u])) RA_BIT_SET(useb, bi, uses_v[u]);
+            }
+            // a VREG that is read AND written by the same inst (e.g. add dst,src
+            // where dst is in/out) is an upward-exposed use too; handled above by
+            // treating !is_def operands as uses. Now record defs.
+            for (uint16_t o = 0; o < in->noperands; o++) {
+                cm_mop *m = &in->operands[o];
+                if (m->kind == CM_MOP_VREG && m->is_def) RA_BIT_SET(defb, bi, m->u.vreg);
+            }
+        }
+    }
+    // Backward dataflow to fixpoint: live-in = use ∪ (live-out − def);
+    // live-out = ∪ live-in(succ).
+    bool changed = true;
+    while (changed) {
+        changed = false;
+        for (uint32_t ri = 0; ri < nb; ri++) {
+            uint32_t bi = nb - 1 - ri;   // reverse layout speeds convergence
+            cm_mir_block *b = f->blocks[bi];
+            // live-out = union of successors' live-in.
+            for (uint32_t s = 0; s < b->nsuccs; s++) {
+                uint32_t su = b->succs[s];
+                if (su >= nb) continue;
+                for (uint32_t w = 0; w < nw; w++) {
+                    uint64_t add = livein[(size_t)su*nw + w] & ~liveout[(size_t)bi*nw + w];
+                    if (add) { liveout[(size_t)bi*nw + w] |= add; changed = true; }
+                }
+            }
+            // live-in = use ∪ (live-out − def).
+            for (uint32_t w = 0; w < nw; w++) {
+                uint64_t ni = useb[(size_t)bi*nw + w] |
+                              (liveout[(size_t)bi*nw + w] & ~defb[(size_t)bi*nw + w]);
+                uint64_t add = ni & ~livein[(size_t)bi*nw + w];
+                if (add) { livein[(size_t)bi*nw + w] |= add; changed = true; }
+            }
+        }
+    }
+    // Extend each vreg interval to span every block where it is live-in OR
+    // live-out (it is live through the whole block in either case for our
+    // purposes), using the block's linear [start,end]. This closes the nested-
+    // loop hole while staying a sound over-approximation.
+    for (uint32_t bi = 0; bi < nb; bi++) {
+        if (blk_start[bi] < 0) continue;
+        for (uint32_t v = 0; v < f->next_vreg; v++) {
+            if (!iv[v].live) continue;
+            bool in_live  = RA_BIT_TST(livein, bi, v) != 0;
+            bool out_live = RA_BIT_TST(liveout, bi, v) != 0;
+            if (!in_live && !out_live) continue;
+            if (blk_start[bi] < iv[v].first) iv[v].first = blk_start[bi];
+            if (blk_end[bi]   > iv[v].last)  iv[v].last  = blk_end[bi];
+        }
+    }
+    #undef RA_BIT_SET
+    #undef RA_BIT_TST
 
     // Mark intervals that cross a call (must avoid caller-saved registers).
     for (uint32_t p = 0; p < ninst; p++) {
@@ -120,11 +223,29 @@ static void ra_touch(ra_interval *iv, cm_vreg v, int32_t p, bool def, uint8_t cl
     }
 
     // Per-class physical pools.
+    //
+    // SCRATCH RESERVATION (soundness): the spill rewrite below needs dedicated
+    // scratch pregs to carry reload/store traffic. Those scratch pregs MUST NOT
+    // also be handed out by the linear scan, or a reload clobbers a live value
+    // the allocator placed there (a real x86 miscompile under register pressure:
+    // r15 was both the shared spill scratch AND an allocatable register, so a
+    // `sub`-into-r15 result was destroyed by a later reload-into-r15). We carve
+    // the top RA_NSCRATCH members of each class off the allocatable pool and keep
+    // them as scratch[c][0..RA_NSCRATCH). A single instruction may reference up to
+    // two distinct spilled vregs (two-address `op dst,src`) plus a memory
+    // base/index; RA_NSCRATCH covers the worst case and the rewrite hard-checks it.
+    #define RA_NSCRATCH 3u
     const cm_reginfo *ri = t->regs;
     ra_pool *pools = CM_ARENA_NEW_N(a, ra_pool, ri->n_classes);
+    uint32_t (*scratch)[RA_NSCRATCH] =
+        (uint32_t (*)[RA_NSCRATCH])CM_ARENA_NEW_N(a, uint32_t, (size_t)ri->n_classes * RA_NSCRATCH);
     for (size_t c = 0; c < ri->n_classes; c++) {
         pools[c].members = ri->classes[c].members;
-        pools[c].n = ri->classes[c].n_members;
+        size_t total = ri->classes[c].n_members;
+        size_t reserve = total > RA_NSCRATCH ? RA_NSCRATCH : 0;  // never starve tiny classes
+        pools[c].n = total - reserve;
+        for (uint32_t s = 0; s < RA_NSCRATCH; s++)
+            scratch[c][s] = ri->classes[c].members[total - 1 - (s % (reserve ? reserve : 1))];
     }
 
     // Order vregs by interval start for the linear scan.
@@ -222,45 +343,97 @@ static void ra_touch(ra_interval *iv, cm_vreg v, int32_t p, bool def, uint8_t cl
     }
 
     // ---- Rewrite spilled vregs: insert reload before use, store after def. ----
-    // Spilled vregs use a fixed scratch preg per class (last pool member) for the
-    // load/store traffic; correct at -O0 since each access is materialized.
+    // Each DISTINCT spilled vreg referenced by an instruction gets its OWN
+    // reserved scratch preg (scratch[c][0..]), so a two-address `op dst,src` with
+    // both operands spilled does not collapse both onto one scratch (which would
+    // make the reload of `src` overwrite the reload of `dst`). The scratch pregs
+    // are reserved out of the allocatable pool above, so they never collide with a
+    // live value. A reload is emitted before the instruction for each use, and a
+    // single store after the instruction for each def (a vreg that is both use and
+    // def — the two-address case — reloads before and stores after, sharing one
+    // scratch). MEM base/index spills are rewritten too.
     if (f->nslots > 0) {
         for (uint32_t bi = 0; bi < f->nblocks; bi++) {
             cm_mir_block *b = f->blocks[bi];
             for (cm_mir_inst *in = b->first; in; ) {
                 cm_mir_inst *nxt = in->next;
+                // Map each distinct spilled vreg in this inst to a scratch slot.
+                cm_vreg seen[RA_NSCRATCH];
+                uint8_t  seen_cls[RA_NSCRATCH];
+                uint32_t nseen = 0;
+                bool def_seen[RA_NSCRATCH] = { false };
                 for (uint16_t o = 0; o < in->noperands; o++) {
                     cm_mop *m = &in->operands[o];
-                    cm_vreg target = CM_VREG_NONE;
-                    if (m->kind == CM_MOP_VREG) target = m->u.vreg;
-                    if (target == CM_VREG_NONE || f->vreg_spill[target] < 0) continue;
-                    // Already handled by assign? spilled => assign<0.
-                    uint8_t c = f->vreg_class[target];
-                    uint32_t scratch = pools[c].members[pools[c].n - 1];
-                    f->used_callee_saved &= ~(1ull << scratch); // scratch is volatile usage
-                    uint32_t slot = (uint32_t)f->vreg_spill[target];
-                    if (m->is_use) {
-                        // load slot -> scratch ; replace operand with scratch
-                        cm_mir_inst *ld = cm_mir_inst_alloc(f, CM_MIR_OP_RELOAD, 2);
-                        ld->operands[0] = cm_mop_preg(scratch, true, false, m->size ? m->size : 8);
-                        ld->operands[1] = cm_mop_frame(slot);
-                        ld->comment = "reload";
-                        cm_mir_insert_before(b, in, ld);
+                    // Gather the (vreg, is_use, is_def, size) tuples this operand
+                    // contributes (a MEM operand contributes its base+index as uses).
+                    cm_vreg tv[2]; bool tu[2], td[2]; uint8_t tsz[2]; uint32_t nt = 0;
+                    if (m->kind == CM_MOP_VREG && f->vreg_spill[m->u.vreg] >= 0) {
+                        tv[nt] = m->u.vreg; tu[nt] = m->is_use; td[nt] = m->is_def;
+                        tsz[nt] = m->size ? m->size : 8; nt++;
+                    } else if (m->kind == CM_MOP_MEM) {
+                        if (!m->u.mem.base_is_preg && m->u.mem.base != CM_VREG_NONE &&
+                            f->vreg_spill[m->u.mem.base] >= 0) {
+                            tv[nt] = m->u.mem.base; tu[nt] = true; td[nt] = false; tsz[nt] = 8; nt++;
+                        }
+                        if (!m->u.mem.index_is_preg && m->u.mem.index != CM_VREG_NONE &&
+                            f->vreg_spill[m->u.mem.index] >= 0) {
+                            tv[nt] = m->u.mem.index; tu[nt] = true; td[nt] = false; tsz[nt] = 8; nt++;
+                        }
                     }
-                    m->kind = CM_MOP_PREG;
-                    m->u.preg = scratch;
-                    if (m->is_def) {
-                        cm_mir_inst *st = cm_mir_inst_alloc(f, CM_MIR_OP_SPILL, 2);
-                        st->operands[0] = cm_mop_frame(slot);
-                        st->operands[1] = cm_mop_preg(scratch, false, true, m->size ? m->size : 8);
-                        st->comment = "spill";
-                        cm_mir_insert_after(b, in, st);
+                    for (uint32_t k = 0; k < nt; k++) {
+                        cm_vreg target = tv[k];
+                        uint8_t c = f->vreg_class[target];
+                        // Find or allocate a scratch slot for this distinct vreg.
+                        uint32_t si = 0; bool found = false;
+                        for (; si < nseen; si++) if (seen[si] == target) { found = true; break; }
+                        if (!found) {
+                            if (nseen >= RA_NSCRATCH) {
+                                // More distinct spilled vregs in one instruction than
+                                // reserved scratch pregs — an allocator invariant broke.
+                                return CM_ERR_INTERNAL;
+                            }
+                            si = nseen; seen[si] = target; seen_cls[si] = c; nseen++;
+                        }
+                        uint32_t scr = scratch[c][si];
+                        f->used_callee_saved &= ~(1ull << scr);  // scratch is volatile usage
+                        uint32_t slot = (uint32_t)f->vreg_spill[target];
+                        if (tu[k]) {
+                            cm_mir_inst *ld = cm_mir_inst_alloc(f, CM_MIR_OP_RELOAD, 2);
+                            ld->operands[0] = cm_mop_preg(scr, true, false, tsz[k]);
+                            ld->operands[1] = cm_mop_frame(slot);
+                            ld->comment = "reload";
+                            cm_mir_insert_before(b, in, ld);
+                        }
+                        // Rewrite the operand reference to the scratch preg.
+                        if (m->kind == CM_MOP_VREG) {
+                            m->kind = CM_MOP_PREG; m->u.preg = scr;
+                        } else { // MEM
+                            if (m->u.mem.base == target && !m->u.mem.base_is_preg) {
+                                m->u.mem.base = scr; m->u.mem.base_is_preg = true;
+                            }
+                            if (m->u.mem.index == target && !m->u.mem.index_is_preg) {
+                                m->u.mem.index = scr; m->u.mem.index_is_preg = true;
+                            }
+                        }
+                        if (td[k]) def_seen[si] = true;
                     }
+                }
+                // Emit one store-after for each distinct spilled vreg that is defined.
+                for (uint32_t si = 0; si < nseen; si++) {
+                    if (!def_seen[si]) continue;
+                    uint32_t scr = scratch[seen_cls[si]][si];
+                    uint32_t slot = (uint32_t)f->vreg_spill[seen[si]];
+                    cm_mir_inst *st = cm_mir_inst_alloc(f, CM_MIR_OP_SPILL, 2);
+                    st->operands[0] = cm_mop_frame(slot);
+                    st->operands[1] = cm_mop_preg(scr, false, true, 8);
+                    st->comment = "spill";
+                    cm_mir_insert_after(b, in, st);
                 }
                 in = nxt;
             }
         }
     }
+    #undef RA_NSCRATCH
 
     return CM_OK;
 }

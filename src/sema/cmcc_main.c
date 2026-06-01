@@ -100,6 +100,8 @@ typedef struct {
     cm_run_mode       mode;
     cm_compile_target target;
     bool              target_set;
+    cm_compile_optlevel optlevel;     // -O level (default O0)
+    bool              verify_each;    // -fverify-each (verify between passes)
 } cm_opts;
 
 static void usage(FILE *f) {
@@ -117,6 +119,10 @@ static void usage(FILE *f) {
           "  -D NAME[=val] / -U NAME / -I dir / -iquote dir / -isystem dir\n"
           "  -std=<c89|c99|c11|c17|c23|gnu*>\n"
           "  -pedantic / -pedantic-errors\n"
+          "  -O0/-O1/-O2/-O3/-Os/-Oz/-Ofast  optimization level (docs/06 §9)\n"
+          "  -f<assume> / -fno-<assume>      UB-assumption override (§9.1)\n"
+          "  -ffast-math / -fno-fast-math    aggressive math assumptions\n"
+          "  -fverify-each     run the CMIR verifier between every opt pass\n"
           "  -o file           write output to file (default stdout for text)\n",
           f);
 }
@@ -175,6 +181,7 @@ int main(int argc, char **argv) {
     cm_vec undefs;   cm_vec_init(&undefs, sizeof(char *), arena);
     typedef struct { cm_incdir_class cls; const char *path; bool sys; } incadd;
     cm_vec incadds; cm_vec_init(&incadds, sizeof(incadd), arena);
+    cm_vec ub_ovs;  cm_vec_init(&ub_ovs, sizeof(cm_compile_ub_override), arena);
 
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
@@ -203,6 +210,47 @@ int main(int argc, char **argv) {
         }
         else if (strcmp(a, "-pedantic") == 0) { lo.pedantic = true; }
         else if (strcmp(a, "-pedantic-errors") == 0) { lo.pedantic = true; lo.pedantic_errors = true; }
+        // -O levels (docs/06 §9). -O == -O1; -O0 default.
+        else if (strcmp(a, "-O0") == 0) { opts.optlevel = CM_COMPILE_O0; }
+        else if (strcmp(a, "-O1") == 0 || strcmp(a, "-O") == 0) { opts.optlevel = CM_COMPILE_O1; }
+        else if (strcmp(a, "-O2") == 0) { opts.optlevel = CM_COMPILE_O2; }
+        else if (strcmp(a, "-O3") == 0) { opts.optlevel = CM_COMPILE_O3; }
+        else if (strcmp(a, "-Os") == 0) { opts.optlevel = CM_COMPILE_OS; }
+        else if (strcmp(a, "-Oz") == 0) { opts.optlevel = CM_COMPILE_OZ; }
+        else if (strcmp(a, "-Ofast") == 0) { opts.optlevel = CM_COMPILE_OFAST; }
+        // CI verify-between-passes (docs/06 §8). Hard-fail on malformed IR.
+        else if (strcmp(a, "-fverify-each") == 0) { opts.verify_each = true; }
+        else if (strcmp(a, "-fno-verify-each") == 0) { opts.verify_each = false; }
+        // -ffast-math: shorthand for the aggressive math assumption group.
+        else if (strcmp(a, "-ffast-math") == 0) {
+            static const char *const keys[] = { "finite-math-only",
+                "associative-math", "reciprocal-math", "no-signed-zeros" };
+            for (size_t k = 0; k < sizeof keys / sizeof keys[0]; k++) {
+                cm_compile_ub_override o = { keys[k], true };
+                cm_vec_push_value(&ub_ovs, &o);
+            }
+            cm_compile_ub_override ot = { "trapping-math", false };
+            cm_vec_push_value(&ub_ovs, &ot);
+        }
+        else if (strcmp(a, "-fno-fast-math") == 0) {
+            static const char *const keys[] = { "finite-math-only",
+                "associative-math", "reciprocal-math", "no-signed-zeros" };
+            for (size_t k = 0; k < sizeof keys / sizeof keys[0]; k++) {
+                cm_compile_ub_override o = { keys[k], false };
+                cm_vec_push_value(&ub_ovs, &o);
+            }
+            cm_compile_ub_override ot = { "trapping-math", true };
+            cm_vec_push_value(&ub_ovs, &ot);
+        }
+        // -fno-KEY / -fKEY UB-assumption overrides (resolved across the seam).
+        else if (strncmp(a, "-fno-", 5) == 0 && a[5]) {
+            cm_compile_ub_override o = { a + 5, false };
+            cm_vec_push_value(&ub_ovs, &o);
+        }
+        else if (strncmp(a, "-f", 2) == 0 && a[2]) {
+            cm_compile_ub_override o = { a + 2, true };
+            cm_vec_push_value(&ub_ovs, &o);
+        }
         else if (strcmp(a, "-o") == 0 && i + 1 < argc) { opts.output = argv[++i]; }
         else if (strncmp(a, "-o", 2) == 0 && a[2]) { opts.output = a + 2; }
         else if (strcmp(a, "-D") == 0 && i + 1 < argc) { char *s = argv[++i]; cm_vec_push_value(&defines, &s); }
@@ -350,8 +398,14 @@ int main(int argc, char **argv) {
 
     cm_compile_stage stage = (opts.mode == CM_MODE_DUMP_CMIR)
                                  ? CM_STAGE_DUMP_CMIR : CM_STAGE_ASM;
+    uint32_t ub_bits = cm_compile_resolve_ub(
+        opts.optlevel,
+        (const cm_compile_ub_override *)ub_ovs.data, ub_ovs.len);
     cm_compile_opts copts = { .target = opts.target, .stage = stage,
-                              .verify_full = true };
+                              .verify_full = true,
+                              .optlevel = opts.optlevel,
+                              .ub_bits = ub_bits,
+                              .verify_each = opts.verify_each };
     cm_bytes cgbuf; cm_bytes_init(&cgbuf, arena);
     cm_status cst = cm_compile_tu(arena, ast_ctx, in, tu, &copts, &cgbuf, &eng);
     cm_diag_engine_flush(&eng);

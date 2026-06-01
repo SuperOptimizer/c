@@ -8,6 +8,8 @@
 
 #include "cm_lower.h"   // MUST be first: owns the cm_type rename + pulls cm_ast.h/cm_target_layout.h
 
+#include <string.h>
+
 #include "cm_compile.h"
 
 #include "cm_target.h"
@@ -16,6 +18,58 @@
 #include "cm_irverify.h"
 #include "cm_irprint.h"
 #include "cm_bytesink.h"
+#include "cm_pipeline.h"   // cm_opt_run / cm_opt_level (CMIR-side: safe after the rename block)
+
+static cm_opt_level cm_compile_map_optlevel(cm_compile_optlevel l) {
+    switch (l) {
+        case CM_COMPILE_O0:    return CM_OPT_O0;
+        case CM_COMPILE_O1:    return CM_OPT_O1;
+        case CM_COMPILE_O2:    return CM_OPT_O2;
+        case CM_COMPILE_O3:    return CM_OPT_O3;
+        case CM_COMPILE_OS:    return CM_OPT_OS;
+        case CM_COMPILE_OZ:    return CM_OPT_OZ;
+        case CM_COMPILE_OFAST: return CM_OPT_OFAST;
+    }
+    return CM_OPT_O0;
+}
+
+// GCC-style -f flag key -> cm_ub_assumption bit. Keys WITHOUT the -f/-fno-
+// prefix. The set mirrors the §9.1-relevant flags; the frontend may surface
+// any of these as -fKEY / -fno-KEY. Stable, sorted-by-bit for readability.
+static bool cm_compile_ub_lookup(const char *key, cm_ub_assumption *out) {
+    static const struct { const char *key; cm_ub_assumption bit; } tbl[] = {
+        { "strict-overflow",      CM_UB_STRICT_OVERFLOW },
+        { "strict-aliasing",      CM_UB_STRICT_ALIASING },
+        { "finite-math-only",     CM_UB_FINITE_MATH },
+        { "associative-math",     CM_UB_ASSOC_MATH },
+        { "reciprocal-math",      CM_UB_RECIP_MATH },
+        { "no-signed-zeros",      CM_UB_NO_SIGNED_ZEROS },
+        { "trapping-math",        CM_UB_NO_TRAPPING_MATH }, // -fno-trapping-math => assume no trap; handled below
+        { "strict-restrict",      CM_UB_STRICT_RESTRICT },
+        { "strict-enums",         CM_UB_STRICT_ENUMS },
+        { "delete-null-pointer-checks", CM_UB_DELETE_NULL_DEREF },
+    };
+    for (size_t i = 0; i < sizeof tbl / sizeof tbl[0]; i++) {
+        if (strcmp(key, tbl[i].key) == 0) { *out = tbl[i].bit; return true; }
+    }
+    return false;
+}
+
+uint32_t cm_compile_resolve_ub(cm_compile_optlevel lvl,
+                               const cm_compile_ub_override *ov, size_t n) {
+    cm_opt_level olvl = cm_compile_map_optlevel(lvl);
+    cm_ub_set s = cm_opt_default_assumptions(olvl);
+    for (size_t i = 0; i < n; i++) {
+        cm_ub_assumption bit;
+        if (!cm_compile_ub_lookup(ov[i].key, &bit)) continue;  // ignore unknown
+        bool on = ov[i].on;
+        // -ftrapping-math / -fno-trapping-math: GCC sense is inverted vs our
+        // NO_TRAPPING_MATH bit (-fno-trapping-math => assume no traps => bit ON).
+        if (bit == CM_UB_NO_TRAPPING_MATH) on = !on;
+        s = on ? cm_ub_add(s, bit) : cm_ub_remove(s, bit);
+    }
+    return s.bits;
+}
 
 cm_status cm_compile_tu(cm_arena *arena, cm_ast_ctx *ast_ctx, cm_interner *in,
                         cm_ast_node *tu, const cm_compile_opts *opts,
@@ -40,11 +94,25 @@ cm_status cm_compile_tu(cm_arena *arena, cm_ast_ctx *ast_ctx, cm_interner *in,
     if (st != CM_OK || !m)
         return st == CM_OK ? CM_ERR_INTERNAL : st;
 
-    // --- Verify (HARD error on malformed IR: no silent miscompile) -------
+    // --- Verify the freshly-lowered IR (HARD error: no silent miscompile) --
     cm_verify_level lvl = opts->verify_full ? CM_VERIFY_FULL : CM_VERIFY_FAST;
     cm_verify_result vr = cm_ir_verify(m, lvl, diag);
     if (!vr.ok)
         return CM_ERR_VERIFY;
+
+    // --- Optimizer (docs/06): -O level pipeline + resolved assumption set.
+    // cm_opt_run bakes ub_bits into module->assumptions, runs the §9.2 pipeline,
+    // and (in CM_VERIFY_EACH) verifies between every changed pass; it returns
+    // CM_ERR_VERIFY on any malformed IR. -O0 still runs (mem2reg only).
+    {
+        cm_opt_level olvl = cm_compile_map_optlevel(opts->optlevel);
+        cm_ub_set ub = { .bits = opts->ub_bits };
+        cm_verify_mode vmode = opts->verify_each ? CM_VERIFY_EACH
+                                                 : CM_VERIFY_BOUNDARY;
+        cm_status ost = cm_opt_run(m, olvl, ub, diag, vmode);
+        if (ost != CM_OK)
+            return ost;
+    }
 
     // --- Stage output ----------------------------------------------------
     if (opts->stage == CM_STAGE_DUMP_CMIR) {

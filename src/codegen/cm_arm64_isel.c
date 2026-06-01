@@ -450,13 +450,8 @@ static void lower_inst(a64_ctx *c, cm_mir_block *b, cm_inst *ins) {
             return;
         }
         case CM_OP_PHI:
-            // Classic phi at -O0: handled by predecessors writing the slot before
-            // the branch is not modeled here (M3 lowering is alloca-based). Treat
-            // a stray phi defensively as a copy of edge 0.
-            if (ins->x.phi.nedges > 0) {
-                load_value(c, b, SCRATCH_A, ins->x.phi.edges[0].value);
-                store_result(c, b, SCRATCH_A, ins->result);
-            }
+            // Lowered out-of-SSA by predecessor-edge copies after the main isel
+            // pass (see the PHI-elimination loop below); emit nothing here.
             return;
         default:
             // Unsupported opcode for the M4 slice: leave a zero result so the
@@ -519,6 +514,61 @@ static void lower_inst(a64_ctx *c, cm_mir_block *b, cm_inst *ins) {
         cm_mir_block *mb = c.blk_map[bb->id];
         for (cm_inst *ins = bb->first; ins; ins = ins->next)
             lower_inst(&c, mb, ins);
+    }
+
+    // ---- PHI elimination (out-of-SSA) --------------------------------------
+    // mem2reg (M5) is the first phi producer; this slot-based backend resolves a
+    // phi by copying, on each predecessor edge, the edge value into the phi's
+    // slot, placed BEFORE that predecessor's terminator. Parallel-copy safety
+    // (one phi's source may be another phi's dest slot, e.g. loop-carried phis)
+    // is preserved by a two-phase copy through fresh TEMP slots: phase 1 copies
+    // every edge source into a temp slot; phase 2 copies each temp into the phi
+    // dest slot — so all sources are read before any dest is written.
+    for (uint32_t bi = 0; bi < fn->nblocks; bi++) {
+        cm_block *bb = fn->blocks[bi];
+        uint32_t nphi = 0;
+        for (cm_inst *in = bb->first; in && in->op == CM_OP_PHI; in = in->next) nphi++;
+        if (nphi == 0) continue;
+        for (uint32_t pj = 0; pj < fn->nblocks; pj++) {
+            cm_block *pred = fn->blocks[pj];
+            cm_mir_block *pmb = c.blk_map[pred->id];
+            cm_mir_inst *term = pmb->last;   // predecessor terminator
+            uint32_t *tmpslot = CM_ARENA_NEW_N(a, uint32_t, nphi);
+            const cm_value **dstv = CM_ARENA_NEW_N(a, const cm_value *, nphi);
+            uint8_t *vsz = CM_ARENA_NEW_N(a, uint8_t, nphi);
+            uint32_t ne = 0;
+            // Phase 1: edge source -> fresh temp slot.
+            for (cm_inst *in = bb->first; in && in->op == CM_OP_PHI; in = in->next) {
+                for (uint32_t e = 0; e < in->x.phi.nedges; e++) {
+                    if (in->x.phi.edges[e].pred != pred) continue;
+                    uint8_t sz = ty_bytes(t, in->result->type); if (sz == 0) sz = 8;
+                    uint32_t ts = cm_mir_new_slot(mf, sz < 8 ? 8 : sz, 8);
+                    load_value(&c, pmb, SCRATCH_A, in->x.phi.edges[e].value);
+                    emit_store_slot(&c, pmb, SCRATCH_A, ts, sz);
+                    tmpslot[ne] = ts; dstv[ne] = in->result; vsz[ne] = sz; ne++;
+                }
+            }
+            if (ne == 0) continue;
+            // Phase 2: temp slot -> phi dest slot.
+            for (uint32_t e = 0; e < ne; e++) {
+                uint32_t ds = ensure_slot(&c, dstv[e]);
+                if (ds == NO_SLOT) continue;
+                emit_load_slot(&c, pmb, SCRATCH_A, tmpslot[e], vsz[e], false);
+                emit_store_slot(&c, pmb, SCRATCH_A, ds, vsz[e]);
+            }
+            // The copies appended AFTER the terminator; splice them before it,
+            // preserving their relative order.
+            if (term && term->next) {
+                cm_mir_inst *first_copy = term->next;
+                term->next = nullptr; pmb->last = term; first_copy->prev = nullptr;
+                for (cm_mir_inst *it = first_copy; it; ) {
+                    cm_mir_inst *nx = it->next;
+                    it->prev = nullptr; it->next = nullptr;
+                    cm_mir_insert_before(pmb, term, it);
+                    it = nx;
+                }
+            }
+        }
     }
 
     cm_arm64_run_pei(mf);

@@ -299,6 +299,45 @@ static const char *const CG_arm64_emit_out[] = { "out/cm_arm64_emit.o", nullptr 
 static const char *const CG_compile_in[]     = { "src/codegen/cm_compile.c", nullptr };
 static const char *const CG_compile_out[]    = { "out/cm_compile.o", nullptr };
 
+// opt objects (M5 mid-level: pass manager + analyses + -O pipeline mapping).
+// Consume CMIR only; include surface is support + diag + ir + codegen + opt.
+static const char *const OPT_pass_in[]      = { "src/opt/cm_pass.c", nullptr };
+static const char *const OPT_pass_out[]     = { "out/cm_pass.o", nullptr };
+static const char *const OPT_analysis_in[]  = { "src/opt/cm_analysis.c", nullptr };
+static const char *const OPT_analysis_out[] = { "out/cm_analysis.o", nullptr };
+static const char *const OPT_pipeline_in[]  = { "src/opt/cm_pipeline.c", nullptr };
+static const char *const OPT_pipeline_out[] = { "out/cm_pipeline.o", nullptr };
+static const char *const OPT_util_in[]      = { "src/opt/cm_opt_util.c", nullptr };
+static const char *const OPT_util_out[]     = { "out/cm_opt_util.o", nullptr };
+static const char *const OPT_valuenum_in[]  = { "src/opt/cm_valuenum.c", nullptr };
+static const char *const OPT_valuenum_out[] = { "out/cm_valuenum.o", nullptr };
+static const char *const OPT_cse_in[]       = { "src/opt/cm_cse.c", nullptr };
+static const char *const OPT_cse_out[]      = { "out/cm_cse.o", nullptr };
+static const char *const OPT_gvn_in[]       = { "src/opt/cm_gvn.c", nullptr };
+static const char *const OPT_gvn_out[]      = { "out/cm_gvn.o", nullptr };
+// M5 Set-A scalar passes.
+static const char *const OPT_mem2reg_in[]   = { "src/opt/cm_mem2reg.c", nullptr };
+static const char *const OPT_mem2reg_out[]  = { "out/cm_mem2reg.o", nullptr };
+static const char *const OPT_sccp_in[]      = { "src/opt/cm_sccp.c", nullptr };
+static const char *const OPT_sccp_out[]     = { "out/cm_sccp.o", nullptr };
+static const char *const OPT_instcombine_in[]  = { "src/opt/cm_instcombine.c", nullptr };
+static const char *const OPT_instcombine_out[] = { "out/cm_instcombine.o", nullptr };
+static const char *const OPT_dce_in[]       = { "src/opt/cm_dce.c", nullptr };
+static const char *const OPT_dce_out[]      = { "out/cm_dce.o", nullptr };
+static const char *const OPT_simplifycfg_in[]  = { "src/opt/cm_simplifycfg.c", nullptr };
+static const char *const OPT_simplifycfg_out[] = { "out/cm_simplifycfg.o", nullptr };
+// M5 Set-C loop + module transforms + shared CFG edit helpers.
+static const char *const OPT_cfg_in[]       = { "src/opt/cm_opt_cfg.c", nullptr };
+static const char *const OPT_cfg_out[]      = { "out/cm_opt_cfg.o", nullptr };
+static const char *const OPT_licm_in[]      = { "src/opt/cm_licm.c", nullptr };
+static const char *const OPT_licm_out[]     = { "out/cm_licm.o", nullptr };
+static const char *const OPT_unroll_in[]    = { "src/opt/cm_unroll.c", nullptr };
+static const char *const OPT_unroll_out[]   = { "out/cm_unroll.o", nullptr };
+static const char *const OPT_inline_in[]    = { "src/opt/cm_inline.c", nullptr };
+static const char *const OPT_inline_out[]   = { "out/cm_inline.o", nullptr };
+static const char *const OPT_globaldce_in[] = { "src/opt/cm_globaldce.c", nullptr };
+static const char *const OPT_globaldce_out[]= { "out/cm_globaldce.o", nullptr };
+
 // Phony aggregate that builds the whole M2 parse seam (objects only for now).
 static const char *const PARSE_ALL_in[] = {
     "out/cm_token.o", "out/cm_type.o", "out/cm_ast.o",
@@ -360,6 +399,12 @@ static const char *const CMCC_in[] = {
     "out/cm_target.o", "out/cm_mir.o", "out/cm_regalloc.o",
     "out/cm_x86_isel.o", "out/cm_x86_emit.o",
     "out/cm_arm64_isel.o", "out/cm_arm64_emit.o",
+    // M5: optimizer pass manager + analyses + pipeline + the transform passes.
+    "out/cm_pass.o", "out/cm_analysis.o", "out/cm_pipeline.o",
+    "out/cm_opt_util.o", "out/cm_valuenum.o", "out/cm_opt_cfg.o",
+    "out/cm_mem2reg.o", "out/cm_sccp.o", "out/cm_instcombine.o",
+    "out/cm_simplifycfg.o", "out/cm_dce.o", "out/cm_cse.o", "out/cm_gvn.o",
+    "out/cm_licm.o", "out/cm_unroll.o", "out/cm_inline.o", "out/cm_globaldce.o",
     "out/cm_cppdrv.o", "out/cm_lex.o", "out/cm_macro.o", "out/cm_ppexpr.o",
     "out/cm_directive.o", "out/cm_include.o", "out/cm_ppout.o",
     "out/libcm_support.a", nullptr,
@@ -381,6 +426,11 @@ static const char *const CMCC_argv[] = {
     "out/cm_target.o", "out/cm_mir.o", "out/cm_regalloc.o",
     "out/cm_x86_isel.o", "out/cm_x86_emit.o",
     "out/cm_arm64_isel.o", "out/cm_arm64_emit.o",
+    "out/cm_pass.o", "out/cm_analysis.o", "out/cm_pipeline.o",
+    "out/cm_opt_util.o", "out/cm_valuenum.o", "out/cm_opt_cfg.o",
+    "out/cm_mem2reg.o", "out/cm_sccp.o", "out/cm_instcombine.o",
+    "out/cm_simplifycfg.o", "out/cm_dce.o", "out/cm_cse.o", "out/cm_gvn.o",
+    "out/cm_licm.o", "out/cm_unroll.o", "out/cm_inline.o", "out/cm_globaldce.o",
     "out/cm_cppdrv.o", "out/cm_lex.o", "out/cm_macro.o", "out/cm_ppexpr.o",
     "out/cm_directive.o", "out/cm_include.o", "out/cm_ppout.o",
     "out/libcm_support.a", "-o", "out/cmcc", nullptr,
@@ -415,6 +465,26 @@ static const char *const CGCONF_RUN_in[] = {
 };
 static const char *const CGCONF_RUN_argv[] = {
     "/bin/sh", "tests/codegen/run_codegen_conformance.sh", nullptr,
+};
+
+// csmith_gen: the deterministic defined-behavior program generator for the M5
+// csmith-diff differential gate (docs/12 M5, docs/13 §11-OQ3). Standalone tool,
+// support-free (host stdio only); never in the cmcc build path.
+static const char *const CSGEN_in[]  = { "tests/opt/csmith_gen.c", nullptr };
+static const char *const CSGEN_out[] = { "out/csmith_gen", nullptr };
+static const char *const CSGEN_argv[] = {
+    CM_CC, CM_CSTD, CM_CWARN_0, CM_CWARN_1, CM_CWARN_2,
+    "tests/opt/csmith_gen.c", "-o", "out/csmith_gen", nullptr,
+};
+
+// csmith-diff run: the M5 GATE. Generates N seeded defined-behavior programs and
+// differentially compares a reference cc (native) against cmcc -O2 on BOTH
+// arches (assemble -> ld.lld -static -> run-elf.sh VM). ZERO miscompiles to pass.
+static const char *const CSDIFF_RUN_in[] = {
+    "out/cmcc", "out/csmith_gen", nullptr,
+};
+static const char *const CSDIFF_RUN_argv[] = {
+    "/bin/sh", "tests/opt/csmith_diff.sh", nullptr,
 };
 
 // parse-conformance: the M2 accept/reject golden + determinism suite (docs/12 M2
@@ -536,12 +606,13 @@ static const char *const ALL_in[]  = {
     "out/libcm_support.a", "out/test_support_smoke",
     "out/cm_determinism_check", "out/cmcpp", "out/cpp_torture",
     "out/cmparse", "out/parse_conformance",
-    "out/cmcc", "out/sema_conformance", "out/ir_roundtrip", nullptr,
+    "out/cmcc", "out/sema_conformance", "out/ir_roundtrip",
+    "out/csmith_gen", nullptr,
 };
 static const char *const TEST_in[] = {
     "out/test_support_smoke", "out/cm_determinism_check",
     "out/cpp_torture", "out/parse_conformance", "out/sema_conformance",
-    "out/ir_roundtrip", nullptr,
+    "out/ir_roundtrip", "out/csmith_gen", nullptr,
 };
 
 // One compile step's argv. Each compile node owns its own argv array so the
@@ -662,6 +733,33 @@ CM_COMPILE_CG_ARGV(AV_cg_x86_emit, "src/codegen/cm_x86_emit.c", "out/cm_x86_emit
 CM_COMPILE_CG_ARGV(AV_cg_arm64_isel, "src/codegen/cm_arm64_isel.c", "out/cm_arm64_isel.o");
 CM_COMPILE_CG_ARGV(AV_cg_arm64_emit, "src/codegen/cm_arm64_emit.c", "out/cm_arm64_emit.o");
 
+// opt objects (M5): the pass manager, analyses, and -O pipeline mapping. Like
+// the codegen backend, these TUs consume CMIR only (no C frontend dependency).
+#define CM_COMPILE_OPT_ARGV(name, src, obj)                                   \
+    static const char *const name[] = {                                       \
+        CM_CC, CM_CSTD, CM_CWARN_0, CM_CWARN_1, CM_CWARN_2,                    \
+        "-Isrc/support", "-Isrc/diag", "-Isrc/ir", "-Isrc/codegen",           \
+        "-Isrc/opt",                                                          \
+        "-c", (src), "-o", (obj), nullptr,                                    \
+    }
+CM_COMPILE_OPT_ARGV(AV_opt_pass,     "src/opt/cm_pass.c",     "out/cm_pass.o");
+CM_COMPILE_OPT_ARGV(AV_opt_analysis, "src/opt/cm_analysis.c", "out/cm_analysis.o");
+CM_COMPILE_OPT_ARGV(AV_opt_pipeline, "src/opt/cm_pipeline.c", "out/cm_pipeline.o");
+CM_COMPILE_OPT_ARGV(AV_opt_util,     "src/opt/cm_opt_util.c", "out/cm_opt_util.o");
+CM_COMPILE_OPT_ARGV(AV_opt_valuenum, "src/opt/cm_valuenum.c", "out/cm_valuenum.o");
+CM_COMPILE_OPT_ARGV(AV_opt_cse,      "src/opt/cm_cse.c",      "out/cm_cse.o");
+CM_COMPILE_OPT_ARGV(AV_opt_gvn,      "src/opt/cm_gvn.c",      "out/cm_gvn.o");
+CM_COMPILE_OPT_ARGV(AV_opt_mem2reg,  "src/opt/cm_mem2reg.c",  "out/cm_mem2reg.o");
+CM_COMPILE_OPT_ARGV(AV_opt_sccp,     "src/opt/cm_sccp.c",     "out/cm_sccp.o");
+CM_COMPILE_OPT_ARGV(AV_opt_instcombine, "src/opt/cm_instcombine.c", "out/cm_instcombine.o");
+CM_COMPILE_OPT_ARGV(AV_opt_dce,      "src/opt/cm_dce.c",      "out/cm_dce.o");
+CM_COMPILE_OPT_ARGV(AV_opt_simplifycfg, "src/opt/cm_simplifycfg.c", "out/cm_simplifycfg.o");
+CM_COMPILE_OPT_ARGV(AV_opt_cfg,      "src/opt/cm_opt_cfg.c",  "out/cm_opt_cfg.o");
+CM_COMPILE_OPT_ARGV(AV_opt_licm,     "src/opt/cm_licm.c",     "out/cm_licm.o");
+CM_COMPILE_OPT_ARGV(AV_opt_unroll,   "src/opt/cm_unroll.c",   "out/cm_unroll.o");
+CM_COMPILE_OPT_ARGV(AV_opt_inline,   "src/opt/cm_inline.c",   "out/cm_inline.o");
+CM_COMPILE_OPT_ARGV(AV_opt_globaldce,"src/opt/cm_globaldce.c","out/cm_globaldce.o");
+
 // codegen lowering (M4): needs the full frontend + ir + codegen include surface
 // (it is the one TU that bridges the frontend type model and the CMIR model).
 static const char *const AV_cg_lower[] = {
@@ -676,7 +774,7 @@ static const char *const AV_cg_lower[] = {
 static const char *const AV_cg_compile[] = {
     CM_CC, CM_CSTD, CM_CWARN_0, CM_CWARN_1, CM_CWARN_2,
     "-Isrc/support", "-Isrc/diag", "-Isrc/cpp", "-Isrc/parse", "-Isrc/sema",
-    "-Isrc/ir", "-Isrc/codegen",
+    "-Isrc/ir", "-Isrc/codegen", "-Isrc/opt",
     "-c", "src/codegen/cm_compile.c", "-o", "out/cm_compile.o", nullptr,
 };
 
@@ -772,6 +870,24 @@ static const cm_step cm_graph[] = {
     { "codegen/cm_arm64_emit", CG_arm64_emit_in, CG_arm64_emit_out, AV_cg_arm64_emit, 0 },
     // --- codegen integration (M4): lower+verify+backend driver glue ---
     { "codegen/cm_compile",  CG_compile_in,  CG_compile_out,  AV_cg_compile,  0 },
+    // --- opt (M5): pass manager + analyses + -O pipeline mapping ---
+    { "opt/cm_analysis",   OPT_analysis_in, OPT_analysis_out, AV_opt_analysis, 0 },
+    { "opt/cm_pass",       OPT_pass_in,     OPT_pass_out,     AV_opt_pass,     0 },
+    { "opt/cm_pipeline",   OPT_pipeline_in, OPT_pipeline_out, AV_opt_pipeline, 0 },
+    { "opt/cm_opt_util",   OPT_util_in,     OPT_util_out,     AV_opt_util,     0 },
+    { "opt/cm_valuenum",   OPT_valuenum_in, OPT_valuenum_out, AV_opt_valuenum, 0 },
+    { "opt/cm_cse",        OPT_cse_in,      OPT_cse_out,      AV_opt_cse,      0 },
+    { "opt/cm_gvn",        OPT_gvn_in,      OPT_gvn_out,      AV_opt_gvn,      0 },
+    { "opt/cm_mem2reg",    OPT_mem2reg_in,  OPT_mem2reg_out,  AV_opt_mem2reg,  0 },
+    { "opt/cm_sccp",       OPT_sccp_in,     OPT_sccp_out,     AV_opt_sccp,     0 },
+    { "opt/cm_instcombine", OPT_instcombine_in, OPT_instcombine_out, AV_opt_instcombine, 0 },
+    { "opt/cm_dce",        OPT_dce_in,      OPT_dce_out,      AV_opt_dce,      0 },
+    { "opt/cm_simplifycfg", OPT_simplifycfg_in, OPT_simplifycfg_out, AV_opt_simplifycfg, 0 },
+    { "opt/cm_opt_cfg",    OPT_cfg_in,      OPT_cfg_out,      AV_opt_cfg,      0 },
+    { "opt/cm_licm",       OPT_licm_in,     OPT_licm_out,     AV_opt_licm,     0 },
+    { "opt/cm_unroll",     OPT_unroll_in,   OPT_unroll_out,   AV_opt_unroll,   0 },
+    { "opt/cm_inline",     OPT_inline_in,   OPT_inline_out,   AV_opt_inline,   0 },
+    { "opt/cm_globaldce",  OPT_globaldce_in, OPT_globaldce_out, AV_opt_globaldce, 0 },
     // --- cmcpp binary ---
     { "bin/cmcpp",           CMCPP_in,        CMCPP_out,        CMCPP_argv,  0 },
     // --- cmparse binary (M2 front-end) ---
@@ -785,6 +901,7 @@ static const cm_step cm_graph[] = {
     { "test/parse_conformance", PCONF_in,     PCONF_out,        PCONF_argv,  0 },
     { "test/sema_conformance", SCONF_in,      SCONF_out,        SCONF_argv,  0 },
     { "test/ir_roundtrip",   IRRT_in,         IRRT_out,         IRRT_argv,   0 },
+    { "test/csmith_gen",     CSGEN_in,        CSGEN_out,        CSGEN_argv,  0 },
     // --- phony aggregates ---
     { "parse",               PARSE_ALL_in,    PHONY_none,       PHONY_none,  CM_STEP_PHONY },
     { "test",                TEST_in,         PHONY_none,       PHONY_none,  CM_STEP_PHONY },
@@ -793,6 +910,7 @@ static const cm_step cm_graph[] = {
     { "parse-conformance",   PCONF_RUN_in,    PHONY_none,       PCONF_RUN_argv, CM_STEP_ALWAYS },
     { "sema-conformance",    SCONF_RUN_in,    PHONY_none,       SCONF_RUN_argv, CM_STEP_ALWAYS },
     { "codegen-conformance", CGCONF_RUN_in,   PHONY_none,       CGCONF_RUN_argv, CM_STEP_ALWAYS },
+    { "csmith-diff",         CSDIFF_RUN_in,   PHONY_none,       CSDIFF_RUN_argv, CM_STEP_ALWAYS },
 };
 static constexpr size_t CM_GRAPH_N = sizeof cm_graph / sizeof cm_graph[0];
 

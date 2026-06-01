@@ -287,33 +287,69 @@ static void check_ssa(V *v, cm_func *f) {
         }
     }
 
-    // Iterative dominators. idom[i] = index of immediate dominator, or UINT32_MAX
-    // for "undefined". Entry (block 0) dominates itself. f->blocks[] is RPO.
+    // Cooper/Harvey/Kennedy iterative dominators. The block LAYOUT in f->blocks[]
+    // is NOT required to be RPO (the lowerer emits source order; only the
+    // optimizer's analyses reorder). So the verifier computes its OWN reverse-
+    // postorder numbering from the CFG and runs CHK over that — making dominance
+    // independent of layout order and immune to the idom[x]<x assumption that a
+    // non-RPO layout would violate (which previously cycled the intersect walk).
+    //
+    // rpo_num[layout_idx] = position in reverse-postorder (entry == 0); a block
+    // unreachable from entry keeps UINT32_MAX and is skipped (its uses are dead).
+    uint32_t *rpo_num   = cm_arena_alloc(a, (size_t)n * sizeof(uint32_t), alignof(uint32_t));
+    uint32_t *rpo_order = cm_arena_alloc(a, (size_t)n * sizeof(uint32_t), alignof(uint32_t));
+    uint32_t *vstate    = cm_arena_alloc(a, (size_t)n * sizeof(uint32_t), alignof(uint32_t));
+    uint32_t *stk       = cm_arena_alloc(a, (size_t)n * sizeof(uint32_t), alignof(uint32_t));
+    uint32_t *sidx      = cm_arena_alloc(a, (size_t)n * sizeof(uint32_t), alignof(uint32_t));
+    for (uint32_t i = 0; i < n; i++) { rpo_num[i] = UINT32_MAX; vstate[i] = 0; }
+    // Iterative DFS post-order from entry (0); reverse on emit.
+    uint32_t post_n = 0, sp = 0;
+    uint32_t *postorder = cm_arena_alloc(a, (size_t)n * sizeof(uint32_t), alignof(uint32_t));
+    stk[sp] = 0; sidx[sp] = 0; vstate[0] = 1; sp++;
+    while (sp > 0) {
+        uint32_t b = stk[sp - 1];
+        if (sidx[sp - 1] < nsucc[b]) {
+            uint32_t s = succ[b * maxedges + sidx[sp - 1]];
+            sidx[sp - 1]++;
+            if (s < n && vstate[s] == 0) { vstate[s] = 1; stk[sp] = s; sidx[sp] = 0; sp++; }
+        } else {
+            postorder[post_n++] = b;
+            sp--;
+        }
+    }
+    for (uint32_t i = 0; i < post_n; i++) {
+        uint32_t blk = postorder[post_n - 1 - i];
+        rpo_order[i] = blk;
+        rpo_num[blk] = i;
+    }
+    uint32_t nrpo = post_n;
+
+    // idom[] indexed by LAYOUT index; values are LAYOUT indices. Entry idoms
+    // itself. The intersect walks compare by rpo_num (strictly monotone), so the
+    // chain can never cycle regardless of layout order.
     uint32_t *idom = cm_arena_alloc(a, (size_t)n * sizeof(uint32_t), alignof(uint32_t));
     for (uint32_t i = 0; i < n; i++) idom[i] = UINT32_MAX;
     idom[0] = 0;
     bool changed = true;
-    uint32_t guard = 0, guard_max = n + 2u; // monotone convergence in <= n+1 passes
+    uint32_t guard = 0, guard_max = nrpo + 2u;
     while (changed && guard++ < guard_max) {
         changed = false;
-        for (uint32_t b = 1; b < n; b++) {
+        // Process in RPO (skip entry at rpo position 0).
+        for (uint32_t ri = 1; ri < nrpo; ri++) {
+            uint32_t b = rpo_order[ri];
             uint32_t newidom = UINT32_MAX;
-            // intersect over predecessors of b (scan all blocks' succ rows)
             for (uint32_t p = 0; p < n; p++) {
+                if (rpo_num[p] == UINT32_MAX) continue;  // unreachable pred
                 bool is_pred = false;
                 for (uint32_t s = 0; s < nsucc[p]; s++)
                     if (succ[p * maxedges + s] == b) { is_pred = true; break; }
                 if (!is_pred || idom[p] == UINT32_MAX) continue;
                 if (newidom == UINT32_MAX) { newidom = p; continue; }
-                // intersect(p, newidom) walking up the idom chain by RPO index.
-                // RPO guarantees idom[x] < x for x>0, so each step strictly
-                // decreases; the progress guard keeps a non-RPO (malformed)
-                // ordering from hanging the verifier.
+                // intersect(p, newidom): walk up by ascending rpo_num.
                 uint32_t a1 = p, b1 = newidom;
-                bool stuck = false;
-                while (a1 != b1 && !stuck) {
-                    while (a1 > b1) { uint32_t nx = idom[a1]; if (nx >= a1) { stuck = true; break; } a1 = nx; }
-                    while (b1 > a1) { uint32_t nx = idom[b1]; if (nx >= b1) { stuck = true; break; } b1 = nx; }
+                while (a1 != b1) {
+                    while (rpo_num[a1] > rpo_num[b1]) a1 = idom[a1];
+                    while (rpo_num[b1] > rpo_num[a1]) b1 = idom[b1];
                 }
                 newidom = a1;
             }
@@ -347,12 +383,22 @@ static void check_ssa(V *v, cm_func *f) {
                     for (cm_inst *j = b->first; j && j != i; j = j->next)
                         if (j == o->u.inst) { seen = true; break; }
                     if (!seen) verr(v, i->loc, "use of value before its definition");
+                } else if (rpo_num[bi] == UINT32_MAX) {
+                    // Use block is unreachable from entry: its values are dead
+                    // code; dominance is vacuously fine (idom undefined). Skip.
                 } else {
-                    // cross-block: defb must dominate bi (walk idom chain).
+                    // cross-block: defb must dominate the use block. Walk the
+                    // idom chain; idom strictly decreases rpo_num each step, so
+                    // the walk is finite. Bounded by `n` as a belt-and-braces
+                    // guard against any degenerate idom array.
                     bool dom = false;
-                    for (uint32_t cur = bi; ; cur = idom[cur]) {
+                    uint32_t cur = bi;
+                    for (uint32_t steps = 0; steps <= n; steps++) {
                         if (cur == dbi) { dom = true; break; }
-                        if (cur == 0 || idom[cur] == UINT32_MAX) break;
+                        if (cur == 0) break;
+                        uint32_t nx = idom[cur];
+                        if (nx == UINT32_MAX || nx == cur) break;  // root / self-loop
+                        cur = nx;
                     }
                     if (!dom) verr(v, i->loc, "use of value not dominated by its definition");
                 }

@@ -163,6 +163,10 @@ static void isel_inst(isel_ctx *c, cm_mir_block *b, const cm_inst *in) {
             // Slot already created during the entry scan; nothing to emit.
             return;
         }
+        case CM_OP_PHI:
+            // Lowered out-of-SSA by edge copies after the main isel pass (see
+            // the PHI-elimination loop in the function selector); emit nothing.
+            return;
         case CM_OP_LOAD: {
             uint8_t sz = ty_size(c->t, in->result->type);
             cm_vreg dst = vreg_of(c, in->result);
@@ -463,6 +467,81 @@ static void isel_inst(isel_ctx *c, cm_mir_block *b, const cm_inst *in) {
         cm_mir_block *mb = c.mblocks[i];
         for (cm_inst *in = bb->first; in; in = in->next)
             isel_inst(&c, mb, in);
+    }
+
+    // ---- PHI elimination (out-of-SSA) --------------------------------------
+    // mem2reg (M5) is the first phi producer; the M4 backend never modeled phis.
+    // Lower each phi by inserting, on every predecessor edge, a copy of the
+    // edge's value into the phi's destination vreg, placed BEFORE that
+    // predecessor's terminator. To keep parallel-copy semantics (a block may
+    // have several phis, and one phi's edge value may be another phi's dest), we
+    // do it in two phases per (pred->blk) edge: first materialize every edge
+    // source into a fresh temp, then move each temp into its phi dest. Reading
+    // all sources before writing any dest makes the parallel copy correct even
+    // with cyclic/overlapping phis (e.g. swap-style loop-carried phis).
+    //
+    // A pred MIR block index is found via blk2mir; the copies are spliced before
+    // the pred's terminating instruction (its last inst, a branch/jmp).
+    for (uint32_t bi = 0; bi < fn->nblocks; bi++) {
+        const cm_block *bb = fn->blocks[bi];
+        // Count this block's phis (they are the prefix of the block).
+        uint32_t nphi = 0;
+        for (cm_inst *in = bb->first; in && in->op == CM_OP_PHI; in = in->next) nphi++;
+        if (nphi == 0) continue;
+        // For determinism, walk predecessor ids in ascending CMIR block id by
+        // scanning all blocks; for each that is an edge predecessor of some phi,
+        // emit that edge's copies.
+        for (uint32_t pj = 0; pj < fn->nblocks; pj++) {
+            const cm_block *pred = fn->blocks[pj];
+            cm_mir_block *pmb = c.mblocks[pj];
+            cm_mir_inst *term = pmb->last;   // the predecessor's terminator
+            // Phase 1: materialize each edge-source (for this pred) into a temp.
+            cm_vreg *tmp = CM_ARENA_NEW_N(a, cm_vreg, nphi);
+            uint8_t  *tsz = CM_ARENA_NEW_N(a, uint8_t, nphi);
+            const cm_value **dstv = CM_ARENA_NEW_N(a, const cm_value *, nphi);
+            uint32_t ne = 0;
+            uint32_t pidx = 0;
+            for (cm_inst *in = bb->first; in && in->op == CM_OP_PHI; in = in->next) {
+                for (uint32_t e = 0; e < in->x.phi.nedges; e++) {
+                    if (in->x.phi.edges[e].pred != pred) continue;
+                    const cm_value *src = in->x.phi.edges[e].value;
+                    uint8_t sz = ty_size(t, in->result->type);
+                    if (sz < 4) sz = 4;
+                    cm_vreg srcv = materialize(&c, pmb, src);  // appends at pmb end
+                    cm_vreg tv = cm_mir_new_vreg(mf, cls_of(in->result->type));
+                    emit_mov(&c, pmb, tv, srcv, sz);            // temp <- src (at end)
+                    tmp[ne] = tv; tsz[ne] = sz; dstv[ne] = in->result; ne++;
+                }
+                pidx++;
+            }
+            (void)pidx;
+            if (ne == 0) continue;
+            // Phase 2: temp -> phi dest.
+            for (uint32_t e = 0; e < ne; e++) {
+                cm_vreg dv = vreg_of(&c, dstv[e]);
+                emit_mov(&c, pmb, dv, tmp[e], tsz[e]);
+            }
+            // The materialize + moves were appended AFTER the terminator. Splice
+            // every instruction that now follows `term` back to BEFORE `term`.
+            if (term && term->next) {
+                cm_mir_inst *first_copy = term->next;
+                // Detach the copy chain [first_copy .. last] from after term.
+                cm_mir_inst *last = pmb->last;
+                term->next = nullptr;
+                pmb->last = term;
+                first_copy->prev = nullptr;
+                // Re-insert the chain before term, preserving its internal order.
+                for (cm_mir_inst *it = first_copy; it; ) {
+                    cm_mir_inst *nx = it->next;
+                    it->prev = nullptr; it->next = nullptr;
+                    cm_mir_insert_before(pmb, term, it);
+                    it = nx;
+                }
+                (void)last;
+            }
+        }
+        // Finally, the phi instructions themselves emit nothing (isel skips PHI;
+        // see CM_OP_PHI case). Nothing to remove from MIR.
     }
 
     return mf;

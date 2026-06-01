@@ -71,3 +71,6 @@ out/.cmbuild-db
 
 # transient scheduler lock
 .claude/scheduled_tasks.lock
+
+# csmith probe artifact
+platform.info

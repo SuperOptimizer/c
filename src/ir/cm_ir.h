@@ -52,12 +52,37 @@ typedef enum cm_ub_assumption : uint32_t {
     CM_UB_INT_DIV_NONNEG_OK    = 1u << 17,
     CM_UB_NO_SIGNALING_NAN     = 1u << 18,
     CM_UB_NO_OBJECT_LIFETIME_UB = 1u << 19,
+    // Narrow C11 §6.8.5p6 forward-progress assumption for
+    // controlling-expression-free loops (docs/13 §05-OQ6); default ON at -O2,
+    // distinct from the aggressive CM_UB_INFINITE_LOOPS_UB (-Ofast only).
+    CM_UB_C11_FORWARD_PROGRESS  = 1u << 20,
 } cm_ub_assumption;
 
 typedef struct cm_ub_set { uint32_t bits; } cm_ub_set;
 
 [[nodiscard]] static inline bool cm_ub_has(cm_ub_set s, cm_ub_assumption a) {
     return (s.bits & (uint32_t)a) != 0u;
+}
+
+// Mutating/combining helpers for the assumption bitset (docs/05 §12.1). All are
+// pure value transforms; the set is a plain uint32 bitmask.
+[[nodiscard]] static inline cm_ub_set cm_ub_set_empty(void) {
+    return (cm_ub_set){ .bits = 0u };
+}
+[[nodiscard]] static inline cm_ub_set cm_ub_add(cm_ub_set s, cm_ub_assumption a) {
+    return (cm_ub_set){ .bits = s.bits | (uint32_t)a };
+}
+[[nodiscard]] static inline cm_ub_set cm_ub_remove(cm_ub_set s, cm_ub_assumption a) {
+    return (cm_ub_set){ .bits = s.bits & ~(uint32_t)a };
+}
+[[nodiscard]] static inline cm_ub_set cm_ub_union(cm_ub_set a, cm_ub_set b) {
+    return (cm_ub_set){ .bits = a.bits | b.bits };
+}
+[[nodiscard]] static inline cm_ub_set cm_ub_intersect(cm_ub_set a, cm_ub_set b) {
+    return (cm_ub_set){ .bits = a.bits & b.bits };
+}
+[[nodiscard]] static inline bool cm_ub_set_eq(cm_ub_set a, cm_ub_set b) {
+    return a.bits == b.bits;
 }
 
 // ===========================================================================

@@ -58,8 +58,95 @@ typedef struct {
     cm_block *break_target;
     cm_block *continue_target;
 
+    // Monotone counter for generating UNIQUE block names. The lowerer emits the
+    // same base label (e.g. "if.then") for every if/loop; without a unique suffix
+    // two blocks would collide on one name and break the printer's name-keyed
+    // round-trip (print->parse->print). Suffixing keeps every label unique while
+    // remaining a single read_ident token (digits are valid name characters).
+    uint32_t block_seq;
+
     bool had_error;
 } cm_lower_ctx;
+
+// Create a uniquely-named block: "<base>.<seq>". The numeric suffix guarantees
+// label uniqueness across nested/repeated control-flow constructs.
+static cm_block *mk_block(cm_lower_ctx *c, const char *base) {
+    char buf[64];
+    uint32_t seq = c->block_seq++;
+    size_t bl = 0;
+    while (base[bl] && bl < sizeof buf - 12) { buf[bl] = base[bl]; bl++; }
+    buf[bl++] = '.';
+    // Append seq decimal.
+    char tmp[12]; size_t tn = 0;
+    if (seq == 0) tmp[tn++] = '0';
+    while (seq) { tmp[tn++] = (char)('0' + seq % 10u); seq /= 10u; }
+    while (tn) buf[bl++] = tmp[--tn];
+    buf[bl] = '\0';
+    return cm_block_create(c->func, buf);
+}
+
+// Reorder f->blocks[] into reverse-postorder from entry (the canonical CMIR
+// block-order invariant, docs/05 §3 / cm_ir.h). The lowerer naturally emits
+// blocks in SOURCE order (e.g. for.inc before the if.then/if.end nested inside
+// the loop body), which is NOT RPO; downstream consumers that assume layout==RPO
+// — the naive backend liveness/regalloc and the verifier's idom — then break on
+// loop-carried values. Canonicalizing here fixes all of them at the source and
+// keeps the lowered IR deterministic (successors visited in terminator order).
+static void reorder_blocks_rpo(cm_lower_ctx *c, cm_func *f) {
+    uint32_t n = f->nblocks;
+    if (n <= 1) return;
+    cm_arena *a = c->arena;
+    // Map block id -> index in f->blocks[].
+    uint32_t maxid = 0;
+    for (uint32_t i = 0; i < n; i++) if (f->blocks[i]->id > maxid) maxid = f->blocks[i]->id;
+    uint32_t dim = maxid + 1u;
+    uint32_t *idx_of = CM_ARENA_NEW_N(a, uint32_t, dim);
+    for (uint32_t i = 0; i < dim; i++) idx_of[i] = UINT32_MAX;
+    for (uint32_t i = 0; i < n; i++) idx_of[f->blocks[i]->id] = i;
+
+    uint8_t  *state = CM_ARENA_NEW_N(a, uint8_t, n);   // 0=unseen,1=on-stack,2=done
+    for (uint32_t i = 0; i < n; i++) state[i] = 0;
+    uint32_t *post = CM_ARENA_NEW_N(a, uint32_t, n);   // postorder indices
+    uint32_t  npost = 0;
+    // Iterative DFS from entry (index 0), visiting successors in terminator order.
+    uint32_t *stk = CM_ARENA_NEW_N(a, uint32_t, n);
+    uint32_t *si  = CM_ARENA_NEW_N(a, uint32_t, n);    // successor cursor per frame
+    uint32_t sp = 0;
+    stk[sp] = 0; si[sp] = 0; state[0] = 1; sp++;
+    while (sp > 0) {
+        uint32_t bi = stk[sp - 1];
+        cm_block *b = f->blocks[bi];
+        cm_inst *t = b->last;
+        // Build the successor list lazily by cursor.
+        cm_block *succ = nullptr;
+        uint32_t cur = si[sp - 1];
+        if (t) {
+            if (t->op == CM_OP_BR) { if (cur == 0) succ = t->x.br.dest; }
+            else if (t->op == CM_OP_CONDBR) {
+                if (cur == 0) succ = t->x.condbr.t; else if (cur == 1) succ = t->x.condbr.f;
+            } else if (t->op == CM_OP_SWITCH) {
+                if (cur == 0) succ = t->x.sw.default_dest;
+                else if (cur - 1 < t->x.sw.ncases) succ = t->x.sw.cases[cur - 1].dest;
+            }
+        }
+        si[sp - 1]++;
+        if (succ) {
+            uint32_t syi = (succ->id < dim) ? idx_of[succ->id] : UINT32_MAX;
+            if (syi != UINT32_MAX && state[syi] == 0) {
+                state[syi] = 1; stk[sp] = syi; si[sp] = 0; sp++;
+            }
+        } else {
+            state[bi] = 2; post[npost++] = bi; sp--;
+        }
+    }
+    // RPO = reverse(postorder). Unreachable blocks (state != 2) are appended in
+    // their original relative order so none are lost (they are dead but valid).
+    cm_block **nb = CM_ARENA_NEW_N(a, cm_block *, n);
+    uint32_t w = 0;
+    for (uint32_t i = 0; i < npost; i++) nb[w++] = f->blocks[post[npost - 1 - i]];
+    for (uint32_t i = 0; i < n; i++) if (state[i] != 2) nb[w++] = f->blocks[i];
+    for (uint32_t i = 0; i < n; i++) f->blocks[i] = nb[i];
+}
 
 // ---------------------------------------------------------------------------
 // Diagnostics.
@@ -832,12 +919,31 @@ static cm_status lower_var_decl(cm_lower_ctx *c, cm_ast_node *vd) {
     uint32_t al = fe_align_of(c, fe);
 
     // Allocas live in the entry block. Temporarily redirect insertion there, add
-    // the alloca, then restore the current insertion point.
+    // the alloca, then restore the current insertion point. If the entry block is
+    // already terminated (a declaration appearing AFTER control flow, e.g. a
+    // local declared past a loop), the builder would otherwise append the alloca
+    // PAST entry's terminator, producing malformed IR ("terminator before end of
+    // block"). Detect that case and relink the new alloca to sit immediately
+    // before the terminator so entry stays well-formed.
     cm_block *cur = cm_builder_block(c->b);
+    cm_inst *entry_term = cm_block_terminator(c->entry);
     cm_builder_set_insert(c->b, c->entry);
     const cm_value *slot = cm_build_alloca(c->b, obj, nullptr, al);
     cm_builder_set_insert(c->b, cur);
     if (!slot) { lower_errf(c, vd, "alloca"); return CM_ERR_UNSUPPORTED; }
+    if (entry_term && slot->u.inst && slot->u.inst != entry_term) {
+        // The alloca was appended as entry's new last inst (after the terminator).
+        // Unlink it and splice it in just before the terminator.
+        cm_inst *al_i = slot->u.inst;
+        // Unlink al_i from its current (tail) position.
+        if (al_i->prev) al_i->prev->next = al_i->next; else c->entry->first = al_i->next;
+        if (al_i->next) al_i->next->prev = al_i->prev; else c->entry->last = al_i->prev;
+        // Splice before entry_term.
+        al_i->prev = entry_term->prev;
+        al_i->next = entry_term;
+        if (entry_term->prev) entry_term->prev->next = al_i; else c->entry->first = al_i;
+        entry_term->prev = al_i;
+    }
 
     binds_push(c, vd->u.decl.name, slot, obj, al);
 
@@ -904,9 +1010,9 @@ static cm_status lower_if(cm_lower_ctx *c, cm_ast_node *s) {
         c1 = cm_build_icmp(c->b, CM_ICMP_NE, cv,
                            const_zero(c, cm_value_type(cv)));
 
-    cm_block *then_b = cm_block_create(c->func, "if.then");
-    cm_block *else_b = else_s ? cm_block_create(c->func, "if.else") : nullptr;
-    cm_block *cont_b = cm_block_create(c->func, "if.end");
+    cm_block *then_b = mk_block(c, "if.then");
+    cm_block *else_b = else_s ? mk_block(c, "if.else") : nullptr;
+    cm_block *cont_b = mk_block(c, "if.end");
     cm_build_condbr(c->b, c1, then_b, else_b ? else_b : cont_b);
 
     cm_builder_set_insert(c->b, then_b);
@@ -924,9 +1030,9 @@ static cm_status lower_if(cm_lower_ctx *c, cm_ast_node *s) {
 
 static cm_status lower_while(cm_lower_ctx *c, cm_ast_node *s) {
     cm_ast_node *cond = kid(s, 0), *body = kid(s, 1);
-    cm_block *head = cm_block_create(c->func, "while.cond");
-    cm_block *bodyb = cm_block_create(c->func, "while.body");
-    cm_block *cont = cm_block_create(c->func, "while.end");
+    cm_block *head = mk_block(c, "while.cond");
+    cm_block *bodyb = mk_block(c, "while.body");
+    cm_block *cont = mk_block(c, "while.end");
     cm_build_br(c->b, head);
 
     cm_builder_set_insert(c->b, head);
@@ -950,9 +1056,9 @@ static cm_status lower_while(cm_lower_ctx *c, cm_ast_node *s) {
 
 static cm_status lower_do(cm_lower_ctx *c, cm_ast_node *s) {
     cm_ast_node *body = kid(s, 0), *cond = kid(s, 1);
-    cm_block *bodyb = cm_block_create(c->func, "do.body");
-    cm_block *condb = cm_block_create(c->func, "do.cond");
-    cm_block *cont = cm_block_create(c->func, "do.end");
+    cm_block *bodyb = mk_block(c, "do.body");
+    cm_block *condb = mk_block(c, "do.cond");
+    cm_block *cont = mk_block(c, "do.end");
     cm_build_br(c->b, bodyb);
 
     cm_block *sb = c->break_target, *sc = c->continue_target;
@@ -989,10 +1095,10 @@ static cm_status lower_for(cm_lower_ctx *c, cm_ast_node *s) {
             (void)lower_rvalue(c, init);   // expression init (discarded value)
         }
     }
-    cm_block *head = cm_block_create(c->func, "for.cond");
-    cm_block *bodyb = cm_block_create(c->func, "for.body");
-    cm_block *incb = cm_block_create(c->func, "for.inc");
-    cm_block *cont = cm_block_create(c->func, "for.end");
+    cm_block *head = mk_block(c, "for.cond");
+    cm_block *bodyb = mk_block(c, "for.body");
+    cm_block *incb = mk_block(c, "for.inc");
+    cm_block *cont = mk_block(c, "for.end");
     cm_build_br(c->b, head);
 
     cm_builder_set_insert(c->b, head);
@@ -1175,6 +1281,10 @@ static cm_status lower_function(cm_lower_ctx *c, cm_ast_node *fd) {
             cm_build_ret(c->b, cm_undef(c->module, rt));
         }
     }
+
+    // Canonicalize block order to RPO before handing the function downstream
+    // (verifier / optimizer / backend all expect the documented RPO invariant).
+    reorder_blocks_rpo(c, f);
 
     c->nbinds = mark;
     c->func = nullptr; c->b = nullptr; c->entry = nullptr;

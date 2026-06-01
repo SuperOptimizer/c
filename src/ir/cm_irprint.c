@@ -211,16 +211,40 @@ static void p_linkage(cm_bytes *o, cm_linkage l) {
     }
 }
 
+// The COMPLETE assumption-flag name table, in canonical ascending-bit order
+// (§10.2 / docs/05 §12.1). Both the printer and the round-trip parser MUST use
+// the full set — omitting flags here silently drops them from --dump-cmir and
+// makes the print->parse->print round-trip lossy for the higher-numbered UB
+// assumptions (e.g. delete-null-deref, int-div-nonneg-ok at -O2).
+#define CM_UB_NAME_TABLE \
+    X(CM_UB_STRICT_OVERFLOW,        "strict-overflow") \
+    X(CM_UB_STRICT_ALIASING,        "strict-aliasing") \
+    X(CM_UB_FINITE_MATH,            "finite-math") \
+    X(CM_UB_ASSOC_MATH,             "assoc-math") \
+    X(CM_UB_RECIP_MATH,             "recip-math") \
+    X(CM_UB_NO_SIGNED_ZEROS,        "no-signed-zeros") \
+    X(CM_UB_NO_TRAPPING_MATH,       "no-trapping-math") \
+    X(CM_UB_STRICT_RESTRICT,        "strict-restrict") \
+    X(CM_UB_STRICT_ENUMS,           "strict-enums") \
+    X(CM_UB_STRICT_BOOL,            "strict-bool") \
+    X(CM_UB_NULL_UB,                "null-ub") \
+    X(CM_UB_PTR_OVERFLOW,           "ptr-overflow") \
+    X(CM_UB_FLOAT_CAST_OVF,         "float-cast-ovf") \
+    X(CM_UB_INFINITE_LOOPS_UB,      "infinite-loops-ub") \
+    X(CM_UB_DELETE_NULL_DEREF,      "delete-null-deref") \
+    X(CM_UB_NO_STRICT_ALIGN_VIOL,   "no-strict-align-viol") \
+    X(CM_UB_DEFINED_OOB_NONE,       "defined-oob-none") \
+    X(CM_UB_INT_DIV_NONNEG_OK,      "int-div-nonneg-ok") \
+    X(CM_UB_NO_SIGNALING_NAN,       "no-signaling-nan") \
+    X(CM_UB_NO_OBJECT_LIFETIME_UB,  "no-object-lifetime-ub") \
+    X(CM_UB_C11_FORWARD_PROGRESS,   "c11-forward-progress")
+
 static void p_assumptions(cm_bytes *o, cm_ub_set s) {
     // Fixed canonical order: ascending bit (§10.2).
     static const struct { cm_ub_assumption bit; const char *name; } tbl[] = {
-        { CM_UB_STRICT_OVERFLOW, "strict-overflow" },
-        { CM_UB_STRICT_ALIASING, "strict-aliasing" },
-        { CM_UB_FINITE_MATH,     "finite-math" },
-        { CM_UB_ASSOC_MATH,      "assoc-math" },
-        { CM_UB_RECIP_MATH,      "recip-math" },
-        { CM_UB_NO_SIGNED_ZEROS, "no-signed-zeros" },
-        { CM_UB_NO_TRAPPING_MATH,"no-trapping-math" },
+        #define X(BIT, NAME) { BIT, NAME },
+        CM_UB_NAME_TABLE
+        #undef X
     };
     p_str(o, "module assumptions = {");
     bool first = true;
@@ -462,7 +486,17 @@ static const cm_value *parse_value(P *p, const cm_type *t) {
         p->pos++; uint64_t id;
         if (!read_u64(p, &id)) { p_fail(p, "expected value id"); return nullptr; }
         cm_value *v = valmap_get(p, (uint32_t)id);
-        if (!v) { p_fail(p, "undefined value"); return nullptr; }
+        if (!v) {
+            // Forward reference (e.g. a phi operand naming a value defined in a
+            // later block on a back-edge). Create a placeholder bound to this id;
+            // the real definition patches it IN PLACE via BIND, so this pointer
+            // resolves once parsing reaches the def. Without this, mem2reg's
+            // loop-carried phis (the first phis in the toolchain) could not
+            // round-trip. Type is the operand's expected type `t`.
+            v = CM_ARENA_NEW(p->arena, cm_value);
+            *v = (cm_value){ .kind = CM_VAL_INST, .type = t, .id = (uint32_t)id };
+            valmap_set(p, (uint32_t)id, v);
+        }
         return v;
     }
     if (c == '@') {
@@ -551,8 +585,27 @@ static bool parse_inst(P *p, cm_func *f, cm_block *b, cm_builder *bld) {
     const char *op = read_ident(p);
     if (!op) { p_fail(p, "expected opcode"); return false; }
 
-    // helper macro local: bind produced result value to its parser id
-    #define BIND(v) do { if (has_result && (v)) { (v)->id = (uint32_t)result_id; valmap_set(p, (uint32_t)result_id, (v)); } } while (0)
+    // helper macro local: bind produced result value to its parser id. If a
+    // forward-reference placeholder already exists for this id (created by an
+    // earlier phi operand), patch it IN PLACE so all earlier references resolve
+    // to the real definition: copy the new value's fields into the placeholder,
+    // repoint the defining instruction's result at the placeholder, and keep the
+    // placeholder as the canonical value for this id.
+    #define BIND(v) do {                                                        \
+        if (has_result && (v)) {                                               \
+            cm_value *pre__ = valmap_get(p, (uint32_t)result_id);             \
+            if (pre__ && pre__ != (v)) {                                       \
+                *pre__ = *(v);                                                  \
+                pre__->id = (uint32_t)result_id;                              \
+                if (pre__->kind == CM_VAL_INST && pre__->u.inst)             \
+                    pre__->u.inst->result = pre__;                            \
+                valmap_set(p, (uint32_t)result_id, pre__);                   \
+            } else {                                                           \
+                (v)->id = (uint32_t)result_id;                                \
+                valmap_set(p, (uint32_t)result_id, (v));                      \
+            }                                                                  \
+        }                                                                      \
+    } while (0)
 
     // ---- terminators ----
     if (strcmp(op, "ret") == 0) {
@@ -811,13 +864,9 @@ static cm_ub_set parse_assumptions(P *p) {
     cm_ub_set s = { 0 };
     (void)eat_str(p, "{");
     static const struct { cm_ub_assumption bit; const char *name; } tbl[] = {
-        { CM_UB_STRICT_OVERFLOW, "strict-overflow" },
-        { CM_UB_STRICT_ALIASING, "strict-aliasing" },
-        { CM_UB_FINITE_MATH,     "finite-math" },
-        { CM_UB_ASSOC_MATH,      "assoc-math" },
-        { CM_UB_RECIP_MATH,      "recip-math" },
-        { CM_UB_NO_SIGNED_ZEROS, "no-signed-zeros" },
-        { CM_UB_NO_TRAPPING_MATH,"no-trapping-math" },
+        #define X(BIT, NAME) { BIT, NAME },
+        CM_UB_NAME_TABLE
+        #undef X
     };
     for (;;) {
         skip_ws_all(p);

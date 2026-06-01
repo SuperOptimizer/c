@@ -15,6 +15,9 @@ set -u
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 CMCC="${CMCC_BIN:-$ROOT/out/cmcc}"
+# Optional optimization flag injected into every cmcc invocation (e.g. -O2).
+# Lets the same known-good corpus be exec-conformance-checked at any -O level.
+CM_OPTFLAG="${CM_OPTFLAG:-}"
 CASES="$ROOT/tests/codegen/cases"
 RUNELF="${CM_RUNELF:-/Users/forrest/cm-vm/run-elf.sh}"
 READELF="${LLVM_READELF:-llvm-readelf}"
@@ -32,7 +35,7 @@ can_exec_x86_64=0
 can_exec_aarch64=0
 if [ -x "$RUNELF" ]; then
   for arch in $ARCHES; do
-    "$CMCC" -target "$arch-linux" -o "$WORK/_probe" "$CASES/vertical42.c" 2>/dev/null || continue
+    "$CMCC" $CM_OPTFLAG -target "$arch-linux" -o "$WORK/_probe" "$CASES/vertical42.c" 2>/dev/null || continue
     rc=$("$RUNELF" "$arch" "$WORK/_probe" >/dev/null 2>&1 </dev/null; echo $?)
     if [ "$rc" = "42" ]; then
       eval "can_exec_$arch=1"
@@ -52,7 +55,7 @@ while read -r name want; do
   [ -f "$src" ] || { echo "MISSING $src"; fail=1; continue; }
   for arch in $ARCHES; do
     elf="$WORK/${name}_${arch}"
-    if ! "$CMCC" -target "$arch-linux" -o "$elf" "$src" 2>"$WORK/err"; then
+    if ! "$CMCC" $CM_OPTFLAG -target "$arch-linux" -o "$elf" "$src" 2>"$WORK/err"; then
       echo "BUILD-FAIL $name $arch"; sed 's/^/    /' "$WORK/err"; fail=1; continue
     fi
     # structural check
@@ -82,9 +85,9 @@ done 3< "$CASES/EXPECTED" <&3
 if [ -x "$RT" ]; then
   irs=""
   for name in arith divmod fact forsum call cmp ifelse; do
-    "$CMCC" --dump-cmir "$CASES/$name.c" > "$WORK/$name.cmir" 2>/dev/null && irs="$irs $WORK/$name.cmir"
+    "$CMCC" $CM_OPTFLAG --dump-cmir "$CASES/$name.c" > "$WORK/$name.cmir" 2>/dev/null && irs="$irs $WORK/$name.cmir"
     # double-run determinism
-    "$CMCC" --dump-cmir "$CASES/$name.c" > "$WORK/$name.cmir2" 2>/dev/null
+    "$CMCC" $CM_OPTFLAG --dump-cmir "$CASES/$name.c" > "$WORK/$name.cmir2" 2>/dev/null
     if ! cmp -s "$WORK/$name.cmir" "$WORK/$name.cmir2"; then
       echo "NONDETERMINISTIC --dump-cmir $name"; fail=1
     fi

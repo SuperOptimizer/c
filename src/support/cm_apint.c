@@ -461,6 +461,17 @@ void cm_apint_to_decimal(cm_apint a, cm_bytes *b) {
     mag.is_signed = false;
     if (cm_apint_is_zero(mag)) { if (neg) {} cm_text_putc(b, '0'); return; }
 
+    // The divide-by-10 step needs a divisor that can actually hold the value 10,
+    // so the working width must be >= 4 bits. Narrow magnitudes (e.g. an i1
+    // constant) would otherwise truncate `ten` to 0 and divide by zero. Widen
+    // the (already non-negative) magnitude to a safe width; the value is
+    // unchanged because zero-extension preserves an unsigned magnitude.
+    if (mag.width < 4) {
+        bool ov = false;
+        mag = cm_apint_cast(mag, 4, false, &ov);
+        (void)ov;
+    }
+
     // Repeated divide-by-10 collecting digits, then reverse.
     char digits[CM_APINT_MAX_BITS]; // generous (>= decimal length)
     size_t n = 0;
