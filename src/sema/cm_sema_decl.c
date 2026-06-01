@@ -949,6 +949,18 @@ static cm_status check_object_or_func(cm_sema *s, cm_ast_node *decl) {
     // --- initializer checking (non-auto path) -------------------------------
     if (has_init && !auto_infer) {
         cm_type *target = ty ? cm_type_canonical(cm_sema_types(s), ty) : nullptr;
+        // Type the initializer EXPRESSION subtree (constraint checking +
+        // canonical types + implicit-conversion insertion), the same as any
+        // other expression. sema_check_initializer only verifies structure /
+        // constancy; without this a scalar initializer whose RHS is a computed
+        // expression (e.g. `int a = 2*3;`) reaches lowering with a null type
+        // and fails as "expression (untyped)". Only for scalar inits — an
+        // aggregate initializer is a brace list handled by check_initializer.
+        if (init->kind != CM_AST_INIT_LIST) {
+            cm_ast_node *tout = init;
+            (void)sema_type_expr(s, init, &tout);
+            if (tout) { init = tout; decl->kids[0] = tout; }
+        }
         if (target)
             (void)sema_check_initializer(s, target, init);
         // constexpr requires a constant initializer.
