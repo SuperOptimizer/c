@@ -81,11 +81,23 @@ static void cm_simple_line_col(const char *data, size_t size, size_t off,
                                         cm_loc *out_spelling,
                                         cm_loc *out_expansion,
                                         cm_strview *out_macro_name) {
-    (void)sm; (void)loc;
     if (out_spelling)   *out_spelling   = CM_LOC_NONE;
     if (out_expansion)  *out_expansion  = CM_LOC_NONE;
     if (out_macro_name) *out_macro_name = (cm_strview){ .ptr = nullptr, .len = 0 };
-    return false;   // no macro provenance in the standalone srcmgr
+    // Delegate to a wired resolver (cmcpp's macro engine, docs/03 §6.3) if any;
+    // otherwise this is the historical stub: no macro provenance.
+    if (sm != nullptr && sm->macro_resolver != nullptr) {
+        return sm->macro_resolver(sm->macro_resolver_ctx, loc,
+                                  out_spelling, out_expansion, out_macro_name);
+    }
+    return false;
+}
+
+void cm_srcmgr_set_macro_resolver(cm_srcmgr *sm, void *ctx,
+                                  cm_macro_resolver_fn fn) {
+    if (sm == nullptr) return;
+    sm->macro_resolver = fn;
+    sm->macro_resolver_ctx = ctx;
 }
 
 [[nodiscard]] size_t cm_srcmgr_include_stack(const cm_srcmgr *sm, cm_loc l,
@@ -122,5 +134,7 @@ static void cm_simple_line_col(const char *data, size_t size, size_t off,
     sm->files = files;
     sm->bases = bases;
     sm->file_count = count;
+    sm->macro_resolver = nullptr;
+    sm->macro_resolver_ctx = nullptr;
     return CM_OK;
 }

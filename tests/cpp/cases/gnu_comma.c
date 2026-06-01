@@ -1,0 +1,6 @@
+#define LOG(fmt, ...) printf(fmt, ##__VA_ARGS__)
+#define LOG2(fmt, args...) printf(fmt, ##args)
+LOG("a")
+LOG("a", 1, 2)
+LOG2("b")
+LOG2("b", 3)

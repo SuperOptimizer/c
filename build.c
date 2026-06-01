@@ -198,6 +198,59 @@ static const char *const DIAG_engine_out[] = { "out/cm_diag_engine.o", nullptr }
 static const char *const DIAG_render_in[]  = { "src/diag/cm_diag_render.c", nullptr };
 static const char *const DIAG_render_out[] = { "out/cm_diag_render.o", nullptr };
 
+// cpp / preprocessor sources (docs/04 §4-5) -> objects. These link against
+// libcm_support.a into the cmcpp binary; they are not part of the archive.
+static const char *const CPP_lex_in[]       = { "src/cpp/cm_lex.c", nullptr };
+static const char *const CPP_lex_out[]      = { "out/cm_lex.o", nullptr };
+static const char *const CPP_macro_in[]     = { "src/cpp/cm_macro.c", nullptr };
+static const char *const CPP_macro_out[]    = { "out/cm_macro.o", nullptr };
+static const char *const CPP_ppexpr_in[]    = { "src/cpp/cm_ppexpr.c", nullptr };
+static const char *const CPP_ppexpr_out[]   = { "out/cm_ppexpr.o", nullptr };
+static const char *const CPP_directive_in[] = { "src/cpp/cm_directive.c", nullptr };
+static const char *const CPP_directive_out[]= { "out/cm_directive.o", nullptr };
+static const char *const CPP_include_in[]   = { "src/cpp/cm_include.c", nullptr };
+static const char *const CPP_include_out[]  = { "out/cm_include.o", nullptr };
+static const char *const CPP_ppout_in[]     = { "src/cpp/cm_ppout.c", nullptr };
+static const char *const CPP_ppout_out[]    = { "out/cm_ppout.o", nullptr };
+static const char *const CPP_main_in[]      = { "src/cpp/cmcpp_main.c", nullptr };
+static const char *const CPP_main_out[]     = { "out/cmcpp_main.o", nullptr };
+
+// The cmcpp binary: all cpp objects + the support archive.
+static const char *const CMCPP_in[] = {
+    "out/cmcpp_main.o", "out/cm_lex.o", "out/cm_macro.o", "out/cm_ppexpr.o",
+    "out/cm_directive.o", "out/cm_include.o", "out/cm_ppout.o",
+    "out/libcm_support.a", nullptr,
+};
+static const char *const CMCPP_out[] = { "out/cmcpp", nullptr };
+static const char *const CMCPP_argv[] = {
+    CM_CC, CM_CSTD, CM_CWARN_0, CM_CWARN_1, CM_CWARN_2,
+    "out/cmcpp_main.o", "out/cm_lex.o", "out/cm_macro.o", "out/cm_ppexpr.o",
+    "out/cm_directive.o", "out/cm_include.o", "out/cm_ppout.o",
+    "out/libcm_support.a", "-o", "out/cmcpp", nullptr,
+};
+
+// cpp-torture: the preprocessor golden/determinism suite (docs/04 §4.12, docs/12
+// M1 gate). The harness shells the cmcpp binary over tests/cpp/*, diffs against
+// expected output, and re-runs to assert byte-identical determinism.
+static const char *const CPPT_in[]  = {
+    "tests/cpp/run_cpp_torture.c", "out/cmcpp", nullptr,
+};
+static const char *const CPPT_out[] = { "out/cpp_torture", nullptr };
+static const char *const CPPT_argv[] = {
+    CM_CC, CM_CSTD, CM_CWARN_0, CM_CWARN_1, CM_CWARN_2,
+    "tests/cpp/run_cpp_torture.c", "-o", "out/cpp_torture", nullptr,
+};
+
+// The `cpp-torture` phony: always runs the harness against the built cmcpp. The
+// harness takes argv = <cmcpp-binary> <tests-dir>. It diffs each case against its
+// expected output AND re-runs to assert byte-identical determinism (docs/12 M1).
+static const char *const CPPT_RUN_in[] = {
+    "out/cpp_torture", "out/cmcpp", nullptr,
+};
+static const char *const CPPT_RUN_argv[] = {
+    "out/cpp_torture", "out/cmcpp", "tests/cpp", nullptr,
+};
+
 // The libcm_support static archive (objects above -> build/libcm_support.a).
 static const char *const SUP_ar_in[] = {
     "out/cm_arena.o", "out/cm_vector.o", "out/cm_hashmap.o",
@@ -242,10 +295,11 @@ static const char *const DET_argv[] = {
 static const char *const PHONY_none[] = { nullptr };
 static const char *const ALL_in[]  = {
     "out/libcm_support.a", "out/test_support_smoke",
-    "out/cm_determinism_check", nullptr,
+    "out/cm_determinism_check", "out/cmcpp", "out/cpp_torture", nullptr,
 };
 static const char *const TEST_in[] = {
-    "out/test_support_smoke", "out/cm_determinism_check", nullptr,
+    "out/test_support_smoke", "out/cm_determinism_check",
+    "out/cpp_torture", nullptr,
 };
 
 // One compile step's argv. Each compile node owns its own argv array so the
@@ -272,6 +326,21 @@ CM_COMPILE_ARGV(AV_diag,     "src/diag/cm_diag.c",              "out/cm_diag.o")
 CM_COMPILE_ARGV(AV_engine,   "src/diag/cm_diag_engine.c",       "out/cm_diag_engine.o");
 CM_COMPILE_ARGV(AV_render,   "src/diag/cm_diag_render.c",       "out/cm_diag_render.o");
 
+// cpp objects need the cpp include dir too (cm_pptok.h / cm_lex.h / ...).
+#define CM_COMPILE_CPP_ARGV(name, src, obj)                                   \
+    static const char *const name[] = {                                       \
+        CM_CC, CM_CSTD, CM_CWARN_0, CM_CWARN_1, CM_CWARN_2,                    \
+        "-Isrc/support", "-Isrc/diag", "-Isrc/cpp",                           \
+        "-c", (src), "-o", (obj), nullptr,                                    \
+    }
+CM_COMPILE_CPP_ARGV(AV_cpp_lex,    "src/cpp/cm_lex.c",       "out/cm_lex.o");
+CM_COMPILE_CPP_ARGV(AV_cpp_macro,  "src/cpp/cm_macro.c",     "out/cm_macro.o");
+CM_COMPILE_CPP_ARGV(AV_cpp_ppexpr, "src/cpp/cm_ppexpr.c",    "out/cm_ppexpr.o");
+CM_COMPILE_CPP_ARGV(AV_cpp_dir,    "src/cpp/cm_directive.c", "out/cm_directive.o");
+CM_COMPILE_CPP_ARGV(AV_cpp_inc,    "src/cpp/cm_include.c",   "out/cm_include.o");
+CM_COMPILE_CPP_ARGV(AV_cpp_ppout,  "src/cpp/cm_ppout.c",     "out/cm_ppout.o");
+CM_COMPILE_CPP_ARGV(AV_cpp_main,   "src/cpp/cmcpp_main.c",   "out/cmcpp_main.o");
+
 // THE graph. Node names are the stable sort key (docs/11 §2.5). Names are chosen
 // so the lexicographic order respects dependencies (compiles < archive < link <
 // phony), but the scheduler also enforces real edges below.
@@ -295,12 +364,24 @@ static const cm_step cm_graph[] = {
     { "diag/cm_srcmgr",      DIAG_srcmgr_in,  DIAG_srcmgr_out,  AV_srcmgr,   0 },
     // --- archive ---
     { "lib/libcm_support",   SUP_ar_in,       SUP_ar_out,       SUP_ar_argv, 0 },
-    // --- test binary ---
+    // --- cpp (preprocessor) compiles ---
+    { "cpp/cm_directive",    CPP_directive_in, CPP_directive_out, AV_cpp_dir,    0 },
+    { "cpp/cm_include",      CPP_include_in,  CPP_include_out,  AV_cpp_inc,    0 },
+    { "cpp/cm_lex",          CPP_lex_in,      CPP_lex_out,      AV_cpp_lex,    0 },
+    { "cpp/cm_macro",        CPP_macro_in,    CPP_macro_out,    AV_cpp_macro,  0 },
+    { "cpp/cm_ppexpr",       CPP_ppexpr_in,   CPP_ppexpr_out,   AV_cpp_ppexpr, 0 },
+    { "cpp/cm_ppout",        CPP_ppout_in,    CPP_ppout_out,    AV_cpp_ppout,  0 },
+    { "cpp/cmcpp_main",      CPP_main_in,     CPP_main_out,     AV_cpp_main,   0 },
+    // --- cmcpp binary ---
+    { "bin/cmcpp",           CMCPP_in,        CMCPP_out,        CMCPP_argv,  0 },
+    // --- test binaries ---
     { "test/support_smoke",  TEST_smoke_in,   TEST_smoke_out,   TEST_smoke_argv, 0 },
     { "test/determinism",    DET_in,          DET_out,          DET_argv,    0 },
+    { "test/cpp_torture",    CPPT_in,         CPPT_out,         CPPT_argv,   0 },
     // --- phony aggregates ---
     { "test",                TEST_in,         PHONY_none,       PHONY_none,  CM_STEP_PHONY },
     { "all",                 ALL_in,          PHONY_none,       PHONY_none,  CM_STEP_PHONY },
+    { "cpp-torture",         CPPT_RUN_in,     PHONY_none,       CPPT_RUN_argv, CM_STEP_ALWAYS },
 };
 static constexpr size_t CM_GRAPH_N = sizeof cm_graph / sizeof cm_graph[0];
 

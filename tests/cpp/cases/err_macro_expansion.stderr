@@ -1,0 +1,6 @@
+cases/err_macro_expansion.c:3:14: error: pasting "+" and "y" does not give a valid preprocessing token
+  3 | int OUTER(y);
+      |              ^
+cases/err_macro_expansion.c:1:18: note: expanded from macro 'INNER'
+  1 | #define INNER(a) +## a
+      |                  ^

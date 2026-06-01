@@ -151,6 +151,52 @@ static void cm_render_caret(cm_bytes *out, const cm_srcmgr *sm,
     cm_emit_cstr(out, "\n");
 }
 
+// Render the source line + caret for an arbitrary loc (used by the macro stack).
+static void cm_render_caret_at(cm_bytes *out, const cm_srcmgr *sm,
+                               const cm_render_cfg *cfg, cm_loc loc) {
+    if (!cfg->show_caret || sm == nullptr) return;
+    cm_strview line = cm_srcmgr_line_text(sm, loc);
+    if (line.ptr == nullptr) return;
+    cm_pos p = cm_srcmgr_presumed(sm, loc);
+    cm_emit_cstr(out, "  ");
+    cm_emit_u64(out, p.line);
+    cm_emit_cstr(out, " | ");
+    cm_emit_sv(out, line);
+    cm_emit_cstr(out, "\n");
+    cm_emit_cstr(out, "      | ");
+    uint32_t col = p.col == 0 ? 1 : p.col;
+    for (uint32_t i = 1; i < col; ++i) cm_emit_cstr(out, " ");
+    cm_emit_cstr(out, "^");
+    cm_emit_cstr(out, "\n");
+}
+
+// Walk the macro-expansion provenance chain outward from `loc`, emitting one
+// "expanded from macro 'FOO'" note per step (docs/03 §6.3). Each note carries the
+// presumed prefix of the *spelling* site (where the body token was written) plus
+// a caret under it. Deterministic: the walk order is the engine's stable outward
+// chain, bounded by a fixed limit so a (defensively) cyclic chain cannot loop.
+static void cm_render_macro_stack_text(cm_bytes *out, const cm_srcmgr *sm,
+                                       const cm_render_cfg *cfg, cm_loc primary) {
+    if (sm == nullptr) return;
+    cm_loc loc = primary;
+    for (unsigned step = 0; step < 256u; ++step) {
+        cm_loc spelling = CM_LOC_NONE, expansion = CM_LOC_NONE;
+        cm_strview name = { .ptr = nullptr, .len = 0 };
+        if (!cm_srcmgr_macro_step(sm, loc, &spelling, &expansion, &name)) return;
+        cm_pos sp = cm_srcmgr_presumed(sm, spelling);
+        if (sp.filename != nullptr) cm_render_pos_prefix(out, cfg, sp);
+        bool color = cm_render_use_color(cfg);
+        if (color) cm_emit_cstr(out, cm_sev_color(CM_SEV_NOTE));
+        cm_emit_cstr(out, cm_severity_word(CM_SEV_NOTE));
+        if (color) cm_emit_cstr(out, "\x1b[0m");
+        cm_emit_cstr(out, ": expanded from macro '");
+        cm_emit_sv(out, name);
+        cm_emit_cstr(out, "'\n");
+        cm_render_caret_at(out, sm, cfg, spelling);
+        loc = expansion;   // step outward toward the original call site
+    }
+}
+
 void cm_diag_render_text(cm_bytes *out, const cm_srcmgr *sm,
                          const cm_render_cfg *cfg, const cm_diag *d) {
     if (d->severity == CM_SEV_IGNORED) return;
@@ -168,6 +214,9 @@ void cm_diag_render_text(cm_bytes *out, const cm_srcmgr *sm,
     cm_emit_cstr(out, "\n");
 
     cm_render_caret(out, sm, cfg, d);
+
+    // Macro-expansion provenance stack (docs/03 §6.3): one note per outward step.
+    cm_render_macro_stack_text(out, sm, cfg, d->primary);
 
     // Parseable fix-its (clang-compatible "fix-it:" lines), if requested.
     if (cfg->parseable_fixits && sm != nullptr) {
@@ -306,8 +355,27 @@ void cm_diag_render_json(cm_bytes *out, const cm_srcmgr *sm, const cm_diag *d) {
     }
     cm_emit_cstr(out, "]");
 
-    // macro_stack is empty in M0 (the standalone srcmgr has no macros).
-    cm_emit_cstr(out, ",\"macro_stack\":[]");
+    // Macro-expansion provenance stack (docs/03 §6.2/§6.3). Empty when the loc is
+    // not inside a macro (or the srcmgr has no resolver, e.g. cmas/cmld).
+    cm_emit_cstr(out, ",\"macro_stack\":[");
+    if (sm != nullptr) {
+        cm_loc mloc = d->primary;
+        bool first = true;
+        for (unsigned step = 0; step < 256u; ++step) {
+            cm_loc spelling = CM_LOC_NONE, expansion = CM_LOC_NONE;
+            cm_strview name = { .ptr = nullptr, .len = 0 };
+            if (!cm_srcmgr_macro_step(sm, mloc, &spelling, &expansion, &name)) break;
+            if (!first) cm_emit_cstr(out, ",");
+            first = false;
+            cm_emit_cstr(out, "{\"macro\":");
+            cm_emit_json_str(out, name);
+            cm_emit_cstr(out, ",\"location\":");
+            cm_render_pos_json2(out, cm_srcmgr_presumed(sm, spelling));
+            cm_emit_cstr(out, "}");
+            mloc = expansion;
+        }
+    }
+    cm_emit_cstr(out, "]");
 
     cm_emit_cstr(out, ",\"children\":[");
     for (size_t i = 0; i < d->note_count; ++i) {

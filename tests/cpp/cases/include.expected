@@ -1,0 +1,4 @@
+int from_header = 1;
+int v = 7;
+has_it
+no_sys_header

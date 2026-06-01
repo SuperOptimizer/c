@@ -1,0 +1,5 @@
+#pragma message "hello"
+
+#pragma GCC diagnostic push
+
+#pragma GCC unknown thing

@@ -1,0 +1,4 @@
+printf("a")
+printf("a",1, 2)
+printf("b")
+printf("b",3)

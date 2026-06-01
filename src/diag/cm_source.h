@@ -64,13 +64,31 @@ typedef struct {
     size_t      size;   // number of bytes in `data`
 } cm_src_file;
 
+// A macro-provenance resolver: one outward expansion step for `loc`. Wired by a
+// frontend that has a macro engine (e.g. cmcpp delegates this to
+// cm_macro_provenance, docs/03 §6.3); the standalone tools (cmas/cmld) never set
+// one, so cm_srcmgr_macro_step keeps returning false (top of stack) for them.
+// Returns false when `loc` is an ordinary (non-macro) location.
+typedef bool (*cm_macro_resolver_fn)(void *ctx, cm_loc loc,
+                                     cm_loc *out_spelling, cm_loc *out_expansion,
+                                     cm_strview *out_macro_name);
+
 // A simple srcmgr is just an array of files plus their cumulative loc bases.
 // `bases[i]` is the first raw loc of file i (>= 1); bases has file_count slots.
 struct cm_srcmgr {
     const cm_src_file *files;
     size_t            *bases;   // file_count entries; caller-owned scratch
     size_t             file_count;
+    // Optional macro-provenance resolver (default null => no macro stacks).
+    cm_macro_resolver_fn macro_resolver;
+    void                *macro_resolver_ctx;
 };
+
+// Install a macro-provenance resolver on `sm`. Additive (docs/03 §6.3): the
+// default (unset) behavior is the historical stub that reports no provenance, so
+// non-frontend tools are unaffected. Pass fn==nullptr to clear.
+void cm_srcmgr_set_macro_resolver(cm_srcmgr *sm, void *ctx,
+                                  cm_macro_resolver_fn fn);
 
 // Initialize `sm` over `files[0..count)`, filling `bases` (count entries). The
 // `files` and `bases` arrays are borrowed for the srcmgr's lifetime. Returns
