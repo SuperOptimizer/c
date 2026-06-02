@@ -41,7 +41,14 @@ typedef enum cm_compile_target : unsigned char {
 typedef enum cm_compile_stage : unsigned char {
     CM_STAGE_DUMP_CMIR = 0,   // lower -> verify -> print CMIR text (round-trips)
     CM_STAGE_ASM,             // lower -> verify -> backend -S text
+    CM_STAGE_OBJECT,          // lower -> verify -> integrated emitter -> .o bytes
 } cm_compile_stage;
+
+// Object container for CM_STAGE_OBJECT (docs/13: default ELF; CMO only for -flto).
+typedef enum cm_compile_objfmt : unsigned char {
+    CM_OBJFMT_ELF = 0,
+    CM_OBJFMT_CMO = 1,
+} cm_compile_objfmt;
 
 // Optimization level (mirrors cm_opt_level in src/opt/cm_pipeline.h, redeclared
 // opaquely so this seam header need not pull in the optimizer/CMIR headers).
@@ -65,6 +72,7 @@ typedef struct cm_compile_opts {
     // cm_ir.h into this seam header. Ignored at -O0.
     uint32_t            ub_bits;
     bool                verify_each;   // CM_VERIFY_EACH (verify between passes)
+    cm_compile_objfmt   objfmt;        // CM_STAGE_OBJECT container (default ELF)
 } cm_compile_opts;
 
 // Lower the verified typed-AST translation unit `tu` (created with `ast_ctx`,

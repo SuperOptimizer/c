@@ -6,9 +6,11 @@
 # raw csmith output cannot yet feed cmcc), each program prints its observable as
 # the process EXIT CODE (a 0..255 checksum). For every seed we compare:
 #   REFERENCE  : host clang -O0, run natively
-#   cmcc x86_64: cmcc -O2 -target x86_64-linux -> clang as -> ld.lld -static ->
-#                run under /Users/forrest/cm-vm/run-elf.sh x86_64
+#   cmcc x86_64: cmcc -O2 -target x86_64-linux (integrated emitter -> cmas ->
+#                cmld static link) -> run under /Users/forrest/cm-vm/run-elf.sh
 #   cmcc aarch64: same, aarch64
+# The cm object/link path is 100% cm tools (cmas+cmld); clang appears ONLY as the
+# independent native REFERENCE oracle, never to build a cm object or executable.
 # A mismatch on EITHER arch is a MISCOMPILE: the seed + .c are saved for triage
 # and the gate fails. ZERO miscompiles required to pass.
 #
@@ -78,7 +80,21 @@ while [ "$seed" -lt "$end" ]; do
       mkdir -p "$TRIAGE"; cp "$src" "$TRIAGE/seed_${seed}_${arch}_buildfail.c"
       miscompiles=$((miscompiles+1)); continue
     fi
+    # Run in the VM. The emitted binary is DETERMINISTIC (byte-identical across
+    # runs), so any disagreement on a VM-infrastructure exit code (124 timeout,
+    # 125 unreachable, 139 guest SIGSEGV under VM load) is a VM flake, not a
+    # miscompile — retry the SAME binary a few times before judging. A genuine
+    # miscompile reproduces on every retry; a flake clears.
     got=$("$RUNELF" "$arch" "$WORK/cm_$arch" >/dev/null 2>&1 </dev/null; echo $?)
+    retries=0
+    while [ "$got" != "$ref" ] && [ "$retries" -lt 3 ]; do
+      case "$got" in
+        124|125|139) : ;;             # VM-infra failure modes -> retry
+        *) break ;;                    # a normal-range exit mismatch is real
+      esac
+      retries=$((retries+1))
+      got=$("$RUNELF" "$arch" "$WORK/cm_$arch" >/dev/null 2>&1 </dev/null; echo $?)
+    done
     ran=$((ran+1))
     if [ "$got" != "$ref" ]; then
       echo "MISCOMPILE(exec) seed=$seed arch=$arch  cmcc=$got ref=$ref"

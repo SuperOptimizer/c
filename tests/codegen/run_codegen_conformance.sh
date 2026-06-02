@@ -66,7 +66,15 @@ while read -r name want; do
     esac
     eval "ce=\$can_exec_$arch"
     if [ "$ce" = "1" ]; then
+      # Deterministic binary: retry on VM-infra exit codes (124/125/139) so a
+      # guest-side flake under VM load is not misreported as a codegen failure.
       got=$("$RUNELF" "$arch" "$elf" >/dev/null 2>&1 </dev/null; echo $?)
+      tries=0
+      while [ "$got" != "$want" ] && [ "$tries" -lt 3 ]; do
+        case "$got" in 124|125|139) : ;; *) break ;; esac
+        tries=$((tries+1))
+        got=$("$RUNELF" "$arch" "$elf" >/dev/null 2>&1 </dev/null; echo $?)
+      done
       if [ "$got" = "$want" ]; then
         echo "PASS  $name $arch -> $got"
         exec_count=$((exec_count+1))

@@ -19,6 +19,7 @@
 #include "cm_irprint.h"
 #include "cm_bytesink.h"
 #include "cm_pipeline.h"   // cm_opt_run / cm_opt_level (CMIR-side: safe after the rename block)
+#include "cm_objemit.h"    // integrated emitter seam (neutral; no cm_object/cm_ir clash)
 
 static cm_opt_level cm_compile_map_optlevel(cm_compile_optlevel l) {
     switch (l) {
@@ -120,13 +121,38 @@ cm_status cm_compile_tu(cm_arena *arena, cm_ast_ctx *ast_ctx, cm_interner *in,
         return CM_OK;
     }
 
-    // CM_STAGE_ASM: dispatch to the co-equal backend for this target.
     const cm_target_desc *td = (opts->target == CM_COMPILE_AARCH64_LINUX)
                                    ? cm_target_arm64_linux()
                                    : cm_target_x86_64_linux();
     if (!td)
         return CM_ERR_INTERNAL;
 
+    // CM_STAGE_OBJECT: the M6 default -c fast path. Lower MIR through the shared
+    // MC encoder into a neutral cm_emit_unit, then serialize to ELF/CMO.
+    //
+    // ASM-PATH EQUIVALENCE STATUS (see Phase-4 review): on x86_64 the -c .text
+    // bytes and relocations are identical to `cmcc -S | cmas` for the exec
+    // corpus (only local .L label symbols differ in the symtab). On aarch64 the
+    // -c encoder and the -S text emitter currently DIVERGE in prologue/epilogue
+    // form (pre/post-index stp/ldp inline vs sub-sp + shared .L_epilogue branch)
+    // and frame base register (sp vs x29); both are correct and run, but they
+    // are NOT byte-identical. Unifying the aarch64 -S emitter onto the encoder's
+    // prologue/epilogue/frame policy is required for M7 self-host determinism and
+    // is tracked as an open aarch64 codegen item — it does not affect the default
+    // -c object/link path used by the M6 gate.
+    if (opts->stage == CM_STAGE_OBJECT) {
+        cm_emit_unit unit;
+        memset(&unit, 0, sizeof unit);
+        CM_TRY(cm_emit_lower_module(arena, td, m, &unit, diag));
+        const uint8_t *data = nullptr; size_t len = 0;
+        cm_emit_format ef = (opts->objfmt == CM_OBJFMT_CMO) ? CM_EMIT_FMT_CMO
+                                                            : CM_EMIT_FMT_ELF;
+        CM_TRY(cm_emit_write_object(arena, &unit, ef, &data, &len));
+        cm_bytes_write(out, data, len);
+        return CM_OK;
+    }
+
+    // CM_STAGE_ASM: dispatch to the co-equal backend for this target (-S text).
     if (opts->target == CM_COMPILE_AARCH64_LINUX) {
         if (!cm_arm64_emit_module(arena, td, m, out, diag))
             return CM_ERR_INTERNAL;

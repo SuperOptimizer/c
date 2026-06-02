@@ -78,15 +78,19 @@ static bool cm_make_temp_name(const char *path, char *dst, size_t cap) {
     return true;
 }
 
-[[nodiscard]] cm_status cm_write_file_atomic(const char *path,
-                                             const uint8_t *data, size_t len) {
+[[nodiscard]] cm_status cm_write_file_atomic_mode(const char *path,
+                                                  const uint8_t *data, size_t len,
+                                                  unsigned mode) {
     if (!path || (!data && len)) return CM_ERR_INVALID_ARG;
 
     char tmp[4096];
     if (!cm_make_temp_name(path, tmp, sizeof tmp)) return CM_ERR_IO;
 
-    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, (mode_t)mode);
     if (fd < 0) return CM_ERR_IO;
+    // open() honours umask, so force the exact bits we asked for (matters for
+    // the +x bits on a linked executable under a restrictive umask).
+    (void)fchmod(fd, (mode_t)mode);
 
     size_t off = 0;
     while (off < len) {
@@ -113,4 +117,9 @@ static bool cm_make_temp_name(const char *path, char *dst, size_t cap) {
         return CM_ERR_IO;
     }
     return CM_OK;
+}
+
+[[nodiscard]] cm_status cm_write_file_atomic(const char *path,
+                                             const uint8_t *data, size_t len) {
+    return cm_write_file_atomic_mode(path, data, len, 0644);
 }

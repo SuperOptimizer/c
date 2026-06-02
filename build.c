@@ -299,6 +299,66 @@ static const char *const CG_arm64_emit_out[] = { "out/cm_arm64_emit.o", nullptr 
 static const char *const CG_compile_in[]     = { "src/codegen/cm_compile.c", nullptr };
 static const char *const CG_compile_out[]    = { "out/cm_compile.o", nullptr };
 
+// M6: shared MC encoders + integrated object emitter (the default -c fast path).
+static const char *const CG_x86_encode_in[]   = { "src/codegen/cm_x86_encode.c", nullptr };
+static const char *const CG_x86_encode_out[]  = { "out/cm_x86_encode.o", nullptr };
+static const char *const CG_arm64_encode_in[] = { "src/codegen/cm_arm64_encode.c", nullptr };
+static const char *const CG_arm64_encode_out[]= { "out/cm_arm64_encode.o", nullptr };
+static const char *const CG_objemit_in[]      = { "src/codegen/cm_objemit.c", nullptr };
+static const char *const CG_objemit_out[]     = { "out/cm_objemit.o", nullptr };
+static const char *const CG_objemit_build_in[] = { "src/codegen/cm_objemit_build.c", nullptr };
+static const char *const CG_objemit_build_out[]= { "out/cm_objemit_build.o", nullptr };
+
+// M6: libcm_object model + backends (seam).
+static const char *const OBJ_object_in[]  = { "src/object/cm_object.c", nullptr };
+static const char *const OBJ_object_out[] = { "out/cm_object.o", nullptr };
+static const char *const OBJ_reloc_in[]   = { "src/object/cm_reloc.c", nullptr };
+static const char *const OBJ_reloc_out[]  = { "out/cm_reloc.o", nullptr };
+static const char *const OBJ_elf_in[]     = { "src/object/cm_elf.c", nullptr };
+static const char *const OBJ_elf_out[]    = { "out/cm_elf.o", nullptr };
+static const char *const OBJ_cmo_in[]     = { "src/object/cm_cmo.c", nullptr };
+static const char *const OBJ_cmo_out[]    = { "out/cm_cmo.o", nullptr };
+static const char *const OBJ_mc_in[]      = { "src/object/cm_mc.c", nullptr };
+static const char *const OBJ_mc_out[]     = { "out/cm_mc.o", nullptr };
+
+// M6: cmas standalone assembler.
+static const char *const AS_parse_in[]  = { "src/as/cm_asm_parse.c", nullptr };
+static const char *const AS_parse_out[] = { "out/cm_asm_parse.o", nullptr };
+static const char *const AS_main_in[]   = { "src/as/cmas_main.c", nullptr };
+static const char *const AS_main_out[]  = { "out/cmas_main.o", nullptr };
+
+// M6: cmld static linker + cmar archiver (src/ld, src/ar).
+static const char *const LD_archive_in[]  = { "src/ld/cm_archive.c", nullptr };
+static const char *const LD_archive_out[] = { "out/cm_archive.o", nullptr };
+static const char *const LD_link_in[]     = { "src/ld/cmld_link.c", nullptr };
+static const char *const LD_link_out[]    = { "out/cmld_link.o", nullptr };
+static const char *const LD_main_in[]     = { "src/ld/cmld_main.c", nullptr };
+static const char *const LD_main_out[]    = { "out/cmld_main.o", nullptr };
+static const char *const AR_main_in[]     = { "src/ar/cmar_main.c", nullptr };
+static const char *const AR_main_out[]    = { "out/cmar_main.o", nullptr };
+
+// M6: binutils suite (src/binutils). Shared core + per-tool mains.
+static const char *const BU_bintool_in[]  = { "src/binutils/cm_bintool.c", nullptr };
+static const char *const BU_bintool_out[] = { "out/cm_bintool.o", nullptr };
+static const char *const BU_objcopy_in[]  = { "src/binutils/cm_objcopy.c", nullptr };
+static const char *const BU_objcopy_out[] = { "out/cm_objcopy.o", nullptr };
+static const char *const BU_nm_in[]       = { "src/binutils/cmnm_main.c", nullptr };
+static const char *const BU_nm_out[]      = { "out/cmnm_main.o", nullptr };
+static const char *const BU_readelf_in[]  = { "src/binutils/cmreadelf_main.c", nullptr };
+static const char *const BU_readelf_out[] = { "out/cmreadelf_main.o", nullptr };
+static const char *const BU_objdump_in[]  = { "src/binutils/cmobjdump_main.c", nullptr };
+static const char *const BU_objdump_out[] = { "out/cmobjdump_main.o", nullptr };
+static const char *const BU_size_in[]     = { "src/binutils/cmsize_main.c", nullptr };
+static const char *const BU_size_out[]    = { "out/cmsize_main.o", nullptr };
+static const char *const BU_strings_in[]  = { "src/binutils/cmstrings_main.c", nullptr };
+static const char *const BU_strings_out[] = { "out/cmstrings_main.o", nullptr };
+static const char *const BU_strip_in[]    = { "src/binutils/cmstrip_main.c", nullptr };
+static const char *const BU_strip_out[]   = { "out/cmstrip_main.o", nullptr };
+static const char *const BU_objcopym_in[] = { "src/binutils/cmobjcopy_main.c", nullptr };
+static const char *const BU_objcopym_out[]= { "out/cmobjcopy_main.o", nullptr };
+static const char *const BU_a2l_in[]      = { "src/binutils/cmaddr2line_main.c", nullptr };
+static const char *const BU_a2l_out[]     = { "out/cmaddr2line_main.o", nullptr };
+
 // opt objects (M5 mid-level: pass manager + analyses + -O pipeline mapping).
 // Consume CMIR only; include surface is support + diag + ir + codegen + opt.
 static const char *const OPT_pass_in[]      = { "src/opt/cm_pass.c", nullptr };
@@ -399,6 +459,10 @@ static const char *const CMCC_in[] = {
     "out/cm_target.o", "out/cm_mir.o", "out/cm_regalloc.o",
     "out/cm_x86_isel.o", "out/cm_x86_emit.o",
     "out/cm_arm64_isel.o", "out/cm_arm64_emit.o",
+    // M6: shared MC encoders + integrated object emitter + libcm_object backends.
+    "out/cm_x86_encode.o", "out/cm_arm64_encode.o",
+    "out/cm_objemit.o", "out/cm_objemit_build.o",
+    "out/cm_object.o", "out/cm_reloc.o", "out/cm_elf.o", "out/cm_cmo.o", "out/cm_mc.o",
     // M5: optimizer pass manager + analyses + pipeline + the transform passes.
     "out/cm_pass.o", "out/cm_analysis.o", "out/cm_pipeline.o",
     "out/cm_opt_util.o", "out/cm_valuenum.o", "out/cm_opt_cfg.o",
@@ -426,6 +490,9 @@ static const char *const CMCC_argv[] = {
     "out/cm_target.o", "out/cm_mir.o", "out/cm_regalloc.o",
     "out/cm_x86_isel.o", "out/cm_x86_emit.o",
     "out/cm_arm64_isel.o", "out/cm_arm64_emit.o",
+    "out/cm_x86_encode.o", "out/cm_arm64_encode.o",
+    "out/cm_objemit.o", "out/cm_objemit_build.o",
+    "out/cm_object.o", "out/cm_reloc.o", "out/cm_elf.o", "out/cm_cmo.o", "out/cm_mc.o",
     "out/cm_pass.o", "out/cm_analysis.o", "out/cm_pipeline.o",
     "out/cm_opt_util.o", "out/cm_valuenum.o", "out/cm_opt_cfg.o",
     "out/cm_mem2reg.o", "out/cm_sccp.o", "out/cm_instcombine.o",
@@ -435,6 +502,73 @@ static const char *const CMCC_argv[] = {
     "out/cm_directive.o", "out/cm_include.o", "out/cm_ppout.o",
     "out/libcm_support.a", "-o", "out/cmcc", nullptr,
 };
+
+// The cmas binary (M6): standalone assembler. Links the asm parser + the shared
+// MC encoders + integrated-emitter object side + libcm_object + support.
+static const char *const CMAS_in[] = {
+    "out/cmas_main.o", "out/cm_asm_parse.o",
+    "out/cm_objemit_build.o",
+    "out/cm_object.o", "out/cm_reloc.o", "out/cm_elf.o", "out/cm_cmo.o", "out/cm_mc.o",
+    "out/libcm_support.a", nullptr,
+};
+static const char *const CMAS_out[] = { "out/cmas", nullptr };
+static const char *const CMAS_argv[] = {
+    CM_CC, CM_CSTD, CM_CWARN_0, CM_CWARN_1, CM_CWARN_2,
+    "out/cmas_main.o", "out/cm_asm_parse.o",
+    "out/cm_objemit_build.o",
+    "out/cm_object.o", "out/cm_reloc.o", "out/cm_elf.o", "out/cm_cmo.o", "out/cm_mc.o",
+    "out/libcm_support.a", "-o", "out/cmas", nullptr,
+};
+
+// The libcm_object backends every M6 tool links (model + ELF/CMO/MC + relocs).
+#define M6_OBJ_LIB \
+    "out/cm_object.o", "out/cm_reloc.o", "out/cm_elf.o", "out/cm_cmo.o", "out/cm_mc.o"
+
+// cmld — the static linker (M6). archive reader + linker core + driver.
+static const char *const CMLD_in[] = {
+    "out/cmld_main.o", "out/cmld_link.o", "out/cm_archive.o",
+    M6_OBJ_LIB, "out/libcm_support.a", nullptr,
+};
+static const char *const CMLD_out[] = { "out/cmld", nullptr };
+static const char *const CMLD_argv[] = {
+    CM_CC, CM_CSTD, CM_CWARN_0, CM_CWARN_1, CM_CWARN_2,
+    "out/cmld_main.o", "out/cmld_link.o", "out/cm_archive.o",
+    M6_OBJ_LIB, "out/libcm_support.a", "-o", "out/cmld", nullptr,
+};
+
+// cmar — the archiver/ranlib (M6).
+static const char *const CMAR_in[] = {
+    "out/cmar_main.o", "out/cm_archive.o",
+    M6_OBJ_LIB, "out/libcm_support.a", nullptr,
+};
+static const char *const CMAR_out[] = { "out/cmar", nullptr };
+static const char *const CMAR_argv[] = {
+    CM_CC, CM_CSTD, CM_CWARN_0, CM_CWARN_1, CM_CWARN_2,
+    "out/cmar_main.o", "out/cm_archive.o",
+    M6_OBJ_LIB, "out/libcm_support.a", "-o", "out/cmar", nullptr,
+};
+
+// binutils tools. Each main links the shared cm_bintool core (+ cm_objcopy for
+// the copy/strip pair) and libcm_object.
+#define BU_LINK(NAME, MAINOBJ, ...)                                            \
+    static const char *const NAME##_in[] = {                                   \
+        MAINOBJ, "out/cm_bintool.o", __VA_ARGS__                               \
+        M6_OBJ_LIB, "out/libcm_support.a", nullptr,                            \
+    };                                                                         \
+    static const char *const NAME##_out[] = { "out/" #NAME, nullptr };         \
+    static const char *const NAME##_argv[] = {                                 \
+        CM_CC, CM_CSTD, CM_CWARN_0, CM_CWARN_1, CM_CWARN_2,                     \
+        MAINOBJ, "out/cm_bintool.o", __VA_ARGS__                               \
+        M6_OBJ_LIB, "out/libcm_support.a", "-o", "out/" #NAME, nullptr,        \
+    }
+BU_LINK(cmnm,        "out/cmnm_main.o");
+BU_LINK(cmreadelf,   "out/cmreadelf_main.o");
+BU_LINK(cmobjdump,   "out/cmobjdump_main.o");
+BU_LINK(cmsize,      "out/cmsize_main.o");
+BU_LINK(cmstrings,   "out/cmstrings_main.o");
+BU_LINK(cmstrip,     "out/cmstrip_main.o",     "out/cm_objcopy.o",);
+BU_LINK(cmobjcopy,   "out/cmobjcopy_main.o",   "out/cm_objcopy.o",);
+BU_LINK(cmaddr2line, "out/cmaddr2line_main.o");
 
 // sema-conformance: the M3 accept/reject/std-gating golden + determinism suite
 // (docs/12 M3 gate). The harness shells the cmcc binary over tests/sema/*,
@@ -477,14 +611,35 @@ static const char *const CSGEN_argv[] = {
     "tests/opt/csmith_gen.c", "-o", "out/csmith_gen", nullptr,
 };
 
-// csmith-diff run: the M5 GATE. Generates N seeded defined-behavior programs and
-// differentially compares a reference cc (native) against cmcc -O2 on BOTH
-// arches (assemble -> ld.lld -static -> run-elf.sh VM). ZERO miscompiles to pass.
+// csmith-diff run: the M5 GATE, re-passing on the M6 pipeline. Generates N
+// seeded defined-behavior programs and differentially compares a reference cc
+// (native, foreign oracle) against cmcc -O2 on BOTH arches. cmcc now links via
+// the integrated emitter -> cmas -> cmld (NO scaffolding). ZERO miscompiles.
 static const char *const CSDIFF_RUN_in[] = {
-    "out/cmcc", "out/csmith_gen", nullptr,
+    "out/cmcc", "out/csmith_gen", "out/cmas", "out/cmld", nullptr,
 };
 static const char *const CSDIFF_RUN_argv[] = {
     "/bin/sh", "tests/opt/csmith_diff.sh", nullptr,
+};
+
+// scaffold-check: the M6 ★ SCAFFOLDING-REMOVAL GATE ★. Greps the build graph +
+// cm-path harnesses; FAILS if a system as/ld/ld.lld/clang-as appears on the cm
+// object/link path. Always runs (it is a static-text audit, cheap).
+static const char *const SCAFFOLD_RUN_in[] = {
+    "build.c", "src/sema/cmcc_main.c", nullptr,
+};
+static const char *const SCAFFOLD_RUN_argv[] = {
+    "/bin/sh", "tests/binutils/scaffold_check.sh", nullptr,
+};
+
+// binutils-conformance: the M6 EXIT GATE. External byte-compat (our .o links
+// with clang .o via cmld AND lld consumes our .o; cmld consumes a system .a),
+// reader-agreement (cmnm/cmreadelf vs llvm-nm/llvm-readelf), and determinism.
+static const char *const BUCONF_RUN_in[] = {
+    "out/cmcc", "out/cmld", "out/cmar", "out/cmnm", "out/cmreadelf", nullptr,
+};
+static const char *const BUCONF_RUN_argv[] = {
+    "/bin/sh", "tests/binutils/binutils_conformance.sh", nullptr,
 };
 
 // parse-conformance: the M2 accept/reject golden + determinism suite (docs/12 M2
@@ -607,7 +762,12 @@ static const char *const ALL_in[]  = {
     "out/cm_determinism_check", "out/cmcpp", "out/cpp_torture",
     "out/cmparse", "out/parse_conformance",
     "out/cmcc", "out/sema_conformance", "out/ir_roundtrip",
-    "out/csmith_gen", nullptr,
+    "out/csmith_gen",
+    // M6 toolchain: assembler, linker, archiver, binutils suite.
+    "out/cmas", "out/cmld", "out/cmar",
+    "out/cmnm", "out/cmreadelf", "out/cmobjdump", "out/cmsize",
+    "out/cmstrings", "out/cmstrip", "out/cmobjcopy", "out/cmaddr2line",
+    nullptr,
 };
 static const char *const TEST_in[] = {
     "out/test_support_smoke", "out/cm_determinism_check",
@@ -733,6 +893,75 @@ CM_COMPILE_CG_ARGV(AV_cg_x86_emit, "src/codegen/cm_x86_emit.c", "out/cm_x86_emit
 CM_COMPILE_CG_ARGV(AV_cg_arm64_isel, "src/codegen/cm_arm64_isel.c", "out/cm_arm64_isel.o");
 CM_COMPILE_CG_ARGV(AV_cg_arm64_emit, "src/codegen/cm_arm64_emit.c", "out/cm_arm64_emit.o");
 
+// M6 codegen TUs that also touch the object model (-Isrc/object). The encoders
+// drive the shared MC seam; the objemit pair is the integrated -c fast path.
+#define CM_COMPILE_CGOBJ_ARGV(name, src, obj)                                 \
+    static const char *const name[] = {                                       \
+        CM_CC, CM_CSTD, CM_CWARN_0, CM_CWARN_1, CM_CWARN_2,                    \
+        "-Isrc/support", "-Isrc/diag", "-Isrc/ir", "-Isrc/codegen",           \
+        "-Isrc/object",                                                       \
+        "-c", (src), "-o", (obj), nullptr,                                    \
+    }
+CM_COMPILE_CGOBJ_ARGV(AV_cg_x86_encode,   "src/codegen/cm_x86_encode.c",   "out/cm_x86_encode.o");
+CM_COMPILE_CGOBJ_ARGV(AV_cg_arm64_encode, "src/codegen/cm_arm64_encode.c", "out/cm_arm64_encode.o");
+CM_COMPILE_CGOBJ_ARGV(AV_cg_objemit,      "src/codegen/cm_objemit.c",      "out/cm_objemit.o");
+CM_COMPILE_CGOBJ_ARGV(AV_cg_objemit_build,"src/codegen/cm_objemit_build.c","out/cm_objemit_build.o");
+
+// The libcm_object model + backends (seam, src/object). Pure model/format code.
+#define CM_COMPILE_OBJ_ARGV(name, src, obj)                                   \
+    static const char *const name[] = {                                       \
+        CM_CC, CM_CSTD, CM_CWARN_0, CM_CWARN_1, CM_CWARN_2,                    \
+        "-Isrc/support", "-Isrc/diag", "-Isrc/object",                        \
+        "-c", (src), "-o", (obj), nullptr,                                    \
+    }
+CM_COMPILE_OBJ_ARGV(AV_obj_object, "src/object/cm_object.c", "out/cm_object.o");
+CM_COMPILE_OBJ_ARGV(AV_obj_reloc,  "src/object/cm_reloc.c",  "out/cm_reloc.o");
+CM_COMPILE_OBJ_ARGV(AV_obj_elf,    "src/object/cm_elf.c",    "out/cm_elf.o");
+CM_COMPILE_OBJ_ARGV(AV_obj_cmo,    "src/object/cm_cmo.c",    "out/cm_cmo.o");
+CM_COMPILE_OBJ_ARGV(AV_obj_mc,     "src/object/cm_mc.c",     "out/cm_mc.o");
+
+// cmas — the standalone assembler (src/as). Parser -> shared MC seam -> writer.
+static const char *const AV_as_parse[] = {
+    CM_CC, CM_CSTD, CM_CWARN_0, CM_CWARN_1, CM_CWARN_2,
+    "-Isrc/support", "-Isrc/diag", "-Isrc/codegen", "-Isrc/object",
+    "-c", "src/as/cm_asm_parse.c", "-o", "out/cm_asm_parse.o", nullptr,
+};
+static const char *const AV_as_main[] = {
+    CM_CC, CM_CSTD, CM_CWARN_0, CM_CWARN_1, CM_CWARN_2,
+    "-Isrc/support", "-Isrc/diag", "-Isrc/codegen", "-Isrc/object",
+    "-c", "src/as/cmas_main.c", "-o", "out/cmas_main.o", nullptr,
+};
+
+// cmld static linker + cmar archiver (src/ld, src/ar). Pure object-model code.
+#define CM_COMPILE_LD_ARGV(name, src, obj)                                    \
+    static const char *const name[] = {                                       \
+        CM_CC, CM_CSTD, CM_CWARN_0, CM_CWARN_1, CM_CWARN_2,                    \
+        "-Isrc/support", "-Isrc/diag", "-Isrc/object", "-Isrc/ld",            \
+        "-c", (src), "-o", (obj), nullptr,                                    \
+    }
+CM_COMPILE_LD_ARGV(AV_ld_archive, "src/ld/cm_archive.c", "out/cm_archive.o");
+CM_COMPILE_LD_ARGV(AV_ld_link,    "src/ld/cmld_link.c",  "out/cmld_link.o");
+CM_COMPILE_LD_ARGV(AV_ld_main,    "src/ld/cmld_main.c",  "out/cmld_main.o");
+CM_COMPILE_LD_ARGV(AV_ar_main,    "src/ar/cmar_main.c",  "out/cmar_main.o");
+
+// binutils suite (src/binutils). Built on libcm_object; include support+object.
+#define CM_COMPILE_BU_ARGV(name, src, obj)                                    \
+    static const char *const name[] = {                                       \
+        CM_CC, CM_CSTD, CM_CWARN_0, CM_CWARN_1, CM_CWARN_2,                    \
+        "-Isrc/support", "-Isrc/diag", "-Isrc/object", "-Isrc/binutils",      \
+        "-c", (src), "-o", (obj), nullptr,                                    \
+    }
+CM_COMPILE_BU_ARGV(AV_bu_bintool, "src/binutils/cm_bintool.c",       "out/cm_bintool.o");
+CM_COMPILE_BU_ARGV(AV_bu_objcopy, "src/binutils/cm_objcopy.c",       "out/cm_objcopy.o");
+CM_COMPILE_BU_ARGV(AV_bu_nm,      "src/binutils/cmnm_main.c",        "out/cmnm_main.o");
+CM_COMPILE_BU_ARGV(AV_bu_readelf, "src/binutils/cmreadelf_main.c",   "out/cmreadelf_main.o");
+CM_COMPILE_BU_ARGV(AV_bu_objdump, "src/binutils/cmobjdump_main.c",   "out/cmobjdump_main.o");
+CM_COMPILE_BU_ARGV(AV_bu_size,    "src/binutils/cmsize_main.c",      "out/cmsize_main.o");
+CM_COMPILE_BU_ARGV(AV_bu_strings, "src/binutils/cmstrings_main.c",   "out/cmstrings_main.o");
+CM_COMPILE_BU_ARGV(AV_bu_strip,   "src/binutils/cmstrip_main.c",     "out/cmstrip_main.o");
+CM_COMPILE_BU_ARGV(AV_bu_objcopym,"src/binutils/cmobjcopy_main.c",   "out/cmobjcopy_main.o");
+CM_COMPILE_BU_ARGV(AV_bu_a2l,     "src/binutils/cmaddr2line_main.c", "out/cmaddr2line_main.o");
+
 // opt objects (M5): the pass manager, analyses, and -O pipeline mapping. Like
 // the codegen backend, these TUs consume CMIR only (no C frontend dependency).
 #define CM_COMPILE_OPT_ARGV(name, src, obj)                                   \
@@ -774,7 +1003,7 @@ static const char *const AV_cg_lower[] = {
 static const char *const AV_cg_compile[] = {
     CM_CC, CM_CSTD, CM_CWARN_0, CM_CWARN_1, CM_CWARN_2,
     "-Isrc/support", "-Isrc/diag", "-Isrc/cpp", "-Isrc/parse", "-Isrc/sema",
-    "-Isrc/ir", "-Isrc/codegen", "-Isrc/opt",
+    "-Isrc/ir", "-Isrc/codegen", "-Isrc/opt", "-Isrc/object",
     "-c", "src/codegen/cm_compile.c", "-o", "out/cm_compile.o", nullptr,
 };
 
@@ -870,6 +1099,36 @@ static const cm_step cm_graph[] = {
     { "codegen/cm_arm64_emit", CG_arm64_emit_in, CG_arm64_emit_out, AV_cg_arm64_emit, 0 },
     // --- codegen integration (M4): lower+verify+backend driver glue ---
     { "codegen/cm_compile",  CG_compile_in,  CG_compile_out,  AV_cg_compile,  0 },
+    // --- M6: shared MC encoders + integrated object emitter ---
+    { "codegen/cm_x86_encode",   CG_x86_encode_in,   CG_x86_encode_out,   AV_cg_x86_encode,   0 },
+    { "codegen/cm_arm64_encode", CG_arm64_encode_in, CG_arm64_encode_out, AV_cg_arm64_encode, 0 },
+    { "codegen/cm_objemit",      CG_objemit_in,      CG_objemit_out,      AV_cg_objemit,      0 },
+    { "codegen/cm_objemit_build",CG_objemit_build_in,CG_objemit_build_out,AV_cg_objemit_build,0 },
+    // --- M6: libcm_object model + backends (seam) ---
+    { "object/cm_object",    OBJ_object_in,   OBJ_object_out,   AV_obj_object, 0 },
+    { "object/cm_reloc",     OBJ_reloc_in,    OBJ_reloc_out,    AV_obj_reloc,  0 },
+    { "object/cm_elf",       OBJ_elf_in,      OBJ_elf_out,      AV_obj_elf,    0 },
+    { "object/cm_cmo",       OBJ_cmo_in,      OBJ_cmo_out,      AV_obj_cmo,    0 },
+    { "object/cm_mc",        OBJ_mc_in,       OBJ_mc_out,       AV_obj_mc,     0 },
+    // --- M6: cmas standalone assembler ---
+    { "as/cm_asm_parse",     AS_parse_in,     AS_parse_out,     AV_as_parse,   0 },
+    { "as/cmas_main",        AS_main_in,      AS_main_out,      AV_as_main,    0 },
+    // --- M6: cmld linker + cmar archiver ---
+    { "ld/cm_archive",       LD_archive_in,   LD_archive_out,   AV_ld_archive, 0 },
+    { "ld/cmld_link",        LD_link_in,      LD_link_out,      AV_ld_link,    0 },
+    { "ld/cmld_main",        LD_main_in,      LD_main_out,      AV_ld_main,    0 },
+    { "ar/cmar_main",        AR_main_in,      AR_main_out,      AV_ar_main,    0 },
+    // --- M6: binutils suite ---
+    { "binutils/cm_bintool", BU_bintool_in,   BU_bintool_out,   AV_bu_bintool, 0 },
+    { "binutils/cm_objcopy", BU_objcopy_in,   BU_objcopy_out,   AV_bu_objcopy, 0 },
+    { "binutils/cmnm_main",  BU_nm_in,        BU_nm_out,        AV_bu_nm,      0 },
+    { "binutils/cmreadelf_main", BU_readelf_in, BU_readelf_out, AV_bu_readelf, 0 },
+    { "binutils/cmobjdump_main", BU_objdump_in, BU_objdump_out, AV_bu_objdump, 0 },
+    { "binutils/cmsize_main", BU_size_in,     BU_size_out,      AV_bu_size,    0 },
+    { "binutils/cmstrings_main", BU_strings_in, BU_strings_out, AV_bu_strings, 0 },
+    { "binutils/cmstrip_main", BU_strip_in,   BU_strip_out,     AV_bu_strip,   0 },
+    { "binutils/cmobjcopy_main", BU_objcopym_in, BU_objcopym_out, AV_bu_objcopym, 0 },
+    { "binutils/cmaddr2line_main", BU_a2l_in, BU_a2l_out,       AV_bu_a2l,     0 },
     // --- opt (M5): pass manager + analyses + -O pipeline mapping ---
     { "opt/cm_analysis",   OPT_analysis_in, OPT_analysis_out, AV_opt_analysis, 0 },
     { "opt/cm_pass",       OPT_pass_in,     OPT_pass_out,     AV_opt_pass,     0 },
@@ -894,6 +1153,20 @@ static const cm_step cm_graph[] = {
     { "bin/cmparse",         CMPARSE_in,      CMPARSE_out,      CMPARSE_argv, 0 },
     // --- cmcc binary (M3 front-end) ---
     { "bin/cmcc",            CMCC_in,         CMCC_out,         CMCC_argv,   0 },
+    // --- cmas binary (M6 assembler) ---
+    { "bin/cmas",            CMAS_in,         CMAS_out,         CMAS_argv,   0 },
+    // --- cmld / cmar binaries (M6 linker + archiver) ---
+    { "bin/cmld",            CMLD_in,         CMLD_out,         CMLD_argv,   0 },
+    { "bin/cmar",            CMAR_in,         CMAR_out,         CMAR_argv,   0 },
+    // --- binutils binaries (M6) ---
+    { "bin/cmnm",            cmnm_in,         cmnm_out,         cmnm_argv,        0 },
+    { "bin/cmreadelf",       cmreadelf_in,    cmreadelf_out,    cmreadelf_argv,   0 },
+    { "bin/cmobjdump",       cmobjdump_in,    cmobjdump_out,    cmobjdump_argv,   0 },
+    { "bin/cmsize",          cmsize_in,       cmsize_out,       cmsize_argv,      0 },
+    { "bin/cmstrings",       cmstrings_in,    cmstrings_out,    cmstrings_argv,   0 },
+    { "bin/cmstrip",         cmstrip_in,      cmstrip_out,      cmstrip_argv,     0 },
+    { "bin/cmobjcopy",       cmobjcopy_in,    cmobjcopy_out,    cmobjcopy_argv,   0 },
+    { "bin/cmaddr2line",     cmaddr2line_in,  cmaddr2line_out,  cmaddr2line_argv, 0 },
     // --- test binaries ---
     { "test/support_smoke",  TEST_smoke_in,   TEST_smoke_out,   TEST_smoke_argv, 0 },
     { "test/determinism",    DET_in,          DET_out,          DET_argv,    0 },
@@ -911,6 +1184,8 @@ static const cm_step cm_graph[] = {
     { "sema-conformance",    SCONF_RUN_in,    PHONY_none,       SCONF_RUN_argv, CM_STEP_ALWAYS },
     { "codegen-conformance", CGCONF_RUN_in,   PHONY_none,       CGCONF_RUN_argv, CM_STEP_ALWAYS },
     { "csmith-diff",         CSDIFF_RUN_in,   PHONY_none,       CSDIFF_RUN_argv, CM_STEP_ALWAYS },
+    { "scaffold-check",      SCAFFOLD_RUN_in, PHONY_none,       SCAFFOLD_RUN_argv, CM_STEP_ALWAYS },
+    { "binutils-conformance", BUCONF_RUN_in,  PHONY_none,       BUCONF_RUN_argv, CM_STEP_ALWAYS },
 };
 static constexpr size_t CM_GRAPH_N = sizeof cm_graph / sizeof cm_graph[0];
 

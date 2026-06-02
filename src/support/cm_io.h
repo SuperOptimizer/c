@@ -34,4 +34,11 @@ typedef struct {
 [[nodiscard]] cm_status cm_write_file_atomic(const char *path,
                                              const uint8_t *data, size_t len);
 
+// Like cm_write_file_atomic but the created file gets POSIX permission bits
+// `mode` (e.g. 0755 for a linked executable). `mode` is applied to the temp
+// file before rename, so the final artifact never transiently lacks +x.
+[[nodiscard]] cm_status cm_write_file_atomic_mode(const char *path,
+                                                  const uint8_t *data, size_t len,
+                                                  unsigned mode);
+
 #endif // CM_SUPPORT_CM_IO_H

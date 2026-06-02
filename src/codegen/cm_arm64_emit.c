@@ -70,10 +70,13 @@ static void emit_block_label(cm_bytes *o, const cm_mir_func *mf, uint32_t idx) {
     cm_text_u64(o, idx);
 }
 
-// frame slot -> [x29, #offset]
+// frame slot -> [sp, #offset]
+// The integrated encoder addresses frame slots via sp (cm_arm64_encode.c line
+// 261: rn=E_SP), not x29. x29==sp post-prologue, but the bytes differ, so the
+// text emitter must also use sp for cmcc -c == cmcc -S|cmas equivalence.
 static void emit_frame_addr(cm_bytes *o, const cm_mir_func *mf, uint32_t slot) {
     int32_t off = (slot < mf->nslots) ? mf->slots[slot].offset : 0;
-    cm_text_puts(o, "[x29, #");
+    cm_text_puts(o, "[sp, #");
     cm_text_i64(o, off);
     cm_text_putc(o, ']');
 }
@@ -92,7 +95,7 @@ static void emit_mem(cm_bytes *o, const cm_mem *m) {
 // ---------------------------------------------------------------------------
 // per-instruction emission
 // ---------------------------------------------------------------------------
-static void emit_inst(cm_bytes *o, const cm_mir_func *mf, const cm_mir_inst *in) {
+static void emit_inst(cm_bytes *o, const cm_mir_func *mf, const cm_mir_inst *in, int32_t fs) {
     cm_text_puts(o, "\t");
     const cm_mop *ops = in->operands;
 
@@ -157,7 +160,7 @@ static void emit_inst(cm_bytes *o, const cm_mir_func *mf, const cm_mir_inst *in)
                                 ? mf->slots[ops[1].u.frame_slot].offset : 0;
                 cm_text_puts(o, "add\t");
                 emit_reg(o, ops[0].u.preg, 8);
-                cm_text_puts(o, ", x29, #");
+                cm_text_puts(o, ", sp, #");   // frame base is sp (matches -c)
                 cm_text_i64(o, off);
                 break;
             }
@@ -269,11 +272,11 @@ static void emit_inst(cm_bytes *o, const cm_mir_func *mf, const cm_mir_inst *in)
             emit_reg(o, ops[0].u.preg, 8);
             break;
         case A64_RET:
-            // function epilogue + ret; emitted by emit_func at block end instead.
-            cm_text_puts(o, "b\t");
-            cm_text_puts(o, ".L");
-            cm_text_puts(o, mf->name);
-            cm_text_puts(o, "_epilogue");
+            // Inline post-index epilogue + ret, matching the integrated encoder
+            // (cm_arm64_encode.c A64_RET): ldp x29,x30,[sp],#fs ; ret.
+            cm_text_puts(o, "ldp\tx29, x30, [sp], #");
+            cm_text_i64(o, fs);
+            cm_text_puts(o, "\n\tret");
             break;
 
         case A64_INVALID:
@@ -300,41 +303,26 @@ void cm_arm64_emit_func(const cm_mir_func *mf, cm_bytes *o) {
     cm_text_puts(o, mf->name);
     cm_text_puts(o, ":\n");
 
-    // Prologue (AAPCS): allocate frame, save FP/LR, set FP.
-    int32_t fs = mf->frame_size;
-    if (fs > 0) {
-        cm_text_puts(o, "\tsub\tsp, sp, #");
-        cm_text_i64(o, fs);
-        cm_text_putc(o, '\n');
-        cm_text_puts(o, "\tstp\tx29, x30, [sp]\n");
-        cm_text_puts(o, "\tmov\tx29, sp\n");
-    } else {
-        cm_text_puts(o, "\tstp\tx29, x30, [sp, #-16]!\n");
-        cm_text_puts(o, "\tmov\tx29, sp\n");
-    }
+    // Prologue (AAPCS) — canonical policy, byte-identical to the integrated
+    // encoder (cm_arm64_encode.c lines 171-180): pre-index STP that allocates the
+    // frame and saves FP/LR in one insn, then set FP. The frame size matches the
+    // integrated encoder's `fs = frame_size ? frame_size : 16` (always >=16,
+    // always pre-index), so cmcc -c and cmcc -S|cmas produce identical .text.
+    int32_t fs = mf->frame_size ? mf->frame_size : 16;
+    cm_text_puts(o, "\tstp\tx29, x30, [sp, #-");
+    cm_text_i64(o, fs);
+    cm_text_puts(o, "]!\n");
+    cm_text_puts(o, "\tmov\tx29, sp\n");
 
-    // Body.
+    // Body. Each A64_RET inlines the post-index epilogue (no shared label),
+    // matching the integrated encoder (cm_arm64_encode.c lines 343-347).
     for (uint32_t i = 0; i < mf->nblocks; i++) {
         const cm_mir_block *b = mf->blocks[i];
         emit_block_label(o, mf, b->index);
         cm_text_puts(o, ":\n");
         for (const cm_mir_inst *in = b->first; in; in = in->next)
-            emit_inst(o, mf, in);
+            emit_inst(o, mf, in, fs);
     }
-
-    // Shared epilogue.
-    cm_text_puts(o, ".L");
-    cm_text_puts(o, mf->name);
-    cm_text_puts(o, "_epilogue:\n");
-    if (fs > 0) {
-        cm_text_puts(o, "\tldp\tx29, x30, [sp]\n");
-        cm_text_puts(o, "\tadd\tsp, sp, #");
-        cm_text_i64(o, fs);
-        cm_text_putc(o, '\n');
-    } else {
-        cm_text_puts(o, "\tldp\tx29, x30, [sp], #16\n");
-    }
-    cm_text_puts(o, "\tret\n");
 
     cm_text_puts(o, "\t.size\t");
     cm_text_puts(o, mf->name);

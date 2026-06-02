@@ -1,0 +1,518 @@
+// cm_x86_encode.c — x86-64 machine-code encoder (docs/07 §5.2).
+//
+// The byte-level half of the x86-64 backend: the single source of truth for
+// "what bytes does this MIR instruction become". Driven by the integrated object
+// emitter (cm_compile.c) and by cmas through the shared cm_mc streamer. The text
+// emitter (cm_x86_emit.c) is the *printed* mirror of this table; the asm-path
+// equivalence invariant (docs/01 §4) holds because both consume the identical
+// MIR and this is the only encoder.
+//
+// Scope: the AT&T/-S instruction subset the M4/M5 exec path emits — reg/reg and
+// reg/imm ALU, mov/movabs/lea, frame (disp(%rbp)) loads/stores, rip-relative
+// symbol references (R_X86_64_PC32 via the model's CM_REL_PC32), call (PLT32),
+// the standard rbp prologue/epilogue, and conditional/unconditional branches
+// with intra-function PC-relative fixups resolved at encode time. Unencodable
+// forms return a hard status (verify-at-boundary; never a silent drop).
+#include "cm_mc_encode.h"
+
+#include <string.h>
+
+#include "cm_mir.h"
+#include "cm_target.h"
+#include "cm_x86.h"
+
+// x86 physreg ids 0..15 are defined in cm_x86.h (X64_RAX..X64_R15) and match the
+// hardware register-number low 3 bits + REX.* high bit.
+
+// ---------------------------------------------------------------------------
+// A tiny code buffer that batches bytes per basic block so intra-function jumps
+// can be resolved against final block offsets after a layout pass. Symbol relocs
+// are recorded with the offset (relative to the function-text start) at which
+// they apply; the driver re-bases them to the section offset.
+// ---------------------------------------------------------------------------
+typedef struct {
+    uint8_t  *bytes;    // arena buffer for the whole function body
+    size_t    len;
+    size_t    cap;
+    cm_arena *arena;
+} x86_buf;
+
+static void buf_init(x86_buf *b, cm_arena *a) {
+    b->bytes = nullptr; b->len = 0; b->cap = 0; b->arena = a;
+}
+static void buf_reserve(x86_buf *b, size_t need) {
+    if (b->len + need <= b->cap) return;
+    size_t ncap = b->cap ? b->cap * 2 : 256;
+    while (ncap < b->len + need) ncap *= 2;
+    uint8_t *nb = cm_arena_alloc(b->arena, ncap, 16);
+    if (b->len) memcpy(nb, b->bytes, b->len);
+    b->bytes = nb; b->cap = ncap;
+}
+static void emit8(x86_buf *b, uint8_t v) { buf_reserve(b, 1); b->bytes[b->len++] = v; }
+static void emit32(x86_buf *b, uint32_t v) {
+    buf_reserve(b, 4);
+    b->bytes[b->len++] = (uint8_t)v;
+    b->bytes[b->len++] = (uint8_t)(v >> 8);
+    b->bytes[b->len++] = (uint8_t)(v >> 16);
+    b->bytes[b->len++] = (uint8_t)(v >> 24);
+}
+static void emit64(x86_buf *b, uint64_t v) { emit32(b, (uint32_t)v); emit32(b, (uint32_t)(v >> 32)); }
+
+// REX prefix. w=64-bit operand, r=ModRM.reg high bit, x=SIB.index high, b=ModRM.rm/base high.
+static void rex(x86_buf *b, bool w, uint32_t reg, uint32_t idx, uint32_t rm) {
+    uint8_t v = 0x40u | (w ? 8u : 0u) | ((reg >> 3) << 2) | ((idx >> 3) << 1) | (rm >> 3);
+    if (v != 0x40u || w) emit8(b, v);
+}
+static void modrm(x86_buf *b, uint8_t mod, uint32_t reg, uint32_t rm) {
+    emit8(b, (uint8_t)((mod << 6) | ((reg & 7) << 3) | (rm & 7)));
+}
+
+// A pending symbol fixup recorded during encode (function-relative offset).
+typedef struct {
+    size_t        off;       // byte offset within the function body
+    uint32_t      sym;       // cm_obj symbol index
+    cm_reloc_kind kind;
+    int64_t       addend;
+} x86_fixup;
+
+// Encoder state for one function.
+typedef struct {
+    x86_buf            buf;
+    const cm_mir_func *f;
+    const cm_mc_encode_env *env;
+    const cm_mc_sink  *sink;
+    uint32_t          *block_off;   // [nblocks] resolved offset of each block, or filled in layout
+    x86_fixup         *fixups; size_t nfix; size_t fixcap;
+    cm_arena          *arena;
+    uint32_t           csr[16]; int ncsr;
+    cm_status          status;
+} x86_enc;
+
+static void add_fixup(x86_enc *e, size_t off, uint32_t sym, cm_reloc_kind k, int64_t add) {
+    if (e->nfix == e->fixcap) {
+        size_t nc = e->fixcap ? e->fixcap * 2 : 8;
+        x86_fixup *nf = cm_arena_alloc(e->arena, nc * sizeof *nf, alignof(x86_fixup));
+        if (e->nfix) memcpy(nf, e->fixups, e->nfix * sizeof *nf);
+        e->fixups = nf; e->fixcap = nc;
+    }
+    e->fixups[e->nfix++] = (x86_fixup){ off, sym, k, add };
+}
+
+// ---- PEI: identical frame layout to cm_x86_emit.c (one frame policy) --------
+static int x86_callee_saved(const cm_mir_func *f, uint32_t *out) {
+    int n = 0;
+    const cm_reginfo *ri = f->target->regs;
+    for (uint32_t pr = 0; pr < 16; pr++) {
+        if (pr == ri->fp_reg || pr == ri->sp_reg) continue;
+        if (f->used_callee_saved & (1ull << pr)) out[(unsigned)n++] = pr;
+    }
+    return n;
+}
+static void x86_pei_layout(cm_mir_func *f, uint32_t ncsr) {
+    uint32_t base = 8u * ncsr;
+    uint32_t off = base;
+    for (uint32_t i = 0; i < f->nslots; i++) {
+        uint32_t al = f->slots[i].align ? f->slots[i].align : 1;
+        off = (off + al - 1) & ~(al - 1);
+        off += f->slots[i].size;
+        f->slots[i].offset = -(int32_t)off;
+        f->slots[i].assigned = true;
+    }
+    uint32_t local = off - base;
+    local = (local + 15u) & ~15u;
+    if (ncsr & 1u) local += 8u;
+    f->frame_size = local;
+}
+
+// ---- register resolution (post-RA) -----------------------------------------
+static uint32_t resolve_reg(const cm_mir_func *f, uint32_t id, bool is_preg) {
+    if (is_preg) return id;
+    int32_t pr = (id < f->next_vreg) ? f->vreg_assign[id] : -1;
+    return pr >= 0 ? (uint32_t)pr : 0;
+}
+static uint32_t op_reg(const cm_mir_func *f, const cm_mop *m) {
+    if (m->kind == CM_MOP_PREG) return m->u.preg;
+    return resolve_reg(f, m->u.vreg, false);
+}
+
+// ModRM for [%rbp + disp] (frame slot). Uses mod=10 (disp32) form uniformly so
+// the encoding is constant-width and deterministic regardless of disp size.
+static void encode_mem_rbp(x86_buf *b, uint32_t reg, int32_t disp) {
+    modrm(b, 2, reg, X64_RBP);
+    emit32(b, (uint32_t)disp);
+}
+
+// Two-operand reg/reg or reg/imm ALU with a primary opcode (reg<-reg form uses
+// the /r reg-to-rm encoding; operand[0]=dst, operand[1]=src per MIR convention).
+static cm_status enc_alu_rr(x86_enc *e, uint8_t op_rr, const cm_mir_inst *in,
+                            uint8_t op_ri, uint8_t ri_ext) {
+    const cm_mop *dst = &in->operands[0];
+    const cm_mop *src = &in->operands[1];
+    bool w = (dst->size ? dst->size : 8) == 8;
+    if (src->kind == CM_MOP_IMM) {
+        uint32_t r = op_reg(e->f, dst);
+        rex(&e->buf, w, 0, 0, r);
+        emit8(&e->buf, op_ri);
+        modrm(&e->buf, 3, ri_ext, r);
+        emit32(&e->buf, (uint32_t)src->u.imm);   // imm32 (sign-extended by CPU)
+        return CM_OK;
+    }
+    if (src->kind == CM_MOP_PREG || src->kind == CM_MOP_VREG) {
+        uint32_t rd = op_reg(e->f, dst), rs = op_reg(e->f, src);
+        rex(&e->buf, w, rs, 0, rd);
+        emit8(&e->buf, op_rr);
+        modrm(&e->buf, 3, rs, rd);
+        return CM_OK;
+    }
+    return CM_ERR_UNSUPPORTED;
+}
+
+// mov dst,src for the reg/reg, reg/imm, reg<-frame, frame<-reg, reg<-sym forms.
+static cm_status enc_mov(x86_enc *e, const cm_mir_inst *in) {
+    const cm_mop *dst = &in->operands[0];
+    const cm_mop *src = &in->operands[1];
+    bool w = (dst->size ? dst->size : 8) == 8;
+
+    if (dst->kind == CM_MOP_FRAME) {                 // store reg -> [rbp+disp]
+        uint32_t rs = op_reg(e->f, src);
+        rex(&e->buf, w, rs, 0, X64_RBP);
+        emit8(&e->buf, 0x89);
+        encode_mem_rbp(&e->buf, rs, e->f->slots[dst->u.frame_slot].offset);
+        return CM_OK;
+    }
+    if (src->kind == CM_MOP_FRAME) {                 // load [rbp+disp] -> reg
+        uint32_t rd = op_reg(e->f, dst);
+        rex(&e->buf, w, rd, 0, X64_RBP);
+        emit8(&e->buf, 0x8B);
+        encode_mem_rbp(&e->buf, rd, e->f->slots[src->u.frame_slot].offset);
+        return CM_OK;
+    }
+    if (src->kind == CM_MOP_IMM) {                   // mov imm32 -> reg
+        uint32_t rd = op_reg(e->f, dst);
+        rex(&e->buf, w, 0, 0, rd);
+        emit8(&e->buf, 0xC7);
+        modrm(&e->buf, 3, 0, rd);
+        emit32(&e->buf, (uint32_t)src->u.imm);
+        return CM_OK;
+    }
+    if (src->kind == CM_MOP_SYM) {                   // mov sym(%rip) -> reg
+        uint32_t rd = op_reg(e->f, dst);
+        rex(&e->buf, w, rd, 0, 0);
+        emit8(&e->buf, 0x8B);
+        modrm(&e->buf, 0, rd, 5 /* rip */);
+        uint32_t sym = e->env->resolve_sym(e->env->ctx, src->u.sym);
+        add_fixup(e, e->buf.len, sym, CM_REL_PC32, -4);
+        emit32(&e->buf, 0);
+        return CM_OK;
+    }
+    // reg <- reg
+    uint32_t rd = op_reg(e->f, dst), rs = op_reg(e->f, src);
+    rex(&e->buf, w, rs, 0, rd);
+    emit8(&e->buf, 0x89);
+    modrm(&e->buf, 3, rs, rd);
+    return CM_OK;
+}
+
+static cm_status enc_movabs(x86_enc *e, const cm_mir_inst *in) {
+    uint32_t rd = op_reg(e->f, &in->operands[0]);
+    rex(&e->buf, true, 0, 0, rd);
+    emit8(&e->buf, (uint8_t)(0xB8 + (rd & 7)));
+    emit64(&e->buf, (uint64_t)in->operands[1].u.imm);
+    return CM_OK;
+}
+
+static cm_status enc_lea(x86_enc *e, const cm_mir_inst *in) {
+    const cm_mop *dst = &in->operands[0];
+    const cm_mop *src = &in->operands[1];
+    uint32_t rd = op_reg(e->f, dst);
+    if (src->kind == CM_MOP_SYM) {                   // lea sym(%rip), reg
+        rex(&e->buf, true, rd, 0, 0);
+        emit8(&e->buf, 0x8D);
+        modrm(&e->buf, 0, rd, 5);
+        uint32_t sym = e->env->resolve_sym(e->env->ctx, src->u.sym);
+        add_fixup(e, e->buf.len, sym, CM_REL_PC32, -4);
+        emit32(&e->buf, 0);
+        return CM_OK;
+    }
+    if (src->kind == CM_MOP_FRAME) {                 // lea disp(%rbp), reg
+        rex(&e->buf, true, rd, 0, X64_RBP);
+        emit8(&e->buf, 0x8D);
+        encode_mem_rbp(&e->buf, rd, e->f->slots[src->u.frame_slot].offset);
+        return CM_OK;
+    }
+    return CM_ERR_UNSUPPORTED;
+}
+
+// jmp/jcc to a block: emit near rel32 form, record a *local* fixup against the
+// block via a sentinel symbol index stored in the fixup with kind PC32 and the
+// addend carrying the target block index (resolved in the layout pass below).
+typedef struct { size_t patch_off; uint32_t target_block; } x86_branch;
+
+static cm_status enc_branch(x86_enc *e, const cm_mir_inst *in, x86_branch **brs,
+                            size_t *nbr, size_t *brcap) {
+    uint32_t blk;
+    if (in->op == X86_JMP) {
+        emit8(&e->buf, 0xE9);
+        blk = in->operands[0].u.label;
+    } else { // X86_JCC
+        uint8_t cc = (uint8_t)in->operands[1].u.imm;
+        static const uint8_t cc2op[10] = {
+            0x84,0x85,0x8C,0x8E,0x8F,0x8D,0x82,0x86,0x87,0x83,
+        };
+        emit8(&e->buf, 0x0F);
+        emit8(&e->buf, cc2op[cc]);
+        blk = in->operands[0].u.label;
+    }
+    if (*nbr == *brcap) {
+        size_t nc = *brcap ? *brcap * 2 : 8;
+        x86_branch *nb = cm_arena_alloc(e->arena, nc * sizeof *nb, alignof(x86_branch));
+        if (*nbr) memcpy(nb, *brs, *nbr * sizeof *nb);
+        *brs = nb; *brcap = nc;
+    }
+    (*brs)[(*nbr)++] = (x86_branch){ e->buf.len, blk };
+    emit32(&e->buf, 0);
+    return CM_OK;
+}
+
+// CC index (cm_x86_cc) -> jcc/setcc/cmovcc opcode2 low byte (jcc form; setcc is
+// this - 0x10, cmovcc is 0x40+...). Order: E,NE,L,LE,G,GE,B,BE,A,AE.
+static const uint8_t X86_CC2OP[10] = {
+    0x84,0x85,0x8C,0x8E,0x8F,0x8D,0x82,0x86,0x87,0x83,
+};
+
+// movzx/movsx reg8/reg16 -> reg: 0F B6/B7 (zx) or BE/BF (sx). src size selects.
+static cm_status enc_movzx(x86_enc *e, const cm_mir_inst *in, bool sx) {
+    uint32_t rd = op_reg(e->f, &in->operands[0]);
+    uint32_t rs = op_reg(e->f, &in->operands[1]);
+    uint8_t ss = in->operands[1].size ? in->operands[1].size : 1;
+    bool w = (in->operands[0].size ? in->operands[0].size : 8) == 8;
+    // movslq (sign-extend 32->64) has its own one-byte opcode 63 /r (MOVSXD).
+    if (sx && ss == 4) {
+        rex(&e->buf, true, rd, 0, rs);
+        emit8(&e->buf, 0x63);
+        modrm(&e->buf, 3, rd, rs);
+        return CM_OK;
+    }
+    rex(&e->buf, w, rd, 0, rs);
+    emit8(&e->buf, 0x0F);
+    uint8_t op2 = (ss == 2) ? (sx ? 0xBF : 0xB7) : (sx ? 0xBE : 0xB6);
+    emit8(&e->buf, op2);
+    modrm(&e->buf, 3, rd, rs);
+    return CM_OK;
+}
+
+// Shift by %cl: D3 /4 (sal/shl), /7 (sar), /5 (shr).
+static cm_status enc_shift_cl(x86_enc *e, const cm_mir_inst *in, uint8_t ext) {
+    uint32_t rd = op_reg(e->f, &in->operands[0]);
+    bool w = (in->operands[0].size ? in->operands[0].size : 8) == 8;
+    rex(&e->buf, w, 0, 0, rd);
+    emit8(&e->buf, 0xD3);
+    modrm(&e->buf, 3, ext, rd);
+    return CM_OK;
+}
+
+// Unary group F7 /ext on a register (neg=/3, not=/2, idiv=/7, div=/6).
+static cm_status enc_unary_f7(x86_enc *e, const cm_mir_inst *in, uint8_t ext) {
+    uint32_t rd = op_reg(e->f, &in->operands[0]);
+    bool w = (in->operands[0].size ? in->operands[0].size : 8) == 8;
+    rex(&e->buf, w, 0, 0, rd);
+    emit8(&e->buf, 0xF7);
+    modrm(&e->buf, 3, ext, rd);
+    return CM_OK;
+}
+
+// setcc %r8 : 0F 9x /0.
+static cm_status enc_setcc(x86_enc *e, const cm_mir_inst *in) {
+    uint8_t cc = (uint8_t)in->operands[1].u.imm;
+    uint32_t r = op_reg(e->f, &in->operands[0]);
+    if (r >= 4) rex(&e->buf, false, 0, 0, r);   // REX so spl/bpl/sil/dil/r8b.. are byte-addressable
+    emit8(&e->buf, 0x0F);
+    emit8(&e->buf, (uint8_t)(X86_CC2OP[cc] + 0x10));   // jcc 0x8x -> setcc 0x9x
+    modrm(&e->buf, 3, 0, r);
+    return CM_OK;
+}
+
+// cmovcc reg<-reg : 0F 4x /r.
+static cm_status enc_cmovcc(x86_enc *e, const cm_mir_inst *in) {
+    uint8_t cc = (uint8_t)in->operands[2].u.imm;
+    uint32_t rd = op_reg(e->f, &in->operands[0]);
+    uint32_t rs = op_reg(e->f, &in->operands[1]);
+    bool w = (in->operands[0].size ? in->operands[0].size : 4) == 8;
+    rex(&e->buf, w, rd, 0, rs);
+    emit8(&e->buf, 0x0F);
+    emit8(&e->buf, (uint8_t)(0x40 + (X86_CC2OP[cc] & 0x0F)));
+    modrm(&e->buf, 3, rd, rs);
+    return CM_OK;
+}
+
+static cm_status enc_call(x86_enc *e, const cm_mir_inst *in) {
+    const cm_mop *t = &in->operands[0];
+    if (t->kind == CM_MOP_SYM) {
+        emit8(&e->buf, 0xE8);
+        uint32_t sym = e->env->resolve_sym(e->env->ctx, t->u.sym);
+        add_fixup(e, e->buf.len, sym, CM_REL_PLT32, -4);
+        emit32(&e->buf, 0);
+        return CM_OK;
+    }
+    // indirect call *reg
+    uint32_t r = op_reg(e->f, t);
+    rex(&e->buf, false, 0, 0, r);
+    emit8(&e->buf, 0xFF);
+    modrm(&e->buf, 3, 2, r);
+    return CM_OK;
+}
+
+static cm_status enc_push_pop(x86_enc *e, uint32_t r, bool push) {
+    if (r >= 8) emit8(&e->buf, 0x41);   // REX.B for r8..r15
+    emit8(&e->buf, (uint8_t)((push ? 0x50 : 0x58) + (r & 7)));
+    return CM_OK;
+}
+
+// Encode the prologue: push %rbp; mov %rsp,%rbp; push csr...; sub $frame,%rsp.
+static void enc_prologue(x86_enc *e) {
+    enc_push_pop(e, X64_RBP, true);
+    // mov %rsp,%rbp
+    rex(&e->buf, true, X64_RSP, 0, X64_RBP);
+    emit8(&e->buf, 0x89);
+    modrm(&e->buf, 3, X64_RSP, X64_RBP);
+    for (int i = 0; i < e->ncsr; i++) enc_push_pop(e, e->csr[(unsigned)i], true);
+    if (e->f->frame_size > 0) {
+        rex(&e->buf, true, 0, 0, X64_RSP);
+        emit8(&e->buf, 0x81);
+        modrm(&e->buf, 3, 5 /* /5 = sub */, X64_RSP);
+        emit32(&e->buf, e->f->frame_size);
+    }
+}
+
+static void enc_epilogue(x86_enc *e) {
+    if (e->f->frame_size > 0) {
+        rex(&e->buf, true, 0, 0, X64_RSP);
+        emit8(&e->buf, 0x81);
+        modrm(&e->buf, 3, 0 /* /0 = add */, X64_RSP);
+        emit32(&e->buf, e->f->frame_size);
+    }
+    for (int i = e->ncsr - 1; i >= 0; i--) enc_push_pop(e, e->csr[(unsigned)i], false);
+    emit8(&e->buf, 0xC9);   // leave
+    emit8(&e->buf, 0xC3);   // ret
+}
+
+cm_status cm_x86_encode_func(const cm_mir_func *cf, const cm_mc_sink *sink,
+                             const cm_mc_encode_env *env) {
+    if (!cf || !sink || !env) return CM_ERR_INVALID_ARG;
+    cm_mir_func *f = (cm_mir_func *)cf;
+
+    x86_enc e;
+    memset(&e, 0, sizeof e);
+    e.f = f; e.env = env; e.sink = sink; e.arena = f->arena; e.status = CM_OK;
+    buf_init(&e.buf, f->arena);
+    e.ncsr = x86_callee_saved(f, e.csr);
+    x86_pei_layout(f, (uint32_t)e.ncsr);
+
+    e.block_off = cm_arena_alloc(f->arena, (f->nblocks ? f->nblocks : 1) * sizeof(uint32_t),
+                                 alignof(uint32_t));
+    x86_branch *brs = nullptr; size_t nbr = 0, brcap = 0;
+
+    enc_prologue(&e);
+
+    for (uint32_t bi = 0; bi < f->nblocks; bi++) {
+        cm_mir_block *b = f->blocks[bi];
+        e.block_off[bi] = (uint32_t)e.buf.len;
+        for (cm_mir_inst *in = b->first; in; in = in->next) {
+            cm_status s = CM_OK;
+            switch (in->op) {
+                case X86_MOV:    s = enc_mov(&e, in); break;
+                case X86_MOVABS: s = enc_movabs(&e, in); break;
+                case X86_LEA:    s = enc_lea(&e, in); break;
+                case X86_ADD:    s = enc_alu_rr(&e, 0x01, in, 0x81, 0); break;
+                case X86_SUB:    s = enc_alu_rr(&e, 0x29, in, 0x81, 5); break;
+                case X86_AND:    s = enc_alu_rr(&e, 0x21, in, 0x81, 4); break;
+                case X86_OR:     s = enc_alu_rr(&e, 0x09, in, 0x81, 1); break;
+                case X86_XOR:    s = enc_alu_rr(&e, 0x31, in, 0x81, 6); break;
+                case X86_CMP:    s = enc_alu_rr(&e, 0x39, in, 0x81, 7); break;
+                case X86_IMUL: {
+                    // imul r/m -> reg : 0F AF /r (reg<-reg)
+                    uint32_t rd = op_reg(f, &in->operands[0]);
+                    uint32_t rs = op_reg(f, &in->operands[1]);
+                    bool w = (in->operands[0].size ? in->operands[0].size : 8) == 8;
+                    rex(&e.buf, w, rd, 0, rs);
+                    emit8(&e.buf, 0x0F); emit8(&e.buf, 0xAF);
+                    modrm(&e.buf, 3, rd, rs);
+                    break;
+                }
+                case X86_MOVZX:  s = enc_movzx(&e, in, false); break;
+                case X86_MOVSX:  s = enc_movzx(&e, in, true); break;
+                case X86_SAL:    s = enc_shift_cl(&e, in, 4); break;
+                case X86_SAR:    s = enc_shift_cl(&e, in, 7); break;
+                case X86_SHR:    s = enc_shift_cl(&e, in, 5); break;
+                case X86_NEG:    s = enc_unary_f7(&e, in, 3); break;
+                case X86_NOT:    s = enc_unary_f7(&e, in, 2); break;
+                case X86_IDIV:   s = enc_unary_f7(&e, in, 7); break;
+                case X86_DIV:    s = enc_unary_f7(&e, in, 6); break;
+                case X86_TEST: {
+                    // 8-bit test uses opcode 0x84 (test r/m8,r8); wider forms 0x85.
+                    uint8_t osz = in->operands[0].size ? in->operands[0].size : 4;
+                    uint32_t rd = op_reg(f, &in->operands[0]);
+                    uint32_t rs = op_reg(f, &in->operands[1]);
+                    if (osz == 1) {
+                        if (rd >= 4 || rs >= 4)
+                            rex(&e.buf, false, rs, 0, rd);
+                        emit8(&e.buf, 0x84);
+                        modrm(&e.buf, 3, rs, rd);
+                    } else {
+                        s = enc_alu_rr(&e, 0x85, in, 0xF7, 0);
+                    }
+                    break;
+                }
+                case X86_CQO: {
+                    uint8_t sz = (in->noperands && in->operands[0].size)
+                                     ? in->operands[0].size : 8;
+                    if (sz > 4) emit8(&e.buf, 0x48);   // REX.W -> cqto
+                    emit8(&e.buf, 0x99);               // cltd / cqto
+                    break;
+                }
+                case X86_XOR_RDX:                      // xorl %edx,%edx
+                    emit8(&e.buf, 0x31); emit8(&e.buf, 0xD2);
+                    break;
+                case X86_SETCC:  s = enc_setcc(&e, in); break;
+                case X86_CMOVCC: s = enc_cmovcc(&e, in); break;
+                case X86_CALL:   s = enc_call(&e, in); break;
+                case X86_JMP:
+                case X86_JCC:    s = enc_branch(&e, in, &brs, &nbr, &brcap); break;
+                case X86_RET:    enc_epilogue(&e); break;
+                case X86_NOP:    emit8(&e.buf, 0x90); break;
+                case CM_MIR_OP_RELOAD: {
+                    cm_mir_inst t = *in;             // operand0=preg dst, operand1=frame
+                    s = enc_mov(&e, &t); break;
+                }
+                case CM_MIR_OP_SPILL: {
+                    cm_mir_inst t = *in;             // operand0=frame dst, operand1=preg
+                    s = enc_mov(&e, &t); break;
+                }
+                default: s = CM_ERR_UNSUPPORTED; break;
+            }
+            if (s != CM_OK) return s;
+        }
+    }
+
+    // Resolve intra-function branches now that block offsets are final.
+    for (size_t i = 0; i < nbr; i++) {
+        uint32_t tb = brs[i].target_block;
+        if (tb >= f->nblocks) return CM_ERR_INTERNAL;
+        int32_t rel = (int32_t)e.block_off[tb] - (int32_t)(brs[i].patch_off + 4);
+        uint8_t *p = &e.buf.bytes[brs[i].patch_off];
+        p[0] = (uint8_t)rel; p[1] = (uint8_t)(rel >> 8);
+        p[2] = (uint8_t)(rel >> 16); p[3] = (uint8_t)(rel >> 24);
+    }
+
+    // Stream the finished function body + relocations into the object section.
+    // emit_label for the function symbol is done by the caller; block labels are
+    // purely local PC32 fixups already resolved above (no symbols needed).
+    sink->emit_bytes(sink->self, e.buf.bytes, e.buf.len);
+    // Fixups were recorded function-relative; emit_reloc wants section-relative,
+    // so re-base by env->sec_base (the section length before this function).
+    for (size_t i = 0; i < e.nfix; i++) {
+        sink->emit_reloc(sink->self, env->sec_base + e.fixups[i].off,
+                         e.fixups[i].sym, e.fixups[i].kind, e.fixups[i].addend);
+    }
+    return CM_OK;
+}

@@ -88,7 +88,7 @@ typedef enum {
     CM_MODE_DUMP_AST,     // --dump-ast / --dump-ast=parse-only
     CM_MODE_DUMP_CMIR,    // --dump-cmir
     CM_MODE_ASM,          // -S : emit our .s text
-    CM_MODE_OBJECT,       // -c : .s -> .o via scaffolding assembler
+    CM_MODE_OBJECT,       // -c : CMIR -> MC -> cm_obj -> ELF (integrated emitter)
     CM_MODE_EXE,          // default with codegen target: .s -> .o -> static ELF
 } cm_run_mode;
 
@@ -113,8 +113,8 @@ static void usage(FILE *f) {
           "  --dump-ast-locs   --dump-ast with source-loc annotations\n"
           "  --dump-cmir       lower to CMIR, verify, print CMIR text\n"
           "  -S                emit our -S assembly text for the target\n"
-          "  -c                compile to a relocatable object (scaffolding as)\n"
-          "  (default w/ codegen) link a static ELF executable (scaffolding ld)\n"
+          "  -c                compile to a relocatable ELF object (cm emitter)\n"
+          "  (default w/ codegen) link a static ELF executable (cmas + cmld)\n"
           "  -target T-linux   T in {x86_64, aarch64} (default x86_64)\n"
           "  -D NAME[=val] / -U NAME / -I dir / -iquote dir / -isystem dir\n"
           "  -std=<c89|c99|c11|c17|c23|gnu*>\n"
@@ -128,19 +128,15 @@ static void usage(FILE *f) {
 }
 
 // ---------------------------------------------------------------------------
-// Scaffolding toolchain glue (docs §Bootstrap): use the host clang as the
-// cross-assembler for our -S text and ld.lld as the static linker, until M6's
-// integrated object emitter + ELF writer land. Tool names are overridable via
-// env so CI / the build can point at a specific toolchain.
+// Toolchain glue (M6): the -c fast path is the integrated object emitter
+// (CMIR -> MC -> cm_obj -> ELF); the executable path assembles crt0 with OUR
+// cmas and statically links with OUR cmld. NO system as/ld/clang/ld.lld is ever
+// invoked for the cm object/link path. Tool paths are overridable via env
+// (CM_AS/CM_LD) so the build/CI can point at a specific cm-tool build.
 // ---------------------------------------------------------------------------
 static const char *env_or(const char *name, const char *dflt) {
     const char *v = getenv(name);
     return (v && v[0]) ? v : dflt;
-}
-
-static const char *cc_target_flag(cm_compile_target t) {
-    return t == CM_COMPILE_AARCH64_LINUX ? "aarch64-linux-gnu"
-                                         : "x86_64-linux-gnu";
 }
 
 // Run a command (already a full shell command string). Returns its exit status,
@@ -396,8 +392,14 @@ int main(int argc, char **argv) {
     if (frontend_failed) return 1;
     if (!tu) { fprintf(stderr, "cmcc: no translation unit\n"); return 1; }
 
-    cm_compile_stage stage = (opts.mode == CM_MODE_DUMP_CMIR)
-                                 ? CM_STAGE_DUMP_CMIR : CM_STAGE_ASM;
+    // Stage selection (docs/12 M6): -c and executable now use the INTEGRATED
+    // object emitter (CM_STAGE_OBJECT) — CMIR -> MC -> cm_obj -> ELF — instead of
+    // emitting -S text for a scaffolding assembler. --dump-cmir and -S keep their
+    // text stages. The crt0 and final static link are driven by OUR cmas / cmld.
+    cm_compile_stage stage;
+    if (opts.mode == CM_MODE_DUMP_CMIR)      stage = CM_STAGE_DUMP_CMIR;
+    else if (opts.mode == CM_MODE_ASM)       stage = CM_STAGE_ASM;
+    else                                     stage = CM_STAGE_OBJECT;  // -c / exe
     uint32_t ub_bits = cm_compile_resolve_ub(
         opts.optlevel,
         (const cm_compile_ub_override *)ub_ovs.data, ub_ovs.len);
@@ -405,7 +407,8 @@ int main(int argc, char **argv) {
                               .verify_full = true,
                               .optlevel = opts.optlevel,
                               .ub_bits = ub_bits,
-                              .verify_each = opts.verify_each };
+                              .verify_each = opts.verify_each,
+                              .objfmt = CM_OBJFMT_ELF };
     cm_bytes cgbuf; cm_bytes_init(&cgbuf, arena);
     cm_status cst = cm_compile_tu(arena, ast_ctx, in, tu, &copts, &cgbuf, &eng);
     cm_diag_engine_flush(&eng);
@@ -428,21 +431,15 @@ int main(int argc, char **argv) {
         return 0;
     }
 
-    // ----- -c / executable: invoke the scaffolding assembler/linker ---------
-    // Write our .s to a temp, then drive clang (as) and ld.lld.
-    const char *tgtflag = cc_target_flag(opts.target);
-    const char *clang   = env_or("CM_CC", "clang");
-    const char *lld     = env_or("CM_LD", "ld.lld");
+    // ----- -c / executable: drive OUR cmas + cmld (no scaffolding) ----------
+    // cgbuf now holds the relocatable ELF object produced by the integrated
+    // emitter (CM_STAGE_OBJECT). For -c we write it directly. For an executable
+    // we assemble crt0 with OUR cmas and statically link with OUR cmld.
+    const char *as_tool = env_or("CM_AS", "out/cmas");
+    const char *ld_tool = env_or("CM_LD", "out/cmld");
+    const char *as_arch = (opts.target == CM_COMPILE_AARCH64_LINUX) ? "aarch64" : "x86_64";
 
-    char s_path[] = "/tmp/cmccXXXXXX.s";
-    int sfd = mkstemps(s_path, 2);
-    if (sfd < 0) { fprintf(stderr, "cmcc: cannot make temp .s\n"); return 1; }
-    if (cm_write_file_atomic(s_path, cgbuf.data, cgbuf.len) != CM_OK) {
-        close(sfd); fprintf(stderr, "cmcc: cannot write temp .s\n"); return 1;
-    }
-    close(sfd);
-
-    // Object path: -o if given (for -c), else a temp.
+    // Object path: -o if given (for -c), else a temp for the exe link input.
     char o_tmp[] = "/tmp/cmccXXXXXX.o";
     const char *o_path;
     if (opts.mode == CM_MODE_OBJECT && opts.output) {
@@ -453,19 +450,14 @@ int main(int argc, char **argv) {
         close(ofd);
         o_path = o_tmp;
     }
-
-    // Assemble: clang -target T -c our.s -o our.o
-    {
-        char cmd[2048];
-        snprintf(cmd, sizeof cmd, "%s -target %s -c '%s' -o '%s'",
-                 clang, tgtflag, s_path, o_path);
-        int rc = run_shell(cmd);
-        if (rc != 0) { fprintf(stderr, "cmcc: assembler failed (%d)\n", rc); return 1; }
+    if (cm_write_file_atomic(o_path, cgbuf.data, cgbuf.len) != CM_OK) {
+        fprintf(stderr, "cmcc: cannot write object '%s'\n", o_path);
+        return 1;
     }
 
     if (opts.mode == CM_MODE_OBJECT) return 0;
 
-    // Executable: assemble crt0 then link static.
+    // Executable: assemble crt0 with cmas, then static-link with cmld.
     const char *rtdir = env_or("CM_RT_DIR", "src/rt");
     const char *crt0_s = (opts.target == CM_COMPILE_AARCH64_LINUX)
                              ? "crt0_aarch64.s" : "crt0_x86_64.s";
@@ -475,16 +467,16 @@ int main(int argc, char **argv) {
     close(cfd);
     {
         char cmd[2048];
-        snprintf(cmd, sizeof cmd, "%s -target %s -c '%s/%s' -o '%s'",
-                 clang, tgtflag, rtdir, crt0_s, crt0_o);
+        snprintf(cmd, sizeof cmd, "'%s' -target %s '%s/%s' -o '%s'",
+                 as_tool, as_arch, rtdir, crt0_s, crt0_o);
         int rc = run_shell(cmd);
         if (rc != 0) { fprintf(stderr, "cmcc: crt0 assemble failed (%d)\n", rc); return 1; }
     }
     {
         const char *exe = opts.output ? opts.output : "a.out";
         char cmd[2048];
-        snprintf(cmd, sizeof cmd, "%s -static -o '%s' '%s' '%s'",
-                 lld, exe, crt0_o, o_path);
+        snprintf(cmd, sizeof cmd, "'%s' -static -e _start -o '%s' '%s' '%s'",
+                 ld_tool, exe, crt0_o, o_path);
         int rc = run_shell(cmd);
         if (rc != 0) { fprintf(stderr, "cmcc: link failed (%d)\n", rc); return 1; }
     }
