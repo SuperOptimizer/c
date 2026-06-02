@@ -59,6 +59,26 @@ static bool is_record(cm_type *t)    { return t && (t->kind == CM_TYPE_STRUCT ||
                                                     t->kind == CM_TYPE_UNION); }
 static bool is_nullptr_t(cm_type *t) { return t && t->kind == CM_TYPE_NULLPTR_T; }
 
+// Two records are assignment-compatible when they are the same struct/union
+// type ignoring top-level qualifiers — `s.m = *p` is legal where m is `H` and
+// *p is `const H` (the value is copied; the source's const-ness is irrelevant).
+// Named tags intern to one canonical node, so comparing the desugared records by
+// tag (or node identity for anonymous tags) is qualifier-insensitive.
+static bool records_assignment_compatible(cm_sema *s, cm_type *lt, cm_type *rt) {
+    cm_type_ctx *tc = cm_sema_types(s);
+    cm_type *da = cm_type_desugar(tc, lt);
+    cm_type *db = cm_type_desugar(tc, rt);
+    if (!da || !db || da->kind != db->kind) return false;
+    if (da == db) return true;
+    cm_strid ta = da->u.record.tag, tb = db->u.record.tag;
+    if (ta != CM_STRID_NONE && ta == tb) return true;   // same named tag
+    // Anonymous records: a qualified reference (`const H`) is a distinct node
+    // from the unqualified one but shares the same member array (qualify copies
+    // the node, not the body). Same members <=> the same record type.
+    return da->u.record.members != nullptr &&
+           da->u.record.members == db->u.record.members;
+}
+
 static bool is_void_ptr(cm_sema *s, cm_type *t) {
     if (!is_pointer(t)) return false;
     return is_void(desugar(s, t->u.ptr.pointee));
@@ -737,8 +757,8 @@ static cm_status type_expr(cm_sema *s, cm_ast_node *expr, cm_ast_node **out) {
                 if (cm_type_is_arithmetic(lt) && cm_type_is_arithmetic(rt)) ok = true;
                 else if (is_pointer(lt) && (is_pointer(rt) ||
                          is_null_pointer_constant(s, rhs) || is_nullptr_t(rt))) ok = true;
-                else if (is_record(lt) &&
-                         cm_type_same(cm_sema_types(s), lt, rt)) ok = true;
+                else if (is_record(lt) && is_record(rt) &&
+                         records_assignment_compatible(s, lt, rt)) ok = true;
                 else if (cm_type_same(cm_sema_types(s), lt, rt)) ok = true;
                 if (!ok) {
                     sema_err_type(s, expr->range,

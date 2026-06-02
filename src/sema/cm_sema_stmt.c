@@ -476,6 +476,17 @@ static void check_return(stmt_cx *cx, cm_ast_node *node) {
             ptr_mismatch = true;
     } else if (rd && rd->kind == CM_TYPE_NULLPTR_T && v_null) {
         ok = true;
+    } else if (rd && vd &&
+               (rd->kind == CM_TYPE_STRUCT || rd->kind == CM_TYPE_UNION) &&
+               rd->kind == vd->kind) {
+        // Returning a struct/union: assignment-compatible ignoring top-level
+        // qualifiers — `return *p;` where *p is `const H` and the return type is
+        // `H`. Named tags intern to one node; anonymous records share members.
+        ok = (rd == vd) ||
+             (rd->u.record.tag != CM_STRID_NONE &&
+              rd->u.record.tag == vd->u.record.tag) ||
+             (rd->u.record.members != nullptr &&
+              rd->u.record.members == vd->u.record.members);
     } else {
         ok = cm_type_compatible(cm_sema_types(cx->s), vt, rt,
                                 cm_sema_is_c23(cx->s));
