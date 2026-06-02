@@ -159,6 +159,16 @@ cm_sema_sym *cm_sema_declare(cm_sema *s, cm_name_space ns, cm_strid name,
 // diagnostics, attribute semantics, constexpr evaluation. (cm_sema_check_decl.c)
 [[nodiscard]] cm_status sema_check_decl(cm_sema *s, cm_ast_node *decl);
 
+// Resolve typedef-name / by-name tag references inside a type IN PLACE (fills
+// CM_TYPE_TYPEDEF.aliased via the ordinary-namespace typedef symbol; links
+// incomplete struct/union/enum tag refs to their completed definition),
+// recursing through all compound type forms. Idempotent and cycle-safe.
+// Declarator entry points call it internally; expression checkers that read a
+// type-name (compound literal, cast, sizeof/alignof of a type, va_arg, _Generic
+// associations) must call it on the type before querying it. Returns `t`.
+// (cm_sema_decl.c)
+cm_type *sema_resolve_type(cm_sema *s, cm_type *t);
+
 // Statements (compound/if/switch/loops/jumps/labels/return/...). Pushes block
 // scopes, checks jump/label/case constraints, flow analysis hooks.
 // (cm_sema_check_stmt.c)

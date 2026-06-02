@@ -159,6 +159,10 @@ typedef enum : uint16_t {
                            // CM_TOK_AMPAMP; this slot is reserved/unused so the
                            // parser disambiguates by context (kept for clarity).
 
+    // Appended last to keep the numeric value of every existing kind stable
+    // (the punctuator block must keep its values; see cm_token.c notes).
+    CM_TOK_KW_BUILTIN_VA_LIST, // __builtin_va_list (a builtin type-specifier)
+
     CM_TOK__COUNT,         // sentinel: number of token kinds
 } cm_tokkind;
 

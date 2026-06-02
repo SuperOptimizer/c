@@ -3,10 +3,28 @@
 
 #include "cm_panic.h"
 
+// Tag-interning table (docs/04 §7.5): one canonical cm_type node per
+// (kind, tag) so that every `struct X` / `union X` / `enum X` reference within
+// the translation unit shares a single node. The parser still mints fresh
+// reference/definition nodes (it is scope-unaware and single-pass); sema funnels
+// them through cm_type_ctx_intern_tag so canonical equality (pointer identity)
+// holds for same-tag records/enums and completion of one node is observed by all
+// references. A flat append array keyed by interned (kind, tag); lookup is linear
+// over the (small) set of distinct tags, deterministic by insertion order.
+typedef struct {
+    cm_type_kind kind;     // STRUCT / UNION / ENUM
+    cm_strid     tag;      // never CM_STRID_NONE (anonymous tags are not interned)
+    cm_type     *canon;    // the single canonical node for this (kind, tag)
+} cm_tag_entry;
+
 struct cm_type_ctx {
     cm_arena *arena;
     // Shared singletons for the unqualified builtin scalar kinds (index by kind).
     cm_type  *builtins[CM_TYPE__BUILTIN_COUNT];
+    // Tag interning table (named struct/union/enum).
+    cm_tag_entry *tags;
+    uint32_t      tag_count;
+    uint32_t      tag_cap;
 };
 
 cm_status cm_type_ctx_create(cm_type_ctx **out, cm_arena *arena) {
@@ -15,6 +33,66 @@ cm_status cm_type_ctx_create(cm_type_ctx **out, cm_arena *arena) {
     *tc = (cm_type_ctx){ .arena = arena };
     *out = tc;
     return CM_OK;
+}
+
+cm_type *cm_type_ctx_intern_tag(cm_type_ctx *tc, cm_type *t) {
+    if (tc == nullptr || t == nullptr) return t;
+    cm_type_kind k = t->kind;
+    if (k != CM_TYPE_STRUCT && k != CM_TYPE_UNION && k != CM_TYPE_ENUM)
+        return t;
+    cm_strid tag = (k == CM_TYPE_ENUM) ? t->u.enum_.tag : t->u.record.tag;
+    if (tag == CM_STRID_NONE) return t;   // anonymous: never interned
+
+    // Find an existing canonical node for this (kind, tag).
+    cm_tag_entry *e = nullptr;
+    for (uint32_t i = 0; i < tc->tag_count; ++i) {
+        if (tc->tags[i].kind == k && tc->tags[i].tag == tag) {
+            e = &tc->tags[i];
+            break;
+        }
+    }
+    if (e == nullptr) {
+        if (tc->tag_count == tc->tag_cap) {
+            uint32_t ncap = tc->tag_cap ? tc->tag_cap * 2 : 16;
+            cm_tag_entry *nt = CM_ARENA_NEW_N(tc->arena, cm_tag_entry, ncap);
+            for (uint32_t i = 0; i < tc->tag_count; ++i) nt[i] = tc->tags[i];
+            tc->tags = nt;
+            tc->tag_cap = ncap;
+        }
+        tc->tags[tc->tag_count] = (cm_tag_entry){ .kind = k, .tag = tag,
+                                                  .canon = t };
+        tc->tag_count++;
+        return t;
+    }
+
+    // Adopt completeness into the canonical node so later references that were
+    // interned while the tag was still incomplete observe the members. The
+    // canonical node is the single representative for this (kind, tag).
+    cm_type *c = e->canon;
+    if (c == t) return c;
+    bool c_complete = (k == CM_TYPE_ENUM) ? c->u.enum_.is_complete
+                                          : c->u.record.is_complete;
+    bool t_complete = (k == CM_TYPE_ENUM) ? t->u.enum_.is_complete
+                                          : t->u.record.is_complete;
+    if (t_complete && !c_complete) {
+        // Copy the body of the freshly-completed definition into the canonical
+        // node in place (its address is shared by earlier references).
+        if (k == CM_TYPE_ENUM) {
+            c->u.enum_.enumerators      = t->u.enum_.enumerators;
+            c->u.enum_.enumerator_count = t->u.enum_.enumerator_count;
+            if (t->u.enum_.underlying) c->u.enum_.underlying = t->u.enum_.underlying;
+            c->u.enum_.is_complete      = true;
+            if (!c->u.enum_.attrs) c->u.enum_.attrs = t->u.enum_.attrs;
+        } else {
+            c->u.record.members      = t->u.record.members;
+            c->u.record.member_count = t->u.record.member_count;
+            c->u.record.is_complete  = true;
+            if (!c->u.record.attrs) c->u.record.attrs = t->u.record.attrs;
+        }
+        c->size  = t->size;
+        c->align = t->align;
+    }
+    return c;
 }
 
 cm_arena *cm_type_ctx_arena(cm_type_ctx *tc) {

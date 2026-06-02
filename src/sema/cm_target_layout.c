@@ -37,11 +37,10 @@ static void fill_lp64_common(cm_target_layout *t) {
     SET(CM_TYPE_DECIMAL32,  4, 4);
     SET(CM_TYPE_DECIMAL64,  8, 8);
     SET(CM_TYPE_DECIMAL128, 16, 16);
-    // NOTE: CM_TYPE_NULLPTR_T sits AFTER CM_TYPE__BUILTIN_COUNT in the M2 enum
-    // (the count bounds at CM_TYPE_IMAGINARY+1), so it is NOT table-indexable.
-    // nullptr_t is pointer-sized/aligned: callers use pointer_size/pointer_align.
-    // COMPLEX/IMAGINARY wrap a real float; size is 2x pointee (filled by sema
-    // from the pointee), left 0 here as "computed".
+    // nullptr_t is the last builtin scalar kind (within CM_TYPE__BUILTIN_COUNT)
+    // and is pointer-sized/aligned on LP64. COMPLEX/IMAGINARY wrap a real float;
+    // size is 2x pointee (filled by sema from the pointee), left 0 here.
+    SET(CM_TYPE_NULLPTR_T, 8, 8);
     #undef SET
 }
 

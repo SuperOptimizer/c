@@ -24,7 +24,12 @@ typedef struct {
     uint8_t     gate;      // 0 = std-gated; 1 = gnu only; 2 = ms only
 } cm_kw_entry;
 
-enum { CM_KWGATE_STD = 0, CM_KWGATE_GNU = 1, CM_KWGATE_MS = 2 };
+enum { CM_KWGATE_STD = 0, CM_KWGATE_GNU = 1, CM_KWGATE_MS = 2,
+       // Reserved double-underscore builtins (e.g. __builtin_va_list) live in the
+       // implementation namespace and are recognized regardless of dialect, the
+       // same way clang/gcc accept them under -std=c* (not only gnu*). Used for
+       // builtins that system headers reference unconditionally.
+       CM_KWGATE_ALWAYS = 3 };
 
 // Sorted-by-spelling is NOT required (we linear/exact match by interned bytes via
 // a small fixed table); kept in a readable grouping. Determinism is unaffected:
@@ -95,38 +100,44 @@ static const cm_kw_entry CM_KEYWORDS[] = {
     { "alignof",       CM_TOK_KW_ALIGNOF,       CM_STD_C23, CM_KWGATE_STD },
     { "constexpr",     CM_TOK_KW_CONSTEXPR,     CM_STD_C23, CM_KWGATE_STD },
 
-    // GNU / common extensions (gnu mode, any std). Both spellings map to the
-    // same kind; the double-underscore alternates are always available in gnu.
-    { "__attribute__", CM_TOK_KW_ATTRIBUTE,   CM_STD_C89, CM_KWGATE_GNU },
-    { "__attribute",   CM_TOK_KW_ATTRIBUTE,   CM_STD_C89, CM_KWGATE_GNU },
+    // GNU / common extensions. The double-underscore ("__"-prefixed) spellings
+    // live in the implementation's reserved namespace and — exactly as clang and
+    // gcc do — are recognized as keywords under EVERY -std (c* and gnu* alike),
+    // because system headers reference them unconditionally (e.g. musl/gcc
+    // freestanding headers use __attribute__, __inline, __restrict, __typeof__,
+    // __builtin_va_list, ...). Only the NON-underscore spelling `asm` is gated on
+    // gnu mode (it is not a reserved identifier under a strict -std=c*).
+    { "__attribute__", CM_TOK_KW_ATTRIBUTE,   CM_STD_C89, CM_KWGATE_ALWAYS },
+    { "__attribute",   CM_TOK_KW_ATTRIBUTE,   CM_STD_C89, CM_KWGATE_ALWAYS },
     { "asm",           CM_TOK_KW_ASM,         CM_STD_C89, CM_KWGATE_GNU },
-    { "__asm__",       CM_TOK_KW_ASM,         CM_STD_C89, CM_KWGATE_GNU },
-    { "__asm",         CM_TOK_KW_ASM,         CM_STD_C89, CM_KWGATE_GNU },
-    { "__typeof__",    CM_TOK_KW_TYPEOF_GNU,  CM_STD_C89, CM_KWGATE_GNU },
-    { "__typeof",      CM_TOK_KW_TYPEOF_GNU,  CM_STD_C89, CM_KWGATE_GNU },
-    { "__int128",      CM_TOK_KW_INT128,      CM_STD_C89, CM_KWGATE_GNU },
-    { "__thread",      CM_TOK_KW_THREAD_GNU,  CM_STD_C89, CM_KWGATE_GNU },
-    { "__label__",     CM_TOK_KW_LABEL,       CM_STD_C89, CM_KWGATE_GNU },
-    { "__builtin_va_arg", CM_TOK_KW_BUILTIN_VA_ARG, CM_STD_C89, CM_KWGATE_GNU },
-    { "__extension__", CM_TOK_KW_EXTENSION,   CM_STD_C89, CM_KWGATE_GNU },
-    { "__real__",      CM_TOK_KW_REAL_GNU,    CM_STD_C89, CM_KWGATE_GNU },
-    { "__real",        CM_TOK_KW_REAL_GNU,    CM_STD_C89, CM_KWGATE_GNU },
-    { "__imag__",      CM_TOK_KW_IMAG_GNU,    CM_STD_C89, CM_KWGATE_GNU },
-    { "__imag",        CM_TOK_KW_IMAG_GNU,    CM_STD_C89, CM_KWGATE_GNU },
-    // GNU also always provides the __const__/__inline__/__volatile__/__restrict__
-    // alternates; these map to the standard keyword kinds.
-    { "__const__",     CM_TOK_KW_CONST,       CM_STD_C89, CM_KWGATE_GNU },
-    { "__const",       CM_TOK_KW_CONST,       CM_STD_C89, CM_KWGATE_GNU },
-    { "__inline__",    CM_TOK_KW_INLINE,      CM_STD_C89, CM_KWGATE_GNU },
-    { "__inline",      CM_TOK_KW_INLINE,      CM_STD_C89, CM_KWGATE_GNU },
-    { "__volatile__",  CM_TOK_KW_VOLATILE,    CM_STD_C89, CM_KWGATE_GNU },
-    { "__volatile",    CM_TOK_KW_VOLATILE,    CM_STD_C89, CM_KWGATE_GNU },
-    { "__restrict__",  CM_TOK_KW_RESTRICT,    CM_STD_C89, CM_KWGATE_GNU },
-    { "__restrict",    CM_TOK_KW_RESTRICT,    CM_STD_C89, CM_KWGATE_GNU },
-    { "__signed__",    CM_TOK_KW_SIGNED,      CM_STD_C89, CM_KWGATE_GNU },
-    { "__signed",      CM_TOK_KW_SIGNED,      CM_STD_C89, CM_KWGATE_GNU },
-    { "__alignof__",   CM_TOK_KW_ALIGNOF,     CM_STD_C89, CM_KWGATE_GNU },
-    { "__alignof",     CM_TOK_KW_ALIGNOF,     CM_STD_C89, CM_KWGATE_GNU },
+    { "__asm__",       CM_TOK_KW_ASM,         CM_STD_C89, CM_KWGATE_ALWAYS },
+    { "__asm",         CM_TOK_KW_ASM,         CM_STD_C89, CM_KWGATE_ALWAYS },
+    { "__typeof__",    CM_TOK_KW_TYPEOF_GNU,  CM_STD_C89, CM_KWGATE_ALWAYS },
+    { "__typeof",      CM_TOK_KW_TYPEOF_GNU,  CM_STD_C89, CM_KWGATE_ALWAYS },
+    { "__int128",      CM_TOK_KW_INT128,      CM_STD_C89, CM_KWGATE_ALWAYS },
+    { "__thread",      CM_TOK_KW_THREAD_GNU,  CM_STD_C89, CM_KWGATE_ALWAYS },
+    { "__label__",     CM_TOK_KW_LABEL,       CM_STD_C89, CM_KWGATE_ALWAYS },
+    { "__builtin_va_arg", CM_TOK_KW_BUILTIN_VA_ARG, CM_STD_C89, CM_KWGATE_ALWAYS },
+    { "__builtin_va_list", CM_TOK_KW_BUILTIN_VA_LIST, CM_STD_C89, CM_KWGATE_ALWAYS },
+    { "__extension__", CM_TOK_KW_EXTENSION,   CM_STD_C89, CM_KWGATE_ALWAYS },
+    { "__real__",      CM_TOK_KW_REAL_GNU,    CM_STD_C89, CM_KWGATE_ALWAYS },
+    { "__real",        CM_TOK_KW_REAL_GNU,    CM_STD_C89, CM_KWGATE_ALWAYS },
+    { "__imag__",      CM_TOK_KW_IMAG_GNU,    CM_STD_C89, CM_KWGATE_ALWAYS },
+    { "__imag",        CM_TOK_KW_IMAG_GNU,    CM_STD_C89, CM_KWGATE_ALWAYS },
+    // The __const__/__inline__/__volatile__/__restrict__/__signed__/__alignof__
+    // alternates map to the standard keyword kinds and are likewise always on.
+    { "__const__",     CM_TOK_KW_CONST,       CM_STD_C89, CM_KWGATE_ALWAYS },
+    { "__const",       CM_TOK_KW_CONST,       CM_STD_C89, CM_KWGATE_ALWAYS },
+    { "__inline__",    CM_TOK_KW_INLINE,      CM_STD_C89, CM_KWGATE_ALWAYS },
+    { "__inline",      CM_TOK_KW_INLINE,      CM_STD_C89, CM_KWGATE_ALWAYS },
+    { "__volatile__",  CM_TOK_KW_VOLATILE,    CM_STD_C89, CM_KWGATE_ALWAYS },
+    { "__volatile",    CM_TOK_KW_VOLATILE,    CM_STD_C89, CM_KWGATE_ALWAYS },
+    { "__restrict__",  CM_TOK_KW_RESTRICT,    CM_STD_C89, CM_KWGATE_ALWAYS },
+    { "__restrict",    CM_TOK_KW_RESTRICT,    CM_STD_C89, CM_KWGATE_ALWAYS },
+    { "__signed__",    CM_TOK_KW_SIGNED,      CM_STD_C89, CM_KWGATE_ALWAYS },
+    { "__signed",      CM_TOK_KW_SIGNED,      CM_STD_C89, CM_KWGATE_ALWAYS },
+    { "__alignof__",   CM_TOK_KW_ALIGNOF,     CM_STD_C89, CM_KWGATE_ALWAYS },
+    { "__alignof",     CM_TOK_KW_ALIGNOF,     CM_STD_C89, CM_KWGATE_ALWAYS },
 
     // MS extensions (ms mode).
     { "__declspec",    CM_TOK_KW_DECLSPEC,    CM_STD_C89, CM_KWGATE_MS },
@@ -151,6 +162,7 @@ cm_tokkind cm_token_keyword_lookup(const cm_interner *in, const cm_langopts *lo,
             case CM_KWGATE_GNU: if (!lo->gnu) continue; break;
             case CM_KWGATE_MS:  if (!lo->ms)  continue; break;
             case CM_KWGATE_STD: if (lo->std < e->min_std) continue; break;
+            case CM_KWGATE_ALWAYS: break;   // implementation-namespace builtin
             default: continue;
         }
         return e->kind;
@@ -427,6 +439,11 @@ cm_token cm_token_next(cm_token_converter *cv) {
                 tok.lit = (cm_literal){ .raw = pt.spelling, .unit_size = 1 };
                 for (;;) {
                     cm_pptok nx = pull(cv);
+                    // Significant-newline markers are insignificant to phase 7a
+                    // (see CM_PPTOK_NEWLINE above) and must NOT terminate an
+                    // adjacent string-literal run: `"a"\n"b"` concatenates the
+                    // same as `"a" "b"` (C translation phase 6). Skip them.
+                    if (nx.kind == CM_PPTOK_NEWLINE) continue;
                     if (nx.kind == CM_PPTOK_STRINGLIT) {
                         // Absorb (decoded concatenation deferred); extend range.
                         tok.range = cm_range_hull(tok.range, nx.range);
@@ -553,6 +570,7 @@ const char *cm_tokkind_name(cm_tokkind k) {
         case CM_TOK_KW_EXCEPT:      return "__except";
         case CM_TOK_KW_FINALLY:     return "__finally";
         case CM_TOK_KW_LEAVE:       return "__leave";
+        case CM_TOK_KW_BUILTIN_VA_LIST: return "__builtin_va_list";
         case CM_TOK_LBRACKET:       return "[";
         case CM_TOK_RBRACKET:       return "]";
         case CM_TOK_LPAREN:         return "(";

@@ -62,7 +62,9 @@ typedef enum : uint8_t {
     CM_TYPE_TYPEDEF,                         // typedef-name reference (sugar)
     CM_TYPE_TYPEOF,                          // typeof(expr) / typeof(type) (unresolved)
 
-    CM_TYPE__BUILTIN_COUNT = CM_TYPE_IMAGINARY + 1, // index bound for layout table
+    CM_TYPE__BUILTIN_COUNT = CM_TYPE_NULLPTR_T + 1, // index bound for layout table
+                                                    // (nullptr_t is the last
+                                                    // builtin scalar kind)
 } cm_type_kind;
 
 // ---------------------------------------------------------------------------
@@ -213,6 +215,15 @@ typedef struct cm_type_ctx cm_type_ctx;
                                         bool variadic, bool unprototyped);
 [[nodiscard]] cm_type *cm_type_record(cm_type_ctx *tc, cm_type_kind su_kind,
                                       cm_strid tag);
+
+// Tag interning (docs/04 §7.5). Returns the single canonical cm_type node for a
+// named struct/union/enum's (kind, tag): the first interned node for that tag is
+// the representative; later references map to it and a completing definition's
+// body is adopted into the representative in place. Anonymous tags (and non-
+// record/enum kinds) are returned unchanged. Called by sema during resolution so
+// canonical equality (pointer identity) holds for same-tag types and completion
+// of any reference is observed by all. Deterministic (insertion-ordered table).
+[[nodiscard]] cm_type *cm_type_ctx_intern_tag(cm_type_ctx *tc, cm_type *t);
 [[nodiscard]] cm_type *cm_type_enum(cm_type_ctx *tc, cm_strid tag,
                                     cm_type *underlying);
 [[nodiscard]] cm_type *cm_type_bitint(cm_type_ctx *tc, uint32_t width,

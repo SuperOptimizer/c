@@ -185,6 +185,29 @@ static cm_type *type_child(stmt_cx *cx, cm_ast_node *parent, uint32_t idx) {
 static bool type_is_scalar_c(cm_type *t) {
     return t && cm_type_is_scalar(t);
 }
+// True if t is a (desugared) pointer to void.
+static bool is_void_ptr_t(cm_type *t) {
+    return t && t->kind == CM_TYPE_POINTER && t->u.ptr.pointee &&
+           t->u.ptr.pointee->kind == CM_TYPE_VOID;
+}
+// Compare two pointee types ignoring top-level qualifiers. This models the
+// simple-assignment pointer rule (C23 6.5.16.1): the target pointee must be
+// compatible with the source pointee up to qualifiers (adding 'const'/'volatile'
+// to the target is fine; e.g. char* -> const char* is silent).
+static bool pointees_compat_unqual(stmt_cx *cx, cm_type *tgt, cm_type *src) {
+    cm_type_ctx *tc = cm_sema_types(cx->s);
+    cm_type *a = cm_type_desugar(tc, tgt);
+    cm_type *b = cm_type_desugar(tc, src);
+    if (!a || !b) return true;  // be permissive on incomplete info
+    if (a->quals == b->quals)
+        return cm_type_compatible(tc, a, b, cm_sema_is_c23(cx->s));
+    // Re-test with both pointees raised to the union of their qualifiers so a
+    // pure qualifier addition does not count as an incompatibility.
+    uint8_t q = (uint8_t)(a->quals | b->quals);
+    cm_type *ua = cm_type_qualify(tc, a, q);
+    cm_type *ub = cm_type_qualify(tc, b, q);
+    return cm_type_compatible(tc, ua, ub, cm_sema_is_c23(cx->s));
+}
 static bool type_is_integer_c(cm_type *t) {
     return t && cm_type_is_integer(t);
 }
@@ -411,9 +434,41 @@ static void check_return(stmt_cx *cx, cm_ast_node *node) {
     // Assignment-compatible? Reuse arithmetic/compatible rules; on success insert
     // the implicit conversion to the (canonical) return type.
     cm_type *rt = cx->ret_type;
+    // Return uses the simple-assignment constraints (C23 6.8.6.4). Mirror the
+    // assignment-operator rule: arithmetic<->arithmetic, pointer targets accept
+    // any pointer / nullptr_t / null-pointer-constant operand, bool accepts any
+    // scalar, otherwise require structural compatibility.
+    cm_type *vd = cm_type_desugar(cm_sema_types(cx->s), vt);
+    cm_type *rd = cm_type_desugar(cm_sema_types(cx->s), rt);
+    // Standard decays on the returned rvalue (C23 6.3.2.1): array-to-pointer and
+    // function-to-pointer. A string literal returned from a 'const char *' (etc.)
+    // function has array type here; decay it so the simple-assignment pointer rule
+    // below accepts it. The final conversion at the chokepoint re-applies decay.
+    if (vd && vd->kind == CM_TYPE_ARRAY) {
+        cm_type *elem = vd->u.array.elem;
+        vd = cm_type_desugar(cm_sema_types(cx->s),
+                             cm_type_pointer(cm_sema_types(cx->s), elem, 0));
+    } else if (vd && vd->kind == CM_TYPE_FUNCTION) {
+        vd = cm_type_desugar(cm_sema_types(cx->s),
+                             cm_type_pointer(cm_sema_types(cx->s), vd, 0));
+    }
+    bool v_ptr  = vd && vd->kind == CM_TYPE_POINTER;
+    bool r_ptr  = rd && rd->kind == CM_TYPE_POINTER;
+    bool v_null = vd && vd->kind == CM_TYPE_NULLPTR_T;
     bool ok;
+    bool ptr_mismatch = false;
     if (cm_type_is_arithmetic(vt) && cm_type_is_arithmetic(rt)) {
         ok = true;  // arithmetic -> arithmetic always converts (UAC-style)
+    } else if (r_ptr && (v_ptr || v_null || cm_type_is_integer(vt))) {
+        ok = true;  // pointer target accepts pointer / nullptr_t / null constant
+        // gcc parity: between two object pointers, a pointee-type mismatch
+        // (ignoring qualifier additions such as char* -> const char*) is a
+        // constraint violation diagnosed as a warning by default, not an error.
+        if (v_ptr && !is_void_ptr_t(rd) && !is_void_ptr_t(vd) &&
+            !pointees_compat_unqual(cx, rd->u.ptr.pointee, vd->u.ptr.pointee))
+            ptr_mismatch = true;
+    } else if (rd && rd->kind == CM_TYPE_NULLPTR_T && v_null) {
+        ok = true;
     } else {
         ok = cm_type_compatible(cm_sema_types(cx->s), vt, rt,
                                 cm_sema_is_c23(cx->s));
@@ -423,6 +478,10 @@ static void check_return(stmt_cx *cx, cm_ast_node *node) {
                  "returning value incompatible with the function return type");
         return;
     }
+    if (ptr_mismatch)
+        emit_warn(cx, CM_DIAG_STMT_RETURN_INCOMPAT, CM_SEMA_WGROUP_RETURN_TYPE,
+                  node->range,
+                  "returning from incompatible pointer type");
     // Insert the conversion through the chokepoint.
     cm_ast_node *conv = cm_sema_insert_conv(cx->s, node->kids[0], rt);
     if (conv) node->kids[0] = conv;

@@ -192,6 +192,22 @@ static bool parse_one_decl_specifier(cm_parser *p, dspec *d) {
             d->explicit_type = parse_typeof_specifier(p, /*unqual=*/true);
             d->any_type_spec = true; d->saw_specifier = true; return true;
 
+        // --- __builtin_va_list : a builtin opaque type-specifier (GNU) ---
+        // cm itself never defines variadic functions (no va_start/va_arg in the
+        // codebase), so the only role of __builtin_va_list is to let system
+        // headers declare `typedef __builtin_va_list va_list;` and pass va_list
+        // through prototypes/locals. Both the SysV-x86_64 and AAPCS64 ABIs pass
+        // the underlying `__va_list_tag[1]` by decaying to a pointer; a plain
+        // `void *` is the least-invasive representation that lowers correctly and
+        // matches that decayed parameter/storage shape for cm's usage.
+        case CM_TOK_KW_BUILTIN_VA_LIST:
+            (void)cm_p_advance(p);
+            d->explicit_type =
+                cm_type_pointer(P_TYPES(p),
+                                cm_type_builtin(P_TYPES(p), CM_TYPE_VOID),
+                                /*quals=*/0);
+            d->any_type_spec = true; d->saw_specifier = true; return true;
+
         // --- _BitInt(N) ---
         case CM_TOK_KW_BITINT_:
             d->explicit_type = parse_bitint_specifier(p);
@@ -1077,6 +1093,7 @@ static bool tokkind_begins_type_name(cm_tokkind k) {
         case CM_TOK_KW_BITINT_:
         case CM_TOK_KW_TYPEOF: case CM_TOK_KW_TYPEOF_UNQUAL:
         case CM_TOK_KW_TYPEOF_GNU:
+        case CM_TOK_KW_BUILTIN_VA_LIST:
         case CM_TOK_TYPEDEF_NAME:
             return true;
         default:
@@ -1112,6 +1129,7 @@ bool cm_parse_at_type_name(cm_parser *p) {
         case CM_TOK_KW_BITINT_:
         case CM_TOK_KW_TYPEOF: case CM_TOK_KW_TYPEOF_UNQUAL:
         case CM_TOK_KW_TYPEOF_GNU:
+        case CM_TOK_KW_BUILTIN_VA_LIST:
         case CM_TOK_TYPEDEF_NAME:
             return true;
         case CM_TOK_IDENT:

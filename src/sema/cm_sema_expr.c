@@ -29,6 +29,12 @@
 // Resolve a node's already-computed type to its canonical form (or null).
 static cm_type *node_canon(cm_sema *s, cm_ast_node *n) {
     if (!n || !n->type) return nullptr;
+    // Defensive: a typedef-name / tag reference reaching expression typing may
+    // still be unresolved (the parser mints fresh, scope-unaware nodes per use,
+    // and not every type position was funneled through sema_resolve_type). Fill
+    // typedef.aliased / tag bodies in place before canonicalizing so member
+    // access and conversions see the real underlying type (docs/04 §7-8).
+    sema_resolve_type(s, n->type);
     return cm_type_canonical(cm_sema_types(s), n->type);
 }
 
@@ -892,7 +898,7 @@ static cm_status type_expr(cm_sema *s, cm_ast_node *expr, cm_ast_node **out) {
             // kid[0] = TYPE_EXPR(target), kid[1] = operand.
             cm_ast_node *operand = type_child_rvalue(s, expr, 1);
             cm_type *target = expr->kid_count > 0 && expr->kids[0]
-                              ? expr->kids[0]->type : nullptr;
+                              ? sema_resolve_type(s, expr->kids[0]->type) : nullptr;
             cm_type *ot = operand ? node_canon(s, operand) : nullptr;
             cm_type *tt = target ? desugar(s, target) : nullptr;
             if (tt && !is_void(tt) && !cm_type_is_scalar(tt))
@@ -920,7 +926,7 @@ static cm_status type_expr(cm_sema *s, cm_ast_node *expr, cm_ast_node **out) {
                     sema_err(s, expr->range,
                              CM_SV("invalid application of 'sizeof' to a function type"));
             } else if (op) {
-                cm_type *ot = desugar(s, op->type);
+                cm_type *ot = desugar(s, sema_resolve_type(s, op->type));
                 if (expr->kind == CM_AST_SIZEOF && (is_function(ot) || is_void(ot)))
                     sema_err(s, expr->range,
                              CM_SV("invalid application of 'sizeof' to this type"));
@@ -934,7 +940,7 @@ static cm_status type_expr(cm_sema *s, cm_ast_node *expr, cm_ast_node **out) {
             // kid[0] = TYPE_EXPR(type), kid[1] = init-list. Type the init; the
             // value's type is the named type (an lvalue).
             cm_type *ty = expr->kid_count > 0 && expr->kids[0]
-                          ? expr->kids[0]->type : nullptr;
+                          ? sema_resolve_type(s, expr->kids[0]->type) : nullptr;
             if (expr->kid_count > 1 && ty)
                 (void)sema_check_initializer(s, ty, expr->kids[1]);
             expr->type = ty ? ty : type_int(s);
@@ -954,7 +960,8 @@ static cm_status type_expr(cm_sema *s, cm_ast_node *expr, cm_ast_node **out) {
                 if (assoc->kid_count == 1) {       // default : expr
                     deflt = assoc->kids[0];
                 } else if (assoc->kid_count == 2) { // T : expr
-                    cm_type *at = assoc->kids[0] ? assoc->kids[0]->type : nullptr;
+                    cm_type *at = assoc->kids[0]
+                        ? sema_resolve_type(s, assoc->kids[0]->type) : nullptr;
                     if (at && ctype &&
                         cm_type_compatible(cm_sema_types(s), at, ctype,
                                            cm_sema_is_c23(s))) {
@@ -983,7 +990,7 @@ static cm_status type_expr(cm_sema *s, cm_ast_node *expr, cm_ast_node **out) {
             // kid[0] = ap expression; kid[1] = TYPE_EXPR(type). Value is the type.
             (void)type_child_rvalue(s, expr, 0);
             cm_type *ty = expr->kid_count > 1 && expr->kids[1]
-                          ? expr->kids[1]->type : nullptr;
+                          ? sema_resolve_type(s, expr->kids[1]->type) : nullptr;
             expr->type = ty ? ty : type_int(s);
             return CM_OK;
         }

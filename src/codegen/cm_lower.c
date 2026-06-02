@@ -581,6 +581,13 @@ static const cm_value *lower_conv(cm_lower_ctx *c, cm_ast_node *node,
                                   const cm_value *src,
                                   cm_fe_type *from_fe, cm_fe_type *to_fe) {
     if (!src) return nullptr;
+    // Cast to void: the value is evaluated for side effects and discarded
+    // (C23 6.3.2.2). There is no destination CMIR type; just yield the source
+    // (the result is unused by any value-consuming context).
+    {
+        cm_fe_type *tdv = to_fe ? cm_type_canonical(c->types, to_fe) : nullptr;
+        if (tdv && tdv->kind == CM_TYPE_VOID) return src;
+    }
     const cm_type *to = map_type(c, to_fe, node);
     if (!to) return nullptr;
 

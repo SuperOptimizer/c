@@ -63,6 +63,14 @@ cm_type *cm_type_canonical(cm_type_ctx *tc, cm_type *t) {
     if (!t) return nullptr;
     if (t->canonical) return t->canonical;
 
+    // An UNRESOLVED typedef/typeof (aliased/type still null because sema has not
+    // run sema_resolve_type on this node yet) must NOT pin a canonical: the alias
+    // becomes known later and re-querying must observe it. Return the node itself
+    // for now without caching (docs/04 §7-8).
+    if ((t->kind == CM_TYPE_TYPEDEF && !t->u.typedef_.aliased) ||
+        (t->kind == CM_TYPE_TYPEOF  && !t->u.typeof_.type))
+        return t;
+
     cm_type *d = cm_type_desugar(tc, t);
     cm_type *c = d;
     switch (d->kind) {
@@ -87,11 +95,53 @@ cm_type *cm_type_canonical(cm_type_ctx *tc, cm_type *t) {
             }
             break;
         }
+        case CM_TYPE_STRUCT:
+        case CM_TYPE_UNION:
+        case CM_TYPE_ENUM: {
+            // Named tags intern to one canonical node per (kind, tag) so all
+            // references to `struct X` compare equal and observe completion
+            // (docs/04 §7.5). Anonymous tags return themselves. The interned
+            // node is a stable representative; do NOT pin a permanent
+            // t->canonical for an *incomplete* reference, since the tag may be
+            // completed later — re-route through interning on each query until
+            // the canonical node itself is complete.
+            cm_type *ic = cm_type_ctx_intern_tag(tc, d);
+            bool ic_complete = (ic->kind == CM_TYPE_ENUM)
+                                   ? ic->u.enum_.is_complete
+                                   : ic->u.record.is_complete;
+            if (!ic_complete) {
+                // Leave the cache unset so a later (post-completion) query
+                // re-resolves; return the representative for this query.
+                return ic;
+            }
+            c = ic;
+            break;
+        }
         default:
             break;
     }
-    c->canonical = c;
-    t->canonical = c;
+    // Only PIN the canonical when the result is stable — i.e. it does not reach
+    // an as-yet-unresolved typedef/typeof or an incomplete tag through one level
+    // of pointer/array. Pinning a stale (incomplete) shape would prevent a later
+    // post-completion query from observing the real underlying type, which is the
+    // single-pass typedef/forward-tag hazard (docs/04 §7-8, §7.5).
+    cm_type *probe = c;
+    if (probe->kind == CM_TYPE_POINTER || probe->kind == CM_TYPE_ATOMIC ||
+        probe->kind == CM_TYPE_COMPLEX || probe->kind == CM_TYPE_IMAGINARY)
+        probe = probe->u.ptr.pointee;
+    else if (probe->kind == CM_TYPE_ARRAY)
+        probe = probe->u.array.elem;
+    bool unstable =
+        probe &&
+        ((probe->kind == CM_TYPE_TYPEDEF && !probe->u.typedef_.aliased) ||
+         (probe->kind == CM_TYPE_TYPEOF  && !probe->u.typeof_.type) ||
+         ((probe->kind == CM_TYPE_STRUCT || probe->kind == CM_TYPE_UNION) &&
+          !probe->u.record.is_complete) ||
+         (probe->kind == CM_TYPE_ENUM && !probe->u.enum_.is_complete));
+    if (!unstable) {
+        c->canonical = c;
+        t->canonical = c;
+    }
     return c;
 }
 
@@ -318,12 +368,22 @@ bool cm_type_compatible(cm_type_ctx *tc, cm_type *a, cm_type *b, bool std_c23) {
             if (da->u.record.tag != CM_STRID_NONE
                 && da->u.record.tag == db->u.record.tag)
                 return true;
-            return da == db;
+            // An untagged record reached through a qualified typedef is surfaced
+            // by cm_type_desugar as a fresh thin copy (quals merged on), so plain
+            // pointer identity fails even though both came from the same struct.
+            // The thin copy shares the originating members array, so identical
+            // member storage means the same untagged record (quals already
+            // checked above). Falls back to pointer identity otherwise.
+            if (da == db) return true;
+            return da->u.record.member_count == db->u.record.member_count
+                && da->u.record.members == db->u.record.members;
         case CM_TYPE_ENUM:
             if (da->u.enum_.tag != CM_STRID_NONE
                 && da->u.enum_.tag == db->u.enum_.tag)
                 return true;
-            return da == db;
+            if (da == db) return true;
+            return da->u.enum_.enumerator_count == db->u.enum_.enumerator_count
+                && da->u.enum_.enumerators == db->u.enum_.enumerators;
         default:
             return true;   // identical builtin kind + equal quals
     }

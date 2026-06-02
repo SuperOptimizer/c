@@ -143,6 +143,150 @@ static cm_type *desugar(cm_sema *s, cm_type *t) {
     return cm_type_canonical(cm_sema_types(s), t);
 }
 
+// ---------------------------------------------------------------------------
+// Typedef-name / tag resolution (docs/04 §7-8). The parser is single-pass and
+// emits every typedef-name use as a CM_TYPE_TYPEDEF node with aliased==null,
+// and every by-name struct/union/enum use as an incomplete tag node. Sema must
+// fill these in before any type query (desugar/canonical) runs, otherwise an
+// unresolved typedef desugars to itself and downstream code mistypes it.
+//
+// sema_resolve_type walks a declarator type in place, filling
+//   * CM_TYPE_TYPEDEF.aliased  via the ordinary-namespace typedef symbol;
+//   * CM_TYPE_TYPEOF.type       (left null by the parser) is handled elsewhere;
+//   * incomplete struct/union/enum tag refs are linked to the completed tag.
+// It recurses through pointer/array/vla/function(params+ret)/atomic/complex and
+// struct/union/enum member + underlying types. Idempotent and cycle-safe: a
+// typedef whose aliased is already set is not re-resolved, and records are
+// guarded by a small visited stack so recursive/self-referential types stop.
+// ---------------------------------------------------------------------------
+typedef struct {
+    cm_type *seen[256];
+    uint32_t count;
+} resolve_guard;
+
+static bool guard_enter(resolve_guard *g, cm_type *t) {
+    for (uint32_t i = 0; i < g->count; ++i)
+        if (g->seen[i] == t) return false;     // already on the path (cycle)
+    if (g->count >= 256) return false;         // depth cap: stop recursing
+    g->seen[g->count++] = t;
+    return true;
+}
+
+static void resolve_rec(cm_sema *s, cm_type *t, resolve_guard *g);
+
+static void resolve_rec(cm_sema *s, cm_type *t, resolve_guard *g) {
+    if (!t) return;
+    switch (t->kind) {
+        case CM_TYPE_TYPEDEF: {
+            if (!t->u.typedef_.aliased) {
+                cm_sema_sym *sym =
+                    cm_sema_lookup(s, CM_NS_ORDINARY, t->u.typedef_.name, nullptr);
+                if (sym && sym->is_typedef && sym->type) {
+                    // sym->type is the (already-resolved, canonicalized) alias.
+                    t->u.typedef_.aliased = sym->type;
+                }
+            }
+            // Recurse through the alias so nested typedef sugar resolves too.
+            if (t->u.typedef_.aliased && guard_enter(g, t->u.typedef_.aliased))
+                resolve_rec(s, t->u.typedef_.aliased, g);
+            break;
+        }
+        case CM_TYPE_POINTER:
+        case CM_TYPE_ATOMIC:
+        case CM_TYPE_COMPLEX:
+        case CM_TYPE_IMAGINARY:
+            if (t->u.ptr.pointee && guard_enter(g, t->u.ptr.pointee))
+                resolve_rec(s, t->u.ptr.pointee, g);
+            break;
+        case CM_TYPE_ARRAY:
+            if (t->u.array.elem && guard_enter(g, t->u.array.elem))
+                resolve_rec(s, t->u.array.elem, g);
+            break;
+        case CM_TYPE_VLA:
+            if (t->u.vla.elem && guard_enter(g, t->u.vla.elem))
+                resolve_rec(s, t->u.vla.elem, g);
+            break;
+        case CM_TYPE_FUNCTION:
+            if (t->u.func.ret && guard_enter(g, t->u.func.ret))
+                resolve_rec(s, t->u.func.ret, g);
+            for (uint32_t i = 0; i < t->u.func.param_count; ++i) {
+                cm_type *pt = t->u.func.params[i].type;
+                if (pt && guard_enter(g, pt)) resolve_rec(s, pt, g);
+            }
+            break;
+        case CM_TYPE_STRUCT:
+        case CM_TYPE_UNION: {
+            // Link an incomplete by-name reference to the completed tag, so a
+            // `S s;` parameter/field sees the members defined elsewhere.
+            if (!t->u.record.is_complete && t->u.record.tag != CM_STRID_NONE) {
+                cm_sema_sym *tsym =
+                    cm_sema_lookup(s, CM_NS_TAG, t->u.record.tag, nullptr);
+                if (tsym && tsym->type && tsym->type->kind == t->kind &&
+                    tsym->type->u.record.is_complete) {
+                    cm_type *def = tsym->type;
+                    t->u.record.members      = def->u.record.members;
+                    t->u.record.member_count = def->u.record.member_count;
+                    t->u.record.is_complete  = true;
+                    if (!t->u.record.attrs) t->u.record.attrs = def->u.record.attrs;
+                }
+            }
+            for (uint32_t i = 0; i < t->u.record.member_count; ++i) {
+                cm_type *mt = t->u.record.members[i].type;
+                if (mt && guard_enter(g, mt)) resolve_rec(s, mt, g);
+            }
+            break;
+        }
+        case CM_TYPE_ENUM: {
+            if (!t->u.enum_.is_complete && t->u.enum_.tag != CM_STRID_NONE) {
+                cm_sema_sym *tsym =
+                    cm_sema_lookup(s, CM_NS_TAG, t->u.enum_.tag, nullptr);
+                if (tsym && tsym->type && tsym->type->kind == CM_TYPE_ENUM &&
+                    tsym->type->u.enum_.is_complete) {
+                    cm_type *def = tsym->type;
+                    t->u.enum_.enumerators      = def->u.enum_.enumerators;
+                    t->u.enum_.enumerator_count = def->u.enum_.enumerator_count;
+                    t->u.enum_.underlying       = def->u.enum_.underlying;
+                    t->u.enum_.is_complete      = true;
+                    if (!t->u.enum_.attrs) t->u.enum_.attrs = def->u.enum_.attrs;
+                }
+            }
+            if (t->u.enum_.underlying && guard_enter(g, t->u.enum_.underlying))
+                resolve_rec(s, t->u.enum_.underlying, g);
+            break;
+        }
+        case CM_TYPE_TYPEOF:
+            // typeof(expr): the parser records the operand expression but leaves
+            // the resolved type null. Type the operand now and adopt its type
+            // (typeof_unqual strips top-level qualifiers — handled at desugar by
+            // the unqual flag; here we just record the operand type). typeof of a
+            // type-name already has u.typeof_.type set by the parser.
+            if (!t->u.typeof_.type && t->u.typeof_.expr) {
+                cm_ast_node *e = t->u.typeof_.expr;
+                cm_ast_node *out = e;
+                (void)sema_type_expr(s, e, &out);
+                t->u.typeof_.expr = out;
+                if (out && out->type)
+                    t->u.typeof_.type =
+                        cm_type_canonical(cm_sema_types(s), out->type);
+            }
+            if (t->u.typeof_.type && guard_enter(g, t->u.typeof_.type))
+                resolve_rec(s, t->u.typeof_.type, g);
+            break;
+        default:
+            break;
+    }
+}
+
+// Resolve a declarator/type-name type in place (declared in cm_sema.h). Cheap
+// to call repeatedly (already-resolved nodes short-circuit). Returns `t`.
+cm_type *sema_resolve_type(cm_sema *s, cm_type *t) {
+    if (!s || !t) return t;
+    resolve_guard g = {.count = 0};
+    (void)guard_enter(&g, t);
+    resolve_rec(s, t, &g);
+    return t;
+}
+
 static bool type_is_void(cm_sema *s, cm_type *t) {
     cm_type *c = desugar(s, t);
     return c && c->kind == CM_TYPE_VOID;
@@ -402,6 +546,7 @@ static cm_status check_static_assert(cm_sema *s, cm_ast_node *decl) {
 static cm_status check_typedef(cm_sema *s, cm_ast_node *decl) {
     cm_strid name = decl->u.decl.name;
     cm_type *ty = decl->u.decl.decl_type ? decl->u.decl.decl_type : decl->type;
+    ty = sema_resolve_type(s, ty);
 
     // Complete an inline tag definition that the typedef's base type defines.
     if (ty) {
@@ -428,6 +573,24 @@ static cm_status check_typedef(cm_sema *s, cm_ast_node *decl) {
         // extension we accept but flag under -pedantic.
         bool identical = prev->type && ty &&
             cm_type_same(cm_sema_types(s), prev->type, ty);
+        // Two `typedef struct T T;` forward declarations in separately-included
+        // headers each mint a distinct incomplete `struct T` node (tags are not
+        // globally interned), so cm_type_same() is conservatively false even
+        // though the types are compatible. Accept same-kind/same-tag records and
+        // enums as identical here (C 6.7.3: same tag => compatible).
+        if (!identical && prev->type && ty) {
+            cm_type *a = desugar(s, prev->type), *b = desugar(s, ty);
+            if (a && b && a->kind == b->kind) {
+                if ((a->kind == CM_TYPE_STRUCT || a->kind == CM_TYPE_UNION) &&
+                    a->u.record.tag != CM_STRID_NONE &&
+                    a->u.record.tag == b->u.record.tag)
+                    identical = true;
+                else if (a->kind == CM_TYPE_ENUM &&
+                         a->u.enum_.tag != CM_STRID_NONE &&
+                         a->u.enum_.tag == b->u.enum_.tag)
+                    identical = true;
+            }
+        }
         if (!identical) {
             sema_error(s, CM_DIAG_TYPEDEF_REDEF, decl->range,
                        "typedef redefinition with a different type");
@@ -466,8 +629,20 @@ static cm_type_kind tag_kind_of(cm_ast_node *decl) {
 static cm_status check_tag(cm_sema *s, cm_ast_node *decl) {
     cm_type *ty = decl->type;
     if (!ty) return CM_OK;
+    ty = sema_resolve_type(s, ty);
     cm_strid tag = decl->u.tag.tag;
     cm_type_kind kind = tag_kind_of(decl);
+
+    // Intern this tag node so completion folds into the single canonical (kind,
+    // tag) representative shared by all references (docs/04 §7.5). For a complete
+    // definition the representative adopts the body in place; subsequent layout
+    // and tag-symbol bookkeeping operate on the canonical node so every prior
+    // reference observes the members.
+    if (tag != CM_STRID_NONE) {
+        cm_type *canon = cm_type_ctx_intern_tag(cm_sema_types(s), ty);
+        if (canon) ty = canon;
+        decl->type = ty;
+    }
     bool is_complete = (kind == CM_TYPE_ENUM)
         ? ty->u.enum_.is_complete
         : ((kind == CM_TYPE_STRUCT || kind == CM_TYPE_UNION) &&
@@ -539,6 +714,10 @@ static cm_status complete_record(cm_sema *s, cm_type *rec, cm_range r) {
     for (uint32_t i = 0; i < n; ++i) {
         cm_member *m = &members[i];
 
+        // Resolve typedef-name / tag references in the member type before any
+        // layout/desugar query reads it.
+        m->type = sema_resolve_type(s, m->type);
+
         // member attributes -> FIELD entity.
         check_attr_list(s, m->attrs, CM_ENT_FIELD, nullptr);
 
@@ -586,6 +765,13 @@ static cm_status complete_record(cm_sema *s, cm_type *rec, cm_range r) {
 static cm_status check_enum_constants(cm_sema *s, cm_type *en) {
     if (!en || en->kind != CM_TYPE_ENUM || !en->u.enum_.is_complete)
         return CM_OK;
+    // Idempotency guard: enum constants are declared exactly once per enum type.
+    // The same complete enum type can be reached more than once (e.g. via its
+    // typedef as a struct-member type AND its own declaration); declaring the
+    // enumerators twice would spuriously diagnose "redeclaration of enumerator".
+    // We use the layout `size` field (left UNKNOWN by the no-op enum layout) as
+    // the marker — set to a sentinel below once processed.
+    if (en->size != CM_SIZE_UNKNOWN) return CM_OK;
 
     const cm_target_layout *tl = cm_sema_target(s);
 
@@ -673,6 +859,13 @@ static cm_status check_enum_constants(cm_sema *s, cm_type *en) {
     }
 
     if (tl->layout_enum) tl->layout_enum(tl, en);
+    // Mark processed (idempotency). If the layout backend did not assign a size
+    // (the sema-default enum layout is a no-op), fall back to the underlying or
+    // int width so the marker is non-UNKNOWN and the enum is not re-checked.
+    if (en->size == CM_SIZE_UNKNOWN) {
+        cm_type *u = en->u.enum_.underlying;
+        en->size = (u && u->size != CM_SIZE_UNKNOWN) ? u->size : 4u;
+    }
     return worst;
 }
 
@@ -759,6 +952,7 @@ static cm_status check_object_or_func(cm_sema *s, cm_ast_node *decl) {
     cm_strid name = decl->u.decl.name;
     uint32_t flags = decl->u.decl.flags;
     cm_type *ty = decl->u.decl.decl_type ? decl->u.decl.decl_type : decl->type;
+    ty = sema_resolve_type(s, ty);
     bool file_scope = at_file_scope(s);
     bool is_func = (decl->kind == CM_AST_FUNC_DECL) || type_is_function(s, ty);
 
