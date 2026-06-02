@@ -54,7 +54,7 @@ cm_ast_node *cm_parse_compound(cm_parser *p) {
     cm_vec_init(&items, sizeof(cm_ast_node *), p->arena);
 
     while (at_block_item(p)) {
-        cm_token before = cm_p_cur(p);
+        uint64_t before = cm_p_consumed(p);
 
         cm_ast_node *item;
         // GNU __label__ local-label declaration is a declaration-ish prefix; let
@@ -70,9 +70,11 @@ cm_ast_node *cm_parse_compound(cm_parser *p) {
         }
         if (item != nullptr) CM_VEC_PUSH(&items, cm_ast_node *, item);
 
-        // Force progress on a stuck cursor (recovery safety, docs/04 §6.9).
-        if (cm_loc_eq(cm_p_cur(p).range.begin, before.range.begin) &&
-            at_block_item(p)) {
+        // Force progress on a stuck cursor (recovery safety, docs/04 §6.9). Use
+        // the monotone consumed-token count, not source-location equality: tokens
+        // from a macro expansion share definition locations, so location equality
+        // would spuriously fire and drop a token.
+        if (cm_p_consumed(p) == before && at_block_item(p)) {
             (void)cm_p_advance(p);
         }
     }

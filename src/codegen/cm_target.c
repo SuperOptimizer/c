@@ -324,7 +324,9 @@ static const cm_target_desc X64_DESC = {
                             (1ull<<X64_R13)|(1ull<<X64_R14)|(1ull<<X64_R15),
             .caller_saved = (1ull<<X64_RAX)|(1ull<<X64_RCX)|(1ull<<X64_RDX)|
                             (1ull<<X64_RSI)|(1ull<<X64_RDI)|(1ull<<X64_R8)|
-                            (1ull<<X64_R9)|(1ull<<X64_R10)|(1ull<<X64_R11),
+                            (1ull<<X64_R9)|(1ull<<X64_R10)|(1ull<<X64_R11)|
+                            // all xmm0..15 (ids 16..31) are caller-saved (SysV)
+                            (0xFFFFull<<16),
             .stack_args_right_to_left = true, .stack_align = 16,
             .sret_in_reg = true, .sret_reg = X64_RDI },
     .regs = &X64_REGS, .triple = "x86_64-unknown-linux-gnu",

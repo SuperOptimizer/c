@@ -26,11 +26,16 @@ enum {
     R_X0 = 0, R_X1 = 1, R_X8 = 8,
     R_X9 = 9, R_X10 = 10, R_X11 = 11,
     R_X29 = 29, R_X30 = 30, R_SP = 31,
+    A64_V0_ID = 32,   // v0 (FP/SIMD register 0)
 };
 
 #define SCRATCH_A R_X9
 #define SCRATCH_B R_X10
 #define SCRATCH_C R_X11
+
+// FP scratch v-registers (caller-saved v16..v18; physreg ids 32 + n).
+#define FSCRATCH_A 48u   /* v16 */
+#define FSCRATCH_B 49u   /* v17 */
 
 // ---------------------------------------------------------------------------
 // Lowering context.
@@ -226,6 +231,49 @@ static void emit_ldr_mem(a64_ctx *c, cm_mir_block *b, uint32_t dst,
     in->operands[1] = (cm_mop){ .kind = CM_MOP_MEM, .is_use = true, .size = size, .u.mem = mem };
 }
 
+// ---- floating-point helpers ------------------------------------------------
+// Load an FP value `v` into FP scratch reg `fdst`. Constants are materialized
+// by loading the bit pattern into SCRATCH_A then fmov into the v-reg.
+static void load_fvalue(a64_ctx *c, cm_mir_block *b, uint32_t fdst, const cm_value *v) {
+    uint8_t sz = ty_bytes(c->t, v->type);
+    if (v->kind == CM_VAL_CONST_FP) {
+        uint64_t bits = v->u.cfp.bits64;
+        if (sz == 4) { double d; memcpy(&d, &bits, 8); float f = (float)d;
+                       uint32_t u; memcpy(&u, &f, 4); bits = u; }
+        emit_mov_imm(c, b, SCRATCH_A, bits);
+        cm_mir_inst *in = cm_mir_emit(c->mf, b, A64_FMOV_I2F, 2);
+        in->operands[0] = cm_mop_preg(fdst, true, false, sz);
+        in->operands[1] = cm_mop_preg(SCRATCH_A, false, true, sz);
+        return;
+    }
+    if (v->kind == CM_VAL_INST || v->kind == CM_VAL_ARG || v->kind == CM_VAL_BLOCKPARAM) {
+        uint32_t slot = ensure_slot(c, v);
+        if (slot != NO_SLOT) {
+            cm_mir_inst *in = cm_mir_emit(c->mf, b, A64_LDRF, 2);
+            in->operands[0] = cm_mop_preg(fdst, true, false, sz);
+            in->operands[1] = cm_mop_frame(slot);
+            in->operands[1].size = sz;
+            return;
+        }
+    }
+    // Fallback: zero.
+    emit_mov_imm(c, b, SCRATCH_A, 0);
+    cm_mir_inst *in = cm_mir_emit(c->mf, b, A64_FMOV_I2F, 2);
+    in->operands[0] = cm_mop_preg(fdst, true, false, sz);
+    in->operands[1] = cm_mop_preg(SCRATCH_A, false, true, sz);
+}
+
+// Store FP scratch `fsrc` into value `v`'s frame slot.
+static void store_fresult(a64_ctx *c, cm_mir_block *b, uint32_t fsrc, const cm_value *v) {
+    uint32_t slot = ensure_slot(c, v);
+    if (slot == NO_SLOT) return;
+    uint8_t sz = ty_bytes(c->t, v->type);
+    cm_mir_inst *in = cm_mir_emit(c->mf, b, A64_STRF, 2);
+    in->operands[0] = cm_mop_preg(fsrc, false, true, sz);
+    in->operands[1] = cm_mop_frame(slot);
+    in->operands[1].size = sz;
+}
+
 // byte-faithful copy of `nbytes` from [src_preg] to [dst_preg] using 8/4/2/1
 // chunks through SCRATCH_A. src/dst pregs are not modified.
 static void emit_block_copy(a64_ctx *c, cm_mir_block *b, uint32_t dst, uint32_t src,
@@ -368,6 +416,15 @@ static void lower_inst(a64_ctx *c, cm_mir_block *b, cm_inst *ins) {
             const cm_type *lt = ins->x.mem.ty;
             uint8_t sz = ty_bytes(t, lt);
             bool sgn = lt->kind == CM_TY_INT;
+            if (lt->kind == CM_TY_FLOAT) {
+                load_value(c, b, SCRATCH_C, ins->operands[0]);  // address
+                cm_mir_inst *in = cm_mir_emit(c->mf, b, A64_LDRF, 2);
+                in->operands[0] = cm_mop_preg(FSCRATCH_A, true, false, sz);
+                cm_mem mem = { .base = SCRATCH_C, .base_is_preg = true, .disp = 0, .scale = 1 };
+                in->operands[1] = (cm_mop){ .kind = CM_MOP_MEM, .is_use = true, .size = sz, .u.mem = mem };
+                store_fresult(c, b, FSCRATCH_A, ins->result);
+                return;
+            }
             load_value(c, b, SCRATCH_C, ins->operands[0]);  // address
             uint16_t op;
             if (sz == 1)      op = sgn ? A64_LDRSB : A64_LDRB;
@@ -417,6 +474,15 @@ static void lower_inst(a64_ctx *c, cm_mir_block *b, cm_inst *ins) {
                 return;
             }
             uint8_t sz = ty_bytes(t, st);
+            if (st->kind == CM_TY_FLOAT) {
+                load_fvalue(c, b, FSCRATCH_A, ins->operands[0]);  // value
+                load_value(c, b, SCRATCH_C, ins->operands[1]);    // address
+                cm_mir_inst *in = cm_mir_emit(c->mf, b, A64_STRF, 2);
+                in->operands[0] = cm_mop_preg(FSCRATCH_A, false, true, sz);
+                cm_mem mem = { .base = SCRATCH_C, .base_is_preg = true, .disp = 0, .scale = 1 };
+                in->operands[1] = (cm_mop){ .kind = CM_MOP_MEM, .is_use = true, .size = sz, .u.mem = mem };
+                return;
+            }
             load_value(c, b, SCRATCH_A, ins->operands[0]);  // value
             load_value(c, b, SCRATCH_C, ins->operands[1]);  // address
             uint16_t op = sz == 1 ? A64_STRB : sz == 2 ? A64_STRH : A64_STR;
@@ -446,6 +512,87 @@ static void lower_inst(a64_ctx *c, cm_mir_block *b, cm_inst *ins) {
             store_result(c, b, SCRATCH_A, ins->result);
             return;
         }
+        // ---- floating-point arithmetic / compares / conversions ------------
+        case CM_OP_FADD: case CM_OP_FSUB: case CM_OP_FMUL: case CM_OP_FDIV: {
+            uint8_t sz = ty_bytes(t, ins->result->type);
+            load_fvalue(c, b, FSCRATCH_A, ins->operands[0]);
+            load_fvalue(c, b, FSCRATCH_B, ins->operands[1]);
+            uint16_t op = ins->op == CM_OP_FADD ? A64_FADD : ins->op == CM_OP_FSUB ? A64_FSUB
+                        : ins->op == CM_OP_FMUL ? A64_FMUL : A64_FDIV;
+            cm_mir_inst *in = cm_mir_emit(c->mf, b, op, 3);
+            in->operands[0] = cm_mop_preg(FSCRATCH_A, true, false, sz);
+            in->operands[1] = cm_mop_preg(FSCRATCH_A, false, true, sz);
+            in->operands[2] = cm_mop_preg(FSCRATCH_B, false, true, sz);
+            store_fresult(c, b, FSCRATCH_A, ins->result);
+            return;
+        }
+        case CM_OP_FNEG: {
+            uint8_t sz = ty_bytes(t, ins->result->type);
+            load_fvalue(c, b, FSCRATCH_A, ins->operands[0]);
+            cm_mir_inst *in = cm_mir_emit(c->mf, b, A64_FNEG, 2);
+            in->operands[0] = cm_mop_preg(FSCRATCH_A, true, false, sz);
+            in->operands[1] = cm_mop_preg(FSCRATCH_A, false, true, sz);
+            store_fresult(c, b, FSCRATCH_A, ins->result);
+            return;
+        }
+        case CM_OP_FCMP: {
+            uint8_t sz = ty_bytes(t, ins->operands[0]->type);
+            load_fvalue(c, b, FSCRATCH_A, ins->operands[0]);
+            load_fvalue(c, b, FSCRATCH_B, ins->operands[1]);
+            cm_mir_inst *cmp = cm_mir_emit(c->mf, b, A64_FCMP, 2);
+            cmp->operands[0] = cm_mop_preg(FSCRATCH_A, false, true, sz);
+            cmp->operands[1] = cm_mop_preg(FSCRATCH_B, false, true, sz);
+            // Map the predicate to an arm condition code for CSET.
+            cm_arm64_cc cc;
+            switch (ins->x.fcmp.pred) {
+                case CM_FCMP_OEQ: case CM_FCMP_UEQ: cc = A64CC_EQ; break;
+                case CM_FCMP_ONE: case CM_FCMP_UNE: cc = A64CC_NE; break;
+                case CM_FCMP_OLT: case CM_FCMP_ULT: cc = A64CC_LO; break;
+                case CM_FCMP_OLE: case CM_FCMP_ULE: cc = A64CC_LS; break;
+                case CM_FCMP_OGT: case CM_FCMP_UGT: cc = A64CC_GT; break;
+                case CM_FCMP_OGE: case CM_FCMP_UGE: cc = A64CC_GE; break;
+                default: cc = A64CC_NE; break;
+            }
+            cm_mir_inst *cs = cm_mir_emit(c->mf, b, A64_CSET, 2);
+            cs->operands[0] = cm_mop_preg(SCRATCH_A, true, false, 4);
+            cs->operands[1] = cm_mop_imm((int64_t)cc);
+            store_result(c, b, SCRATCH_A, ins->result);
+            return;
+        }
+        case CM_OP_SITOFP: case CM_OP_UITOFP: {
+            uint8_t dsz = ty_bytes(t, ins->result->type);       // fp size
+            uint8_t ssz = ty_bytes(t, ins->operands[0]->type);  // int size
+            load_value(c, b, SCRATCH_A, ins->operands[0]);
+            uint8_t isz = ssz <= 4 ? 4 : 8;
+            cm_mir_inst *in = cm_mir_emit(c->mf, b,
+                ins->op == CM_OP_SITOFP ? A64_SCVTF : A64_UCVTF, 2);
+            in->operands[0] = cm_mop_preg(FSCRATCH_A, true, false, dsz);
+            in->operands[1] = cm_mop_preg(SCRATCH_A, false, true, isz);
+            store_fresult(c, b, FSCRATCH_A, ins->result);
+            return;
+        }
+        case CM_OP_FPTOSI: case CM_OP_FPTOUI: {
+            uint8_t dsz = ty_bytes(t, ins->result->type);       // int size
+            uint8_t ssz = ty_bytes(t, ins->operands[0]->type);  // fp size
+            load_fvalue(c, b, FSCRATCH_A, ins->operands[0]);
+            uint8_t isz = dsz <= 4 ? 4 : 8;
+            cm_mir_inst *in = cm_mir_emit(c->mf, b,
+                ins->op == CM_OP_FPTOSI ? A64_FCVTZS : A64_FCVTZU, 2);
+            in->operands[0] = cm_mop_preg(SCRATCH_A, true, false, isz);
+            in->operands[1] = cm_mop_preg(FSCRATCH_A, false, true, ssz);
+            store_result(c, b, SCRATCH_A, ins->result);
+            return;
+        }
+        case CM_OP_FPEXT: case CM_OP_FPTRUNC: {
+            uint8_t dsz = ty_bytes(t, ins->result->type);
+            uint8_t ssz = ty_bytes(t, ins->operands[0]->type);
+            load_fvalue(c, b, FSCRATCH_A, ins->operands[0]);
+            cm_mir_inst *in = cm_mir_emit(c->mf, b, A64_FCVT, 2);
+            in->operands[0] = cm_mop_preg(FSCRATCH_A, true, false, dsz);
+            in->operands[1] = cm_mop_preg(FSCRATCH_A, false, true, ssz);
+            store_fresult(c, b, FSCRATCH_A, ins->result);
+            return;
+        }
         // ---- call ----------------------------------------------------------
         case CM_OP_CALL: {
             const cm_type *fnty = ins->x.call.fnty;
@@ -453,6 +600,9 @@ static void lower_inst(a64_ctx *c, cm_mir_block *b, cm_inst *ins) {
             const uint8_t *iregs = t->cc.int_arg_regs;
             size_t nireg = t->cc.n_int_arg;
             uint32_t ireg = 0;
+            const uint8_t *fregs = t->cc.fp_arg_regs;
+            size_t nfreg = t->cc.n_fp_arg;
+            uint32_t freg = 0;
             const cm_type *ret = fnty->u.fn.ret;
 
             // sret: a large (>16B / by_ref) aggregate return uses x8 to carry the
@@ -505,6 +655,11 @@ static void lower_inst(a64_ctx *c, cm_mir_block *b, cm_inst *ins) {
                             ireg++;
                         }
                     }
+                } else if (formal && formal->kind == CM_TY_FLOAT) {
+                    if (freg < nfreg) {
+                        load_fvalue(c, b, (uint32_t)fregs[freg], av);
+                        freg++;
+                    }
                 } else {
                     if (ireg < nireg) {
                         load_value(c, b, (uint32_t)iregs[ireg], av);
@@ -541,6 +696,8 @@ static void lower_inst(a64_ctx *c, cm_mir_block *b, cm_inst *ins) {
                     }
                 }
                 // by_ref: callee already wrote [x8]; nothing to do.
+            } else if (ins->result && ret->kind == CM_TY_FLOAT) {
+                store_fresult(c, b, A64_V0_ID, ins->result);   // FP result in v0
             } else if (ins->result && ret->kind != CM_TY_VOID) {
                 store_result(c, b, R_X0, ins->result);   // scalar result in x0
             }
@@ -570,6 +727,8 @@ static void lower_inst(a64_ctx *c, cm_mir_block *b, cm_inst *ins) {
                             emit_ldr_mem(c, b, rr, SCRATCH_C, (int32_t)(p * 8), step);
                         }
                     }
+                } else if (frt->kind == CM_TY_FLOAT) {
+                    load_fvalue(c, b, A64_V0_ID, ins->operands[0]);   // FP ret in v0
                 } else {
                     load_value(c, b, R_X0, ins->operands[0]);
                 }
@@ -700,7 +859,6 @@ static void lower_inst(a64_ctx *c, cm_mir_block *b, cm_inst *ins) {
 
     const cm_type *fnty = fn->type;
     const uint8_t *iregs = t->cc.int_arg_regs;
-    size_t nireg = t->cc.n_int_arg;
     uint32_t ireg = 0;
 
     // Large aggregate return reserves x8 (sret pointer): save it for RET.
@@ -718,33 +876,49 @@ static void lower_inst(a64_ctx *c, cm_mir_block *b, cm_inst *ins) {
         emit_store_slot(&c, entry, R_X8, c.sret_slot, 8);
     }
 
+    // Track per-param FP-reg index; FP scalars consume an FP arg reg (v0..v7),
+    // not an integer one. parm_freg[i] is valid when parm_isfp[i].
+    uint8_t *parm_freg  = CM_ARENA_NEW_N(a, uint8_t, c.nparm ? c.nparm : 1);
+    bool    *parm_isfp  = CM_ARENA_NEW_N(a, bool,    c.nparm ? c.nparm : 1);
+    uint32_t freg = 0;
     for (uint32_t i = 0; i < fn->nparams; i++) {
         cm_value *p = fn->params[i];
         const cm_type *pty = (i < fnty->u.fn.nparams) ? fnty->u.fn.params[i] : p->type;
         c.parm_isagg[i] = ty_is_agg(pty);
         c.parm_ireg[i] = (uint8_t)ireg;
+        parm_isfp[i] = (pty->kind == CM_TY_FLOAT);
+        parm_freg[i] = (uint8_t)freg;
         if (ty_is_agg(pty)) {
             cm_arg_class ac; t->classify_arg(t, pty, &ac);
             if (ac.by_ref) { c.parm_byref[i] = true; c.parm_nreg[i] = 1; }
             else           { c.parm_byref[i] = false; c.parm_nreg[i] = ac.n_parts; }
+            ireg += c.parm_nreg[i];
+        } else if (parm_isfp[i]) {
+            c.parm_byref[i] = false; c.parm_nreg[i] = 0;
+            freg += 1;
         } else {
             c.parm_byref[i] = false; c.parm_nreg[i] = 1;
+            ireg += 1;
         }
-        ireg += c.parm_nreg[i];
     }
 
     // Prologue: store incoming scalar argument registers into their value slots
     // so the body's first STORE (param -> alloca) can load them. Aggregate params
     // are reconstructed by the STORE handler directly from their argument regs.
-    ireg = 0;
-    for (uint32_t i = 0; i < fn->nparams && ireg < nireg; i++) {
+    const uint8_t *fregs = t->cc.fp_arg_regs;
+    for (uint32_t i = 0; i < fn->nparams; i++) {
         cm_value *p = fn->params[i];
-        if (!c.parm_isagg[i]) {
-            uint32_t slot = ensure_slot(&c, p);
-            if (slot != NO_SLOT)
-                emit_store_slot(&c, entry, (uint32_t)iregs[ireg], slot, ty_bytes(t, p->type));
+        if (c.parm_isagg[i]) continue;
+        uint32_t slot = ensure_slot(&c, p);
+        if (slot == NO_SLOT) continue;
+        if (parm_isfp[i]) {
+            cm_mir_inst *in = cm_mir_emit(c.mf, entry, A64_STRF, 2);
+            in->operands[0] = cm_mop_preg((uint32_t)fregs[parm_freg[i]], false, true, ty_bytes(t, p->type));
+            in->operands[1] = cm_mop_frame(slot);
+            in->operands[1].size = ty_bytes(t, p->type);
+        } else {
+            emit_store_slot(&c, entry, (uint32_t)iregs[c.parm_ireg[i]], slot, ty_bytes(t, p->type));
         }
-        ireg += c.parm_nreg[i];
     }
 
     // Lower each block's instructions in order.

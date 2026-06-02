@@ -325,6 +325,67 @@ static const cm_lower_binding *binds_find(cm_lower_ctx *c, cm_strid name) {
 // ===========================================================================
 
 // Object size of a frontend type in bytes (best-effort from the layout view).
+// On-demand record layout (docs/04 §7.5). A complete struct/union that was
+// reached only THROUGH A POINTER member is never laid out by sema's
+// complete_record (that recursion deliberately stops at pointers to allow
+// self-referential lists). When the lowerer later needs such a record's size
+// (e.g. subscripting `p[i]` where p points to an anonymous struct), its
+// d->size is still CM_SIZE_UNKNOWN. Lay it out here using the same standard-C
+// rules complete_record uses, caching d->size / d->align so the result is
+// stable and matches sema for any record sema DID lay out. Recursion into
+// nested record/array-of-record members is guarded by the cached size, and —
+// like sema — stops at pointer members (their pointee is laid out lazily only
+// when it is itself dereferenced). Returns 0 if the record cannot be sized.
+static uint32_t fe_size_of(cm_lower_ctx *c, cm_fe_type *t);
+static uint32_t fe_align_of(cm_lower_ctx *c, cm_fe_type *t);
+
+static uint32_t lower_align_up(uint32_t v, uint32_t a) {
+    if (a <= 1) return v;
+    return (v + (a - 1u)) & ~(a - 1u);
+}
+
+// Lay out a complete record whose size is still UNKNOWN. Idempotent (the cached
+// size guards re-entry, which also breaks cycles via array/embedded members).
+static void lower_layout_record(cm_lower_ctx *c, cm_fe_type *d) {
+    if (!d || (d->kind != CM_TYPE_STRUCT && d->kind != CM_TYPE_UNION)) return;
+    if (!d->u.record.is_complete) return;
+    if (d->size != CM_SIZE_UNKNOWN) return;     // already laid out
+
+    // Set a provisional size FIRST to break self-reference through an embedded
+    // member cycle (ill-formed in C, but must not infinite-loop the lowerer).
+    d->size = 0; d->align = 1;
+
+    bool is_union = (d->kind == CM_TYPE_UNION);
+    uint32_t offset = 0, max_size = 0, rec_align = 1;
+    uint32_t n = d->u.record.member_count;
+    for (uint32_t i = 0; i < n; i++) {
+        cm_member *mem = &d->u.record.members[i];
+        cm_fe_type *md = cm_type_canonical(c->types, mem->type);
+        // Flexible array member: contributes element alignment, zero size.
+        bool is_flex = md && md->kind == CM_TYPE_ARRAY && !md->u.array.length;
+        uint32_t msz, mal;
+        if (is_flex) {
+            msz = 0;
+            mal = fe_align_of(c, md->u.array.elem);
+        } else {
+            msz = fe_size_of(c, mem->type);
+            mal = fe_align_of(c, mem->type);
+        }
+        if (mal == 0) mal = 1;
+        if (mal > rec_align) rec_align = mal;
+        if (is_union) {
+            if (msz > max_size) max_size = msz;
+        } else {
+            offset = lower_align_up(offset, mal);
+            offset += msz;
+        }
+    }
+    uint32_t total = is_union ? max_size : offset;
+    total = lower_align_up(total, rec_align);
+    d->align = rec_align;
+    d->size = total;       // set LAST: doubles as the "laid out" guard.
+}
+
 // Falls back to the cached t->size when set. Returns 0 if unknown.
 static uint32_t fe_size_of(cm_lower_ctx *c, cm_fe_type *t) {
     cm_fe_type *d = cm_type_canonical(c->types, t);
@@ -333,6 +394,9 @@ static uint32_t fe_size_of(cm_lower_ctx *c, cm_fe_type *t) {
         return c->target->pointer_size;
     if (d->kind < CM_TYPE__BUILTIN_COUNT && c->target->size_of[d->kind])
         return c->target->size_of[d->kind];
+    if (d->size == CM_SIZE_UNKNOWN &&
+        (d->kind == CM_TYPE_STRUCT || d->kind == CM_TYPE_UNION))
+        lower_layout_record(c, d);
     if (d->size != CM_SIZE_UNKNOWN) return d->size;
     return 0;
 }
@@ -344,6 +408,9 @@ static uint32_t fe_align_of(cm_lower_ctx *c, cm_fe_type *t) {
         return c->target->pointer_align;
     if (d->kind < CM_TYPE__BUILTIN_COUNT && c->target->align_of[d->kind])
         return c->target->align_of[d->kind];
+    if (!d->align && d->size == CM_SIZE_UNKNOWN &&
+        (d->kind == CM_TYPE_STRUCT || d->kind == CM_TYPE_UNION))
+        lower_layout_record(c, d);
     if (d->align) return d->align;
     return 1;
 }
@@ -1554,6 +1621,29 @@ static const cm_value *lower_rvalue(cm_lower_ctx *c, cm_ast_node *e) {
                 ft->u.f.fp == CM_FP_F80 ? CM_APFLOAT_X87_F80  :
                 ft->u.f.fp == CM_FP_F128 ? CM_APFLOAT_BINARY128 :
                                           CM_APFLOAT_BINARY64;
+            // The scanner leaves lit.v.f64 == 0 (value pending decode); decode the
+            // raw spelling here with the softfloat core, mirroring cm_sema_const's
+            // constant-expression path, so any float literal in any expression
+            // context gets its true value (not 0).
+            const cm_literal *lit = &e->u.lit;
+            size_t rlen = 0;
+            const char *raw = lit->raw ? cm_intern_str(c->in, lit->raw, &rlen)
+                                       : nullptr;
+            if (raw && rlen) {
+                size_t scan = rlen;
+                while (scan > 0) {
+                    char ch = raw[scan - 1];
+                    if (ch == 'f' || ch == 'F' || ch == 'l' || ch == 'L' ||
+                        ch == 'd' || ch == 'D') scan--;
+                    else break;
+                }
+                cm_apfloat f; cm_status st;
+                if (lit->flags & CM_LITF_HEX)
+                    st = cm_apfloat_from_hex(raw, scan, fmt, CM_RM_NEAREST_EVEN, &f);
+                else
+                    st = cm_apfloat_from_decimal(raw, scan, fmt, CM_RM_NEAREST_EVEN, &f);
+                if (st == CM_OK) return cm_const_fp(c->module, ft, f);
+            }
             cm_apfloat v = cm_apfloat_from_double(c, e->u.lit.v.f64, fmt);
             return cm_const_fp(c->module, ft, v);
         }

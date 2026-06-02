@@ -154,6 +154,24 @@ static uint32_t enc_csel(uint32_t sf, uint32_t rd, uint32_t rn, uint32_t rm, uin
     return (sf << 31) | 0x1A800000u | (rm << 16) | (cond << 12) | (rn << 5) | rd;
 }
 
+// ---- floating-point instruction-word builders ------------------------------
+// v-register field is the physreg id minus 32 (v0..v31 are ids 32..63).
+static uint32_t freg_n(uint32_t pr) { return pr >= 32 ? pr - 32 : pr; }
+// ftype: 0=single(32-bit), 1=double(64-bit).
+static uint32_t ftype_of(uint8_t size) { return size == 4 ? 0u : 1u; }
+
+// FP data-processing 2-source (FADD/FSUB/FMUL/FDIV): base differs by opcode.
+static uint32_t enc_fp2(uint32_t base, uint32_t ftype, uint32_t rd, uint32_t rn, uint32_t rm) {
+    return base | (ftype << 22) | (rm << 16) | (rn << 5) | rd;
+}
+// FP load/store, unsigned offset (scaled). size: 2=>32-bit(S), 3=>64-bit(D).
+// LDR/STR (SIMD&FP) unsigned offset: 1011 1101 opc... ; opc bit: L (load) sets 0x00400000.
+static uint32_t enc_fldst(uint32_t size, bool load, uint32_t rt, uint32_t rn, int32_t disp) {
+    uint32_t scaled = (uint32_t)disp >> (size == 3 ? 3 : 2);
+    return (size << 30) | 0x3D000000u | (load ? 0x00400000u : 0u)
+         | ((scaled & 0xFFF) << 10) | (rn << 5) | rt;
+}
+
 cm_status cm_arm64_encode_func(const cm_mir_func *cf, const cm_mc_sink *sink,
                                const cm_mc_encode_env *env) {
     if (!cf || !sink || !env) return CM_ERR_INVALID_ARG;
@@ -391,6 +409,104 @@ cm_status cm_arm64_encode_func(const cm_mir_func *cf, const cm_mc_sink *sink,
                     uint32_t w = (size << 30) | 0x39000000u | (opc << 22) |
                                  ((scaled & 0xFFF) << 10) | (rn << 5) | rt;
                     buf_word(&e.buf, w);
+                    break;
+                }
+                // ---- floating-point ----------------------------------------
+                case A64_LDRF: case A64_STRF: {
+                    bool load = in->op == A64_LDRF;
+                    const cm_mop *reg = &in->operands[0];
+                    const cm_mop *mem = &in->operands[1];
+                    uint32_t rt = freg_n(op_reg(f, reg));
+                    uint32_t size = (reg->size && reg->size <= 4) ? 2u : 3u;
+                    uint32_t rn; int32_t disp;
+                    if (mem->kind == CM_MOP_FRAME) {
+                        rn = E_SP; disp = f->slots[mem->u.frame_slot].offset;
+                    } else if (mem->kind == CM_MOP_MEM) {
+                        rn = resolve_reg(f, mem->u.mem.base, mem->u.mem.base_is_preg);
+                        disp = mem->u.mem.disp;
+                    } else { s = CM_ERR_UNSUPPORTED; break; }
+                    buf_word(&e.buf, enc_fldst(size, load, rt, rn, disp));
+                    break;
+                }
+                case A64_FMOV: {
+                    uint32_t ft = ftype_of(in->operands[0].size);
+                    buf_word(&e.buf, 0x1E204000u | (ft << 22)
+                             | (freg_n(op_reg(f, &in->operands[1])) << 5)
+                             | freg_n(op_reg(f, &in->operands[0])));
+                    break;
+                }
+                case A64_FADD: case A64_FSUB: case A64_FMUL: case A64_FDIV: {
+                    uint32_t ft = ftype_of(in->operands[0].size);
+                    uint32_t base = in->op == A64_FADD ? 0x1E202800u
+                                  : in->op == A64_FSUB ? 0x1E203800u
+                                  : in->op == A64_FMUL ? 0x1E200800u : 0x1E201800u;
+                    buf_word(&e.buf, enc_fp2(base, ft,
+                                 freg_n(op_reg(f, &in->operands[0])),
+                                 freg_n(op_reg(f, &in->operands[1])),
+                                 freg_n(op_reg(f, &in->operands[2]))));
+                    break;
+                }
+                case A64_FNEG: {
+                    uint32_t ft = ftype_of(in->operands[0].size);
+                    buf_word(&e.buf, 0x1E214000u | (ft << 22)
+                             | (freg_n(op_reg(f, &in->operands[1])) << 5)
+                             | freg_n(op_reg(f, &in->operands[0])));
+                    break;
+                }
+                case A64_FCMP: {
+                    uint32_t ft = ftype_of(in->operands[0].size);
+                    buf_word(&e.buf, 0x1E202000u | (ft << 22)
+                             | (freg_n(op_reg(f, &in->operands[1])) << 16)
+                             | (freg_n(op_reg(f, &in->operands[0])) << 5));
+                    break;
+                }
+                case A64_SCVTF: case A64_UCVTF: {
+                    // int -> fp. sf from the integer operand size; ftype from fp.
+                    uint32_t isf = (in->operands[1].size && in->operands[1].size <= 4) ? 0u : 1u;
+                    uint32_t ft  = ftype_of(in->operands[0].size);
+                    uint32_t base = in->op == A64_SCVTF ? 0x1E220000u : 0x1E230000u;
+                    buf_word(&e.buf, base | (isf << 31) | (ft << 22)
+                             | (op_reg(f, &in->operands[1]) << 5)
+                             | freg_n(op_reg(f, &in->operands[0])));
+                    break;
+                }
+                case A64_FCVTZS: case A64_FCVTZU: {
+                    // fp -> int (toward zero). sf from int dest; ftype from fp src.
+                    uint32_t isf = (in->operands[0].size && in->operands[0].size <= 4) ? 0u : 1u;
+                    uint32_t ft  = ftype_of(in->operands[1].size);
+                    uint32_t base = in->op == A64_FCVTZS ? 0x1E380000u : 0x1E390000u;
+                    buf_word(&e.buf, base | (isf << 31) | (ft << 22)
+                             | (freg_n(op_reg(f, &in->operands[1])) << 5)
+                             | op_reg(f, &in->operands[0]));
+                    break;
+                }
+                case A64_FCVT: {
+                    // precision convert: dst ftype in [16:15] opc field.
+                    // double<-single: ftype(src)=00, opc=01 -> 0x1E22C000
+                    // single<-double: ftype(src)=01, opc=00 -> 0x1E624000
+                    uint32_t dsz = in->operands[0].size;
+                    uint32_t w = dsz == 8 ? 0x1E22C000u   // fcvt d, s
+                                          : 0x1E624000u;  // fcvt s, d
+                    buf_word(&e.buf, w | (freg_n(op_reg(f, &in->operands[1])) << 5)
+                             | freg_n(op_reg(f, &in->operands[0])));
+                    break;
+                }
+                case A64_FMOV_I2F: {
+                    // fmov Sd/Dd, Wn/Xn (general -> fp). sf from int width; ftype fp.
+                    uint32_t isf = (in->operands[1].size && in->operands[1].size <= 4) ? 0u : 1u;
+                    uint32_t ft  = ftype_of(in->operands[0].size);
+                    buf_word(&e.buf, 0x1E270000u | (isf << 31) | (ft << 22)
+                             | (op_reg(f, &in->operands[1]) << 5)
+                             | freg_n(op_reg(f, &in->operands[0])));
+                    break;
+                }
+                case A64_FMOV_F2I: {
+                    // fmov Wd/Xd, Sn/Dn (fp -> general).
+                    uint32_t isf = (in->operands[0].size && in->operands[0].size <= 4) ? 0u : 1u;
+                    uint32_t ft  = ftype_of(in->operands[1].size);
+                    buf_word(&e.buf, 0x1E260000u | (isf << 31) | (ft << 22)
+                             | (freg_n(op_reg(f, &in->operands[1])) << 5)
+                             | op_reg(f, &in->operands[0]));
                     break;
                 }
                 default:

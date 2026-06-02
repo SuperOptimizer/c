@@ -276,6 +276,14 @@ static void drv_install_predefined(cm_cppdrv *d) {
     drv_define_object(d, "__ORDER_BIG_ENDIAN__", "4321");
     drv_define_object(d, "__BYTE_ORDER__", "1234");
 
+    // The 128-bit integer "builtin typedefs". gcc/clang predefine these as
+    // typedef-names; libc headers (e.g. musl aarch64 <bits/signal.h>'s SIMD
+    // vreg save area) use them directly. We provide them as object-like macros
+    // mapping to the __int128 keyword the parser already understands, which is
+    // the simplest deterministic, arch-independent way to satisfy those headers.
+    drv_define_object(d, "__int128_t", "__int128");
+    drv_define_object(d, "__uint128_t", "unsigned __int128");
+
     drv_define_object(d, "__cm__", "1");
     drv_define_object(d, "__cm_major__", "1");
     drv_define_object(d, "__cm_minor__", "0");

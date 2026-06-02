@@ -68,6 +68,8 @@ cm_token cm_p_peek(cm_parser *p, uint32_t n) {
 
 cm_token cm_p_cur(cm_parser *p) { return cm_p_peek(p, 0); }
 
+uint64_t cm_p_consumed(const cm_parser *p) { return p->consumed; }
+
 bool cm_p_at(cm_parser *p, cm_tokkind k) { return cm_p_cur(p).kind == k; }
 
 cm_token cm_p_advance(cm_parser *p) {
@@ -76,6 +78,7 @@ cm_token cm_p_advance(cm_parser *p) {
     if (t.kind != CM_TOK_EOF) {
         p->ring_head = (p->ring_head + 1) % CM_PARSE_LOOKAHEAD;
         p->ring_fill--;
+        p->consumed++;
     }
     return t;
 }
@@ -176,19 +179,20 @@ cm_status cm_parse_translation_unit(cm_parser *p, cm_ast_node **out_tu) {
     cm_vec_init(&decls, sizeof(cm_ast_node *), p->arena);
 
     while (!cm_p_at(p, CM_TOK_EOF)) {
-        cm_token before = cm_p_cur(p);
+        uint64_t before = p->consumed;
         cm_ast_node *d = cm_parse_declaration(p, /*is_external=*/true);
         if (d != nullptr) {
             CM_VEC_PUSH(&decls, cm_ast_node *, d);
         }
         // Forward-progress guard: only force recovery if the declaration parser
-        // made NO progress (e.g. an unconsumed sentinel), so a well-formed parse
-        // is not eaten. Deterministic and bounded.
-        if (!cm_p_at(p, CM_TOK_EOF) &&
-            cm_loc_eq(cm_p_cur(p).range.begin, before.range.begin)) {
+        // consumed NO tokens (e.g. an unconsumed sentinel), so a well-formed parse
+        // is not eaten. We track progress by the monotone consumed-token count, not
+        // source-location equality: adjacent function-like macro expansions emit
+        // tokens that share the macro's definition locations, so location equality
+        // would spuriously fire here and eat the next declaration. Deterministic.
+        if (!cm_p_at(p, CM_TOK_EOF) && p->consumed == before) {
             cm_p_recover_to_sync(p);
-            if (cm_loc_eq(cm_p_cur(p).range.begin, before.range.begin) &&
-                !cm_p_at(p, CM_TOK_EOF)) {
+            if (p->consumed == before && !cm_p_at(p, CM_TOK_EOF)) {
                 (void)cm_p_advance(p);  // force progress
             }
         }

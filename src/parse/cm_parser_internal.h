@@ -25,6 +25,9 @@ struct cm_parser {
     cm_token             ring[CM_PARSE_LOOKAHEAD];
     uint32_t             ring_head;  // index of the current token (cur)
     uint32_t             ring_fill;  // number of valid tokens from head
+    uint64_t             consumed;   // monotone count of advanced tokens
+                                     // (forward-progress signal; source locations
+                                     // are NOT monotone across macro expansions)
 
     cm_ast_ctx          *ast;        // owns nodes/types/ids
     cm_scope_stack      *scope;      // §6.2 typedef-name table
@@ -53,6 +56,11 @@ struct cm_parser {
 
 // Consume and return the current token, advancing the cursor.
 cm_token cm_p_advance(cm_parser *p);
+
+// Monotone count of tokens consumed so far. A forward-progress signal that, unlike
+// source locations, is strictly increasing across macro expansions (whose tokens
+// share their macro-definition locations).
+[[nodiscard]] uint64_t cm_p_consumed(const cm_parser *p);
 
 // If the current token is `k`, consume it and return true; else false.
 [[nodiscard]] bool cm_p_accept(cm_parser *p, cm_tokkind k);

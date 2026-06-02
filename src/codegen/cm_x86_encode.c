@@ -456,6 +456,126 @@ static cm_status enc_movsd_mem(x86_enc *e, const cm_mir_inst *in, bool store) {
     return CM_OK;
 }
 
+// xmm hardware number (0..15) from a physreg id (16..31) or a resolved vreg.
+static uint32_t xmm_hw(const cm_mir_func *f, const cm_mop *m) {
+    uint32_t p = (m->kind == CM_MOP_PREG) ? m->u.preg : resolve_reg(f, m->u.vreg, false);
+    return p >= 16 ? p - 16 : p;   // post-RA an xmm vreg resolves to 16..31
+}
+
+// SSE reg<-reg: [pfx] [REX] 0F [opc] modrm(3, dst, src). dst is ModRM.reg.
+static void sse_rr(x86_buf *b, uint8_t pfx, uint8_t opc, uint32_t dst, uint32_t src,
+                   bool w) {
+    if (pfx) emit8(b, pfx);
+    uint8_t r = 0x40u | (w ? 8u : 0u) | ((dst >> 3) << 2) | (src >> 3);
+    if (r != 0x40u) emit8(b, r);
+    emit8(b, 0x0F); emit8(b, opc);
+    modrm(b, 3, dst, src);
+}
+
+// SSE reg<->mem: [pfx] [REX] 0F [opc] mem(reg=xreg). mem from a MOP_MEM/FRAME.
+static void sse_mem(x86_enc *e, uint8_t pfx, uint8_t opc, uint32_t xreg,
+                    const cm_mop *mem) {
+    x86_buf *b = &e->buf;
+    if (pfx) emit8(b, pfx);
+    uint32_t base = (mem->kind == CM_MOP_FRAME) ? X64_RBP : mem_base_reg(e->f, &mem->u.mem);
+    uint8_t rexv = 0x40u | ((xreg >> 3) << 2) | (base >> 3);
+    if (rexv != 0x40u) emit8(b, rexv);
+    emit8(b, 0x0F); emit8(b, opc);
+    if (mem->kind == CM_MOP_FRAME)
+        encode_mem_rbp(b, xreg, e->f->slots[mem->u.frame_slot].offset);
+    else
+        encode_mem_base(b, xreg, base, mem->u.mem.disp);
+}
+
+// movss/movsd reg<->mem (vreg-capable). MOVF_LOAD: op0=xmm,op1=mem; STORE rev.
+static cm_status enc_movf_mem(x86_enc *e, const cm_mir_inst *in, bool store) {
+    const cm_mop *xm  = store ? &in->operands[1] : &in->operands[0];
+    const cm_mop *mem = store ? &in->operands[0] : &in->operands[1];
+    uint8_t sz = xm->size ? xm->size : 8;
+    sse_mem(e, sz == 4 ? 0xF3 : 0xF2, store ? 0x11 : 0x10, xmm_hw(e->f, xm), mem);
+    return CM_OK;
+}
+
+// movaps/movapd xmm<-xmm. op0=dst,op1=src.
+static cm_status enc_movf_rr(x86_enc *e, const cm_mir_inst *in) {
+    uint8_t sz = in->operands[0].size ? in->operands[0].size : 8;
+    // movaps = 0F 28 (no pfx); movapd = 66 0F 28
+    sse_rr(&e->buf, sz == 4 ? 0 : 0x66, 0x28,
+           xmm_hw(e->f, &in->operands[0]), xmm_hw(e->f, &in->operands[1]), false);
+    return CM_OK;
+}
+
+// addss/sd subss/sd mulss/sd divss/sd xorps/pd: op0=dst(rm? no, reg), op1=src.
+// SSE arith uses [pfx] 0F [opc] modrm(reg=dst, rm=src).
+static cm_status enc_fbin(x86_enc *e, const cm_mir_inst *in, uint8_t opc, bool packed) {
+    uint8_t sz = in->operands[0].size ? in->operands[0].size : 8;
+    uint8_t pfx = packed ? (sz == 4 ? 0 : 0x66) : (sz == 4 ? 0xF3 : 0xF2);
+    sse_rr(&e->buf, pfx, opc, xmm_hw(e->f, &in->operands[0]),
+           xmm_hw(e->f, &in->operands[1]), false);
+    return CM_OK;
+}
+
+// ucomiss/ucomisd: [66] 0F 2E reg,rm. op0,op1 both uses.
+static cm_status enc_ucomi(x86_enc *e, const cm_mir_inst *in) {
+    uint8_t sz = in->operands[0].size ? in->operands[0].size : 8;
+    sse_rr(&e->buf, sz == 4 ? 0 : 0x66, 0x2E,
+           xmm_hw(e->f, &in->operands[0]), xmm_hw(e->f, &in->operands[1]), false);
+    return CM_OK;
+}
+
+// cvtsi2ss/sd: F3/F2 [REX.W] 0F 2A xmm<-gpr. op0=xmm, op1=gpr (size selects W).
+static cm_status enc_cvtsi2f(x86_enc *e, const cm_mir_inst *in) {
+    uint8_t fsz = in->operands[0].size ? in->operands[0].size : 8;
+    uint8_t isz = in->operands[1].size ? in->operands[1].size : 4;
+    uint32_t x = xmm_hw(e->f, &in->operands[0]);
+    uint32_t g = op_reg(e->f, &in->operands[1]);
+    emit8(&e->buf, fsz == 4 ? 0xF3 : 0xF2);
+    uint8_t rexv = 0x40u | ((isz == 8 ? 8u : 0u)) | ((x >> 3) << 2) | (g >> 3);
+    if (rexv != 0x40u) emit8(&e->buf, rexv);
+    emit8(&e->buf, 0x0F); emit8(&e->buf, 0x2A);
+    modrm(&e->buf, 3, x, g);
+    return CM_OK;
+}
+
+// cvttss2si/cvttsd2si: F3/F2 [REX.W] 0F 2C gpr<-xmm. op0=gpr, op1=xmm.
+static cm_status enc_cvttf2si(x86_enc *e, const cm_mir_inst *in) {
+    uint8_t fsz = in->operands[1].size ? in->operands[1].size : 8;
+    uint8_t dsz = in->operands[0].size ? in->operands[0].size : 4;
+    uint32_t g = op_reg(e->f, &in->operands[0]);
+    uint32_t x = xmm_hw(e->f, &in->operands[1]);
+    emit8(&e->buf, fsz == 4 ? 0xF3 : 0xF2);
+    uint8_t rexv = 0x40u | ((dsz == 8 ? 8u : 0u)) | ((g >> 3) << 2) | (x >> 3);
+    if (rexv != 0x40u) emit8(&e->buf, rexv);
+    emit8(&e->buf, 0x0F); emit8(&e->buf, 0x2C);
+    modrm(&e->buf, 3, g, x);
+    return CM_OK;
+}
+
+// cvtss2sd/cvtsd2ss: F3 (ss2sd) / F2 (sd2ss) 0F 5A xmm<-xmm. op0=dst,op1=src.
+static cm_status enc_cvtf2f(x86_enc *e, const cm_mir_inst *in) {
+    uint8_t dsz = in->operands[0].size ? in->operands[0].size : 8;
+    // dest f64 (8) => from f32 => cvtss2sd (F3); dest f32 (4) => cvtsd2ss (F2)
+    sse_rr(&e->buf, dsz == 8 ? 0xF3 : 0xF2, 0x5A,
+           xmm_hw(e->f, &in->operands[0]), xmm_hw(e->f, &in->operands[1]), false);
+    return CM_OK;
+}
+
+// movd/movq gpr<->xmm. TO_XMM: 66 [REX.W] 0F 6E xmm<-gpr (op0=xmm,op1=gpr).
+// FROM_XMM: 66 [REX.W] 0F 7E xmm->gpr (op0=gpr,op1=xmm); ModRM.reg=xmm always.
+static cm_status enc_movq_xmm(x86_enc *e, const cm_mir_inst *in, bool to_xmm) {
+    const cm_mop *xm = to_xmm ? &in->operands[0] : &in->operands[1];
+    const cm_mop *gp = to_xmm ? &in->operands[1] : &in->operands[0];
+    uint8_t sz = gp->size ? gp->size : 8;
+    uint32_t x = xmm_hw(e->f, xm);
+    uint32_t g = op_reg(e->f, gp);
+    emit8(&e->buf, 0x66);
+    uint8_t rexv = 0x40u | ((sz == 8 ? 8u : 0u)) | ((x >> 3) << 2) | (g >> 3);
+    if (rexv != 0x40u) emit8(&e->buf, rexv);
+    emit8(&e->buf, 0x0F); emit8(&e->buf, to_xmm ? 0x6E : 0x7E);
+    modrm(&e->buf, 3, x, g);   // ModRM.reg = xmm, rm = gpr (both directions)
+    return CM_OK;
+}
+
 static cm_status enc_push_pop(x86_enc *e, uint32_t r, bool push) {
     if (r >= 8) emit8(&e->buf, 0x41);   // REX.B for r8..r15
     emit8(&e->buf, (uint8_t)((push ? 0x50 : 0x58) + (r & 7)));
@@ -572,17 +692,40 @@ cm_status cm_x86_encode_func(const cm_mir_func *cf, const cm_mc_sink *sink,
                 case X86_CALL:   s = enc_call(&e, in); break;
                 case X86_MOVSD_LOAD:  s = enc_movsd_mem(&e, in, false); break;
                 case X86_MOVSD_STORE: s = enc_movsd_mem(&e, in, true);  break;
+                case X86_MOVF_LOAD:   s = enc_movf_mem(&e, in, false); break;
+                case X86_MOVF_STORE:  s = enc_movf_mem(&e, in, true);  break;
+                case X86_MOVF_RR:     s = enc_movf_rr(&e, in); break;
+                case X86_FADD: s = enc_fbin(&e, in, 0x58, false); break;
+                case X86_FSUB: s = enc_fbin(&e, in, 0x5C, false); break;
+                case X86_FMUL: s = enc_fbin(&e, in, 0x59, false); break;
+                case X86_FDIV: s = enc_fbin(&e, in, 0x5E, false); break;
+                case X86_FXOR: s = enc_fbin(&e, in, 0x57, true);  break;
+                case X86_UCOMI:    s = enc_ucomi(&e, in); break;
+                case X86_CVTSI2F:  s = enc_cvtsi2f(&e, in); break;
+                case X86_CVTTF2SI: s = enc_cvttf2si(&e, in); break;
+                case X86_CVTF2F:   s = enc_cvtf2f(&e, in); break;
+                case X86_MOVQ_TO_XMM:   s = enc_movq_xmm(&e, in, true);  break;
+                case X86_MOVQ_FROM_XMM: s = enc_movq_xmm(&e, in, false); break;
                 case X86_JMP:
                 case X86_JCC:    s = enc_branch(&e, in, &brs, &nbr, &brcap); break;
                 case X86_RET:    enc_epilogue(&e); break;
                 case X86_NOP:    emit8(&e.buf, 0x90); break;
                 case CM_MIR_OP_RELOAD: {
-                    cm_mir_inst t = *in;             // operand0=preg dst, operand1=frame
-                    s = enc_mov(&e, &t); break;
+                    // xmm reload uses movss/movsd; integer reload uses mov.
+                    if (in->operands[0].kind == CM_MOP_PREG && in->operands[0].u.preg >= 16) {
+                        uint8_t sz = in->operands[0].size ? in->operands[0].size : 8;
+                        sse_mem(&e, sz == 4 ? 0xF3 : 0xF2, 0x10,
+                                in->operands[0].u.preg - 16, &in->operands[1]);
+                    } else { cm_mir_inst t = *in; s = enc_mov(&e, &t); }
+                    break;
                 }
                 case CM_MIR_OP_SPILL: {
-                    cm_mir_inst t = *in;             // operand0=frame dst, operand1=preg
-                    s = enc_mov(&e, &t); break;
+                    if (in->operands[1].kind == CM_MOP_PREG && in->operands[1].u.preg >= 16) {
+                        uint8_t sz = in->operands[1].size ? in->operands[1].size : 8;
+                        sse_mem(&e, sz == 4 ? 0xF3 : 0xF2, 0x11,
+                                in->operands[1].u.preg - 16, &in->operands[0]);
+                    } else { cm_mir_inst t = *in; s = enc_mov(&e, &t); }
+                    break;
                 }
                 default: s = CM_ERR_UNSUPPORTED; break;
             }

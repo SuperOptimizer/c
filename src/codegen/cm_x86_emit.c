@@ -279,6 +279,91 @@ static void emit_inst(const cm_mir_func *f, cm_bytes *out, const cm_mir_inst *in
             emit_operand(f, out, &in->operands[0]);
             cm_text_putc(out, '\n');
             break;
+        case X86_MOVF_LOAD: case X86_MOVF_STORE: case X86_MOVF_RR: {
+            uint8_t sz = in->operands[0].size ? in->operands[0].size : 8;
+            if (in->op == X86_MOVF_STORE) sz = in->operands[1].size ? in->operands[1].size : 8;
+            const char *mn = in->op == X86_MOVF_RR
+                                 ? (sz == 4 ? "movaps" : "movapd")
+                                 : (sz == 4 ? "movss" : "movsd");
+            cm_text_putc(out, '\t'); cm_text_puts(out, mn); cm_text_putc(out, '\t');
+            emit_operand(f, out, &in->operands[1]);
+            cm_text_puts(out, ", ");
+            emit_operand(f, out, &in->operands[0]);
+            cm_text_putc(out, '\n');
+            break;
+        }
+        case X86_FADD: case X86_FSUB: case X86_FMUL: case X86_FDIV: case X86_FXOR: {
+            uint8_t sz = in->operands[0].size ? in->operands[0].size : 8;
+            const char *base = in->op == X86_FADD ? "add" : in->op == X86_FSUB ? "sub"
+                             : in->op == X86_FMUL ? "mul" : in->op == X86_FDIV ? "div" : "xor";
+            cm_text_putc(out, '\t'); cm_text_puts(out, base);
+            if (in->op == X86_FXOR) cm_text_puts(out, sz == 4 ? "ps" : "pd");
+            else cm_text_puts(out, sz == 4 ? "ss" : "sd");
+            cm_text_putc(out, '\t');
+            emit_operand(f, out, &in->operands[1]);
+            cm_text_puts(out, ", ");
+            emit_operand(f, out, &in->operands[0]);
+            cm_text_putc(out, '\n');
+            break;
+        }
+        case X86_UCOMI: {
+            uint8_t sz = in->operands[0].size ? in->operands[0].size : 8;
+            cm_text_putc(out, '\t');
+            cm_text_puts(out, sz == 4 ? "ucomiss" : "ucomisd");
+            cm_text_putc(out, '\t');
+            emit_operand(f, out, &in->operands[1]);
+            cm_text_puts(out, ", ");
+            emit_operand(f, out, &in->operands[0]);
+            cm_text_putc(out, '\n');
+            break;
+        }
+        case X86_CVTSI2F: {
+            uint8_t fsz = in->operands[0].size ? in->operands[0].size : 8;
+            uint8_t isz = in->operands[1].size ? in->operands[1].size : 4;
+            cm_text_putc(out, '\t');
+            cm_text_puts(out, fsz == 4 ? "cvtsi2ss" : "cvtsi2sd");
+            cm_text_puts(out, isz == 8 ? "q\t" : "l\t");
+            emit_operand(f, out, &in->operands[1]);
+            cm_text_puts(out, ", ");
+            emit_operand(f, out, &in->operands[0]);
+            cm_text_putc(out, '\n');
+            break;
+        }
+        case X86_CVTTF2SI: {
+            uint8_t fsz = in->operands[1].size ? in->operands[1].size : 8;
+            cm_text_putc(out, '\t');
+            cm_text_puts(out, fsz == 4 ? "cvttss2si" : "cvttsd2si");
+            cm_text_putc(out, '\t');
+            emit_operand(f, out, &in->operands[1]);
+            cm_text_puts(out, ", ");
+            emit_operand(f, out, &in->operands[0]);
+            cm_text_putc(out, '\n');
+            break;
+        }
+        case X86_CVTF2F: {
+            uint8_t dsz = in->operands[0].size ? in->operands[0].size : 8;
+            cm_text_putc(out, '\t');
+            cm_text_puts(out, dsz == 4 ? "cvtsd2ss" : "cvtss2sd");
+            cm_text_putc(out, '\t');
+            emit_operand(f, out, &in->operands[1]);
+            cm_text_puts(out, ", ");
+            emit_operand(f, out, &in->operands[0]);
+            cm_text_putc(out, '\n');
+            break;
+        }
+        case X86_MOVQ_TO_XMM: case X86_MOVQ_FROM_XMM: {
+            uint8_t sz = in->op == X86_MOVQ_TO_XMM
+                ? (in->operands[1].size ? in->operands[1].size : 8)
+                : (in->operands[0].size ? in->operands[0].size : 8);
+            cm_text_putc(out, '\t');
+            cm_text_puts(out, sz == 4 ? "movd" : "movq");
+            cm_text_putc(out, '\t');
+            emit_operand(f, out, &in->operands[1]);
+            cm_text_puts(out, ", ");
+            emit_operand(f, out, &in->operands[0]);
+            cm_text_putc(out, '\n');
+            break;
+        }
         case X86_JMP:
             cm_text_puts(out, "\tjmp\t");
             emit_operand(f, out, &in->operands[0]);
@@ -298,8 +383,10 @@ static void emit_inst(const cm_mir_func *f, cm_bytes *out, const cm_mir_inst *in
         case CM_MIR_OP_RELOAD: {
             // operand[0]=preg(def), operand[1]=frame
             uint8_t sz = in->operands[0].size ? in->operands[0].size : 8;
+            bool xmm = in->operands[0].kind == CM_MOP_PREG && in->operands[0].u.preg >= 16;
             cm_text_putc(out, '\t');
-            cm_text_puts(out, "mov"); cm_text_puts(out, size_suffix(sz));
+            if (xmm) cm_text_puts(out, sz == 4 ? "movss" : "movsd");
+            else { cm_text_puts(out, "mov"); cm_text_puts(out, size_suffix(sz)); }
             cm_text_putc(out, '\t');
             emit_operand(f, out, &in->operands[1]);
             cm_text_puts(out, ", ");
@@ -311,8 +398,10 @@ static void emit_inst(const cm_mir_func *f, cm_bytes *out, const cm_mir_inst *in
         case CM_MIR_OP_SPILL: {
             // operand[0]=frame(def), operand[1]=preg
             uint8_t sz = in->operands[1].size ? in->operands[1].size : 8;
+            bool xmm = in->operands[1].kind == CM_MOP_PREG && in->operands[1].u.preg >= 16;
             cm_text_putc(out, '\t');
-            cm_text_puts(out, "mov"); cm_text_puts(out, size_suffix(sz));
+            if (xmm) cm_text_puts(out, sz == 4 ? "movss" : "movsd");
+            else { cm_text_puts(out, "mov"); cm_text_puts(out, size_suffix(sz)); }
             cm_text_putc(out, '\t');
             emit_operand(f, out, &in->operands[1]);
             cm_text_puts(out, ", ");

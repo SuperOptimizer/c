@@ -51,6 +51,13 @@ static void emit_reg(cm_bytes *o, uint32_t preg, uint8_t size) {
     cm_text_u64(o, preg);
 }
 
+// FP/SIMD register name: physreg id 32+n -> v-reg n; size 4 => s<n>, else d<n>.
+static void emit_freg(cm_bytes *o, uint32_t preg, uint8_t size) {
+    uint32_t n = preg >= 32 ? preg - 32 : preg;
+    cm_text_putc(o, (size == 4) ? 's' : 'd');
+    cm_text_u64(o, n);
+}
+
 static const char *cc_name(cm_arm64_cc cc) {
     switch (cc) {
         case A64CC_EQ: return "eq"; case A64CC_NE: return "ne";
@@ -277,6 +284,67 @@ static void emit_inst(cm_bytes *o, const cm_mir_func *mf, const cm_mir_inst *in,
             cm_text_puts(o, "ldp\tx29, x30, [sp], #");
             cm_text_i64(o, fs);
             cm_text_puts(o, "\n\tret");
+            break;
+
+        // ---- floating-point ------------------------------------------------
+        case A64_FMOV:
+            cm_text_puts(o, "fmov\t");
+            emit_freg(o, ops[0].u.preg, ops[0].size); cm_text_puts(o, ", ");
+            emit_freg(o, ops[1].u.preg, ops[1].size);
+            break;
+        case A64_LDRF:
+            cm_text_puts(o, "ldr\t");
+            emit_freg(o, ops[0].u.preg, ops[0].size); cm_text_puts(o, ", ");
+            if (ops[1].kind == CM_MOP_FRAME) emit_frame_addr(o, mf, ops[1].u.frame_slot);
+            else emit_mem(o, &ops[1].u.mem);
+            break;
+        case A64_STRF:
+            cm_text_puts(o, "str\t");
+            emit_freg(o, ops[0].u.preg, ops[0].size); cm_text_puts(o, ", ");
+            if (ops[1].kind == CM_MOP_FRAME) emit_frame_addr(o, mf, ops[1].u.frame_slot);
+            else emit_mem(o, &ops[1].u.mem);
+            break;
+        case A64_FADD: case A64_FSUB: case A64_FMUL: case A64_FDIV:
+            cm_text_puts(o, in->op == A64_FADD ? "fadd\t" : in->op == A64_FSUB ? "fsub\t"
+                          : in->op == A64_FMUL ? "fmul\t" : "fdiv\t");
+            emit_freg(o, ops[0].u.preg, ops[0].size); cm_text_puts(o, ", ");
+            emit_freg(o, ops[1].u.preg, ops[1].size); cm_text_puts(o, ", ");
+            emit_freg(o, ops[2].u.preg, ops[2].size);
+            break;
+        case A64_FNEG:
+            cm_text_puts(o, "fneg\t");
+            emit_freg(o, ops[0].u.preg, ops[0].size); cm_text_puts(o, ", ");
+            emit_freg(o, ops[1].u.preg, ops[1].size);
+            break;
+        case A64_FCMP:
+            cm_text_puts(o, "fcmp\t");
+            emit_freg(o, ops[0].u.preg, ops[0].size); cm_text_puts(o, ", ");
+            emit_freg(o, ops[1].u.preg, ops[1].size);
+            break;
+        case A64_SCVTF: case A64_UCVTF:
+            cm_text_puts(o, in->op == A64_SCVTF ? "scvtf\t" : "ucvtf\t");
+            emit_freg(o, ops[0].u.preg, ops[0].size); cm_text_puts(o, ", ");
+            emit_reg(o, ops[1].u.preg, ops[1].size);
+            break;
+        case A64_FCVTZS: case A64_FCVTZU:
+            cm_text_puts(o, in->op == A64_FCVTZS ? "fcvtzs\t" : "fcvtzu\t");
+            emit_reg(o, ops[0].u.preg, ops[0].size); cm_text_puts(o, ", ");
+            emit_freg(o, ops[1].u.preg, ops[1].size);
+            break;
+        case A64_FCVT:
+            cm_text_puts(o, "fcvt\t");
+            emit_freg(o, ops[0].u.preg, ops[0].size); cm_text_puts(o, ", ");
+            emit_freg(o, ops[1].u.preg, ops[1].size);
+            break;
+        case A64_FMOV_I2F:
+            cm_text_puts(o, "fmov\t");
+            emit_freg(o, ops[0].u.preg, ops[0].size); cm_text_puts(o, ", ");
+            emit_reg(o, ops[1].u.preg, ops[1].size == 4 ? 4 : 8);
+            break;
+        case A64_FMOV_F2I:
+            cm_text_puts(o, "fmov\t");
+            emit_reg(o, ops[0].u.preg, ops[0].size == 4 ? 4 : 8); cm_text_puts(o, ", ");
+            emit_freg(o, ops[1].u.preg, ops[1].size);
             break;
 
         case A64_INVALID:

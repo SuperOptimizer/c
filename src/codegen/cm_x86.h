@@ -43,6 +43,20 @@ typedef enum cm_x86_op : uint16_t {
     // no XMM class. operand[0]=dst, operand[1]=src (MIR convention).
     X86_MOVSD_LOAD,  // movsd  mem/frame -> xmm   (operand0=preg xmm, operand1=mem/frame)
     X86_MOVSD_STORE, // movsd  xmm -> mem/frame   (operand0=mem/frame, operand1=preg xmm)
+    // ---- scalar floating-point (SSE/SSE2) -----------------------------------
+    // These operate on XMM-class vregs/pregs. The size field on the operands
+    // selects single (4) vs double (8) precision -> movss/movsd, addss/addsd...
+    X86_MOVF_LOAD,   // movss/movsd  mem -> xmm   (operand0=xmm def, operand1=mem)
+    X86_MOVF_STORE,  // movss/movsd  xmm -> mem   (operand0=mem,     operand1=xmm use)
+    X86_MOVF_RR,     // movaps/movapd reg<-reg copy between xmm (is_move)
+    X86_FADD, X86_FSUB, X86_FMUL, X86_FDIV,   // addss/sd ...; op0=def+use, op1=use
+    X86_FXOR,        // xorps/xorpd  (sign-flip / zero of xmm)
+    X86_UCOMI,       // ucomiss/ucomisd  op0=use, op1=use  (sets EFLAGS)
+    X86_CVTSI2F,     // cvtsi2ss/sd   gpr -> xmm   (op0=xmm def, op1=gpr use; size=fp sz)
+    X86_CVTTF2SI,    // cvttss/sd2si  xmm -> gpr   (op0=gpr def, op1=xmm use)
+    X86_CVTF2F,      // cvtss2sd / cvtsd2ss  (op0=xmm def, op1=xmm use; sizes differ)
+    X86_MOVQ_TO_XMM, // movq/movd gpr -> xmm  (op0=xmm def, op1=gpr use)
+    X86_MOVQ_FROM_XMM,// movq/movd xmm -> gpr (op0=gpr def, op1=xmm use)
     X86__COUNT,
 } cm_x86_op;
 

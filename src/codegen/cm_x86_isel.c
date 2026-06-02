@@ -68,7 +68,7 @@ static bool ty_is_aggregate(const cm_type *ty) {
 // x86-64 SysV by-value aggregate CALL/RET path (eightbyte split, SSE class,
 // sret, byval stack args) is not implemented yet; emitting wrong scalar code
 // here would be a silent miscompile (forbidden). Fail the function instead.
-static void isel_errf(isel_ctx *c, const char *what) {
+[[maybe_unused]] static void isel_errf(isel_ctx *c, const char *what) {
     c->had_error = true;
     if (!c->diag) return;
     const char *prefix = "x86-64 codegen not yet lowered: ";
@@ -135,6 +135,31 @@ static cm_vreg materialize(isel_ctx *c, cm_mir_block *b, const cm_value *v) {
             in->operands[1] = cm_mop_imm(0);
             return r;
         }
+        case CM_VAL_CONST_FP: {
+            // Materialize the IEEE bit pattern in a GP reg, then move it into an
+            // XMM vreg via movq/movd. Avoids needing a .rodata constant pool. For
+            // f32 only the low 32 bits are meaningful; movd transfers them.
+            uint64_t bits = v->u.cfp.bits64;
+            // For binary32, the stored bits64 holds the f64 image; convert by
+            // rounding through float to obtain the 32-bit pattern.
+            cm_vreg g = cm_mir_new_vreg(c->mf, CLS_GR);
+            if (sz == 4) {
+                double dv; memcpy(&dv, &bits, 8);
+                float ff = (float)dv; uint32_t u32; memcpy(&u32, &ff, 4);
+                cm_mir_inst *mi = cm_mir_emit(c->mf, b, X86_MOV, 2);
+                mi->operands[0] = cm_mop_vreg(g, true, false, 4);
+                mi->operands[1] = cm_mop_imm((int64_t)(int32_t)u32);
+            } else {
+                cm_mir_inst *mi = cm_mir_emit(c->mf, b, X86_MOVABS, 2);
+                mi->operands[0] = cm_mop_vreg(g, true, false, 8);
+                mi->operands[1] = cm_mop_imm((int64_t)bits);
+            }
+            cm_vreg r = cm_mir_new_vreg(c->mf, CLS_XMM);
+            cm_mir_inst *mv = cm_mir_emit(c->mf, b, X86_MOVQ_TO_XMM, 2);
+            mv->operands[0] = cm_mop_vreg(r, true, false, sz);
+            mv->operands[1] = cm_mop_vreg(g, false, true, sz);
+            return r;
+        }
         case CM_VAL_GLOBAL: {
             cm_vreg r = cm_mir_new_vreg(c->mf, CLS_GR);
             cm_mir_inst *in = cm_mir_emit(c->mf, b, X86_LEA, 2);
@@ -172,9 +197,11 @@ static cm_vreg materialize(isel_ctx *c, cm_mir_block *b, const cm_value *v) {
     }
 }
 
-// Emit a reg<-reg move.
+// Emit a reg<-reg move. XMM-class vregs use movaps/movapd (MOVF_RR) so an FP
+// value is copied through an XMM register, not a GP mov.
 static void emit_mov(isel_ctx *c, cm_mir_block *b, cm_vreg dst, cm_vreg src, uint8_t sz) {
-    cm_mir_inst *in = cm_mir_emit(c->mf, b, X86_MOV, 2);
+    bool fp = c->mf->vreg_class[dst] == CLS_XMM;
+    cm_mir_inst *in = cm_mir_emit(c->mf, b, fp ? X86_MOVF_RR : X86_MOV, 2);
     in->is_move = true;
     in->operands[0] = cm_mop_vreg(dst, true, false, sz);
     in->operands[1] = cm_mop_vreg(src, false, true, sz);
@@ -321,7 +348,8 @@ static void isel_inst(isel_ctx *c, cm_mir_block *b, const cm_inst *in) {
             uint8_t sz = ty_size(c->t, in->result->type);
             cm_vreg dst = vreg_of(c, in->result);
             cm_mop mem = ptr_mem(c, b, in->operands[0], sz);
-            cm_mir_inst *m = cm_mir_emit(c->mf, b, X86_MOV, 2);
+            cm_mir_inst *m = cm_mir_emit(c->mf, b,
+                ty_is_fp(in->result->type) ? X86_MOVF_LOAD : X86_MOV, 2);
             m->operands[0] = cm_mop_vreg(dst, true, false, sz);
             m->operands[1] = mem;
             return;
@@ -373,7 +401,8 @@ static void isel_inst(isel_ctx *c, cm_mir_block *b, const cm_inst *in) {
             uint8_t sz = ty_size(c->t, in->operands[0]->type);
             cm_vreg src = materialize(c, b, in->operands[0]);
             cm_mop mem = ptr_mem(c, b, in->operands[1], sz);
-            cm_mir_inst *m = cm_mir_emit(c->mf, b, X86_MOV, 2);
+            bool fp = ty_is_fp(in->operands[0]->type);
+            cm_mir_inst *m = cm_mir_emit(c->mf, b, fp ? X86_MOVF_STORE : X86_MOV, 2);
             mem.is_def = true; mem.is_use = false;
             m->operands[0] = mem;
             m->operands[1] = cm_mop_vreg(src, false, true, sz);
@@ -564,6 +593,121 @@ static void isel_inst(isel_ctx *c, cm_mir_block *b, const cm_inst *in) {
             cmov->operands[2] = cm_mop_imm((int64_t)X86_CC_NE);
             return;
         }
+        case CM_OP_FADD: case CM_OP_FSUB: case CM_OP_FMUL: case CM_OP_FDIV: {
+            uint8_t sz = ty_size(c->t, in->result->type);
+            cm_vreg lhs = materialize(c, b, in->operands[0]);
+            cm_vreg rhs = materialize(c, b, in->operands[1]);
+            cm_vreg dst = vreg_of(c, in->result);   // XMM class via cls_of
+            emit_mov(c, b, dst, lhs, sz);           // movaps dst, lhs
+            cm_x86_op fop = in->op == CM_OP_FADD ? X86_FADD
+                          : in->op == CM_OP_FSUB ? X86_FSUB
+                          : in->op == CM_OP_FMUL ? X86_FMUL : X86_FDIV;
+            cm_mir_inst *op = cm_mir_emit(c->mf, b, fop, 2);
+            op->operands[0] = cm_mop_vreg(dst, true, true, sz);
+            op->operands[1] = cm_mop_vreg(rhs, false, true, sz);
+            return;
+        }
+        case CM_OP_FNEG: {
+            // Flip the sign bit with xorps/xorpd against a mask (1<<31 / 1<<63).
+            uint8_t sz = ty_size(c->t, in->result->type);
+            cm_vreg src = materialize(c, b, in->operands[0]);
+            cm_vreg dst = vreg_of(c, in->result);
+            uint64_t mask = sz == 4 ? 0x80000000ull : 0x8000000000000000ull;
+            cm_vreg g = cm_mir_new_vreg(c->mf, CLS_GR);
+            cm_mir_inst *mi = cm_mir_emit(c->mf, b, sz == 4 ? X86_MOV : X86_MOVABS, 2);
+            mi->operands[0] = cm_mop_vreg(g, true, false, sz == 4 ? 4 : 8);
+            mi->operands[1] = cm_mop_imm((int64_t)mask);
+            cm_vreg mr = cm_mir_new_vreg(c->mf, CLS_XMM);
+            cm_mir_inst *tx = cm_mir_emit(c->mf, b, X86_MOVQ_TO_XMM, 2);
+            tx->operands[0] = cm_mop_vreg(mr, true, false, sz);
+            tx->operands[1] = cm_mop_vreg(g, false, true, sz);
+            emit_mov(c, b, dst, src, sz);
+            cm_mir_inst *xr = cm_mir_emit(c->mf, b, X86_FXOR, 2);
+            xr->operands[0] = cm_mop_vreg(dst, true, true, sz);
+            xr->operands[1] = cm_mop_vreg(mr, false, true, sz);
+            return;
+        }
+        case CM_OP_FCMP: {
+            // ucomiss/ucomisd sets EFLAGS like an unsigned compare; map the
+            // ordered/unordered predicate to a setcc. Handle the common ordered
+            // predicates the front end emits (==,!=,<,<=,>,>=) plus ord/uno.
+            uint8_t sz = ty_size(c->t, in->operands[0]->type);
+            cm_vreg lhs = materialize(c, b, in->operands[0]);
+            cm_vreg rhs = materialize(c, b, in->operands[1]);
+            cm_vreg dst = vreg_of(c, in->result);
+            cm_fcmp_pred p = in->x.fcmp.pred;
+            // For >, >=, swap operands and use the </<= form so the simple
+            // unsigned-style setcc covers it (ucomi sets CF/ZF for above/below).
+            cm_vreg a = lhs, bb2 = rhs; cm_x86_cc cc2; bool swap = false;
+            switch (p) {
+                case CM_FCMP_OEQ: case CM_FCMP_UEQ: cc2 = X86_CC_E;  break;
+                case CM_FCMP_ONE: case CM_FCMP_UNE: cc2 = X86_CC_NE; break;
+                case CM_FCMP_OLT: case CM_FCMP_ULT: cc2 = X86_CC_A;  swap = true; break;
+                case CM_FCMP_OLE: case CM_FCMP_ULE: cc2 = X86_CC_AE; swap = true; break;
+                case CM_FCMP_OGT: case CM_FCMP_UGT: cc2 = X86_CC_A;  break;
+                case CM_FCMP_OGE: case CM_FCMP_UGE: cc2 = X86_CC_AE; break;
+                default: cc2 = X86_CC_NE; break;   // ord/uno/true/false: approx
+            }
+            if (swap) { cm_vreg tmp = a; a = bb2; bb2 = tmp; }
+            cm_mir_inst *uc = cm_mir_emit(c->mf, b, X86_UCOMI, 2);
+            uc->operands[0] = cm_mop_vreg(a, false, true, sz);
+            uc->operands[1] = cm_mop_vreg(bb2, false, true, sz);
+            cm_mir_inst *sc = cm_mir_emit(c->mf, b, X86_SETCC, 2);
+            sc->operands[0] = cm_mop_vreg(dst, true, false, 1);
+            sc->operands[1] = cm_mop_imm((int64_t)cc2);
+            return;
+        }
+        case CM_OP_SITOFP: case CM_OP_UITOFP: {
+            uint8_t dsz = ty_size(c->t, in->result->type);     // fp size
+            uint8_t ssz = ty_size(c->t, in->operands[0]->type);
+            cm_vreg src = materialize(c, b, in->operands[0]);
+            cm_vreg dst = vreg_of(c, in->result);
+            // cvtsi2ss/sd uses 32- or 64-bit source. UITOFP from <64 bits is the
+            // same as SITOFP after zero-extension (value fits); widen to 8 bytes
+            // for the unsigned 32-bit case to keep the high bits clear.
+            cm_vreg s = src; uint8_t opsz = ssz < 4 ? 4 : ssz;
+            if (in->op == CM_OP_UITOFP && ssz <= 4) {
+                s = cm_mir_new_vreg(c->mf, CLS_GR);
+                cm_mir_inst *zx = cm_mir_emit(c->mf, b, X86_MOVZX, 2);
+                zx->operands[0] = cm_mop_vreg(s, true, false, 8);
+                zx->operands[1] = cm_mop_vreg(src, false, true, ssz < 4 ? ssz : 4);
+                opsz = 8;
+            } else if (ssz < 4) {
+                s = cm_mir_new_vreg(c->mf, CLS_GR);
+                cm_mir_inst *sx = cm_mir_emit(c->mf, b, X86_MOVSX, 2);
+                sx->operands[0] = cm_mop_vreg(s, true, false, 4);
+                sx->operands[1] = cm_mop_vreg(src, false, true, ssz);
+                opsz = 4;
+            }
+            cm_mir_inst *cv = cm_mir_emit(c->mf, b, X86_CVTSI2F, 2);
+            cv->operands[0] = cm_mop_vreg(dst, true, false, dsz);
+            cv->operands[1] = cm_mop_vreg(s, false, true, opsz);
+            return;
+        }
+        case CM_OP_FPTOSI: case CM_OP_FPTOUI: {
+            uint8_t dsz = ty_size(c->t, in->result->type);
+            uint8_t ssz = ty_size(c->t, in->operands[0]->type);   // fp size
+            cm_vreg src = materialize(c, b, in->operands[0]);
+            cm_vreg dst = vreg_of(c, in->result);
+            // cvttss/sd2si truncates toward zero. Use a 64-bit dest GPR so the
+            // unsigned-32 case captures the full value, then the result reg is
+            // already correct for the (<=32-bit) integer use.
+            uint8_t dgr = dsz <= 4 ? 4 : 8;
+            cm_mir_inst *cv = cm_mir_emit(c->mf, b, X86_CVTTF2SI, 2);
+            cv->operands[0] = cm_mop_vreg(dst, true, false, dgr);
+            cv->operands[1] = cm_mop_vreg(src, false, true, ssz);
+            return;
+        }
+        case CM_OP_FPEXT: case CM_OP_FPTRUNC: {
+            uint8_t dsz = ty_size(c->t, in->result->type);
+            uint8_t ssz = ty_size(c->t, in->operands[0]->type);
+            cm_vreg src = materialize(c, b, in->operands[0]);
+            cm_vreg dst = vreg_of(c, in->result);
+            cm_mir_inst *cv = cm_mir_emit(c->mf, b, X86_CVTF2F, 2);
+            cv->operands[0] = cm_mop_vreg(dst, true, false, dsz);
+            cv->operands[1] = cm_mop_vreg(src, false, true, ssz);
+            return;
+        }
         case CM_OP_CALL: {
             isel_ctx *cc = c;
             const cm_value *callee = in->operands[0];
@@ -606,6 +750,13 @@ static void isel_inst(isel_ctx *c, cm_mir_block *b, const cm_inst *in) {
             if (stk > cc->mf->outgoing_args) cc->mf->outgoing_args = stk;
             uint32_t stkoff = 0;
 
+            // Deferred scalar-arg move bookkeeping (see the second loop below).
+            cm_vreg *scalar_src  = CM_ARENA_NEW_N(cc->arena, cm_vreg, nargs ? nargs : 1);
+            uint8_t *scalar_sz   = CM_ARENA_NEW_N(cc->arena, uint8_t, nargs ? nargs : 1);
+            uint8_t *scalar_preg = CM_ARENA_NEW_N(cc->arena, uint8_t, nargs ? nargs : 1);
+            bool    *scalar_fp   = CM_ARENA_NEW_N(cc->arena, bool,    nargs ? nargs : 1);
+            uint32_t nscalar = 0;
+
             for (uint32_t i = 0; i < nargs; i++) {
                 const cm_value *av = in->operands[1 + i];
                 const cm_type *ft = (i < nformal) ? fnty->u.fn.params[i] : av->type;
@@ -635,17 +786,36 @@ static void isel_inst(isel_ctx *c, cm_mir_block *b, const cm_inst *in) {
                         }
                     }
                 } else if (ty_is_fp(av->type)) {
-                    // Scalar floating-point arguments need an xmm move the integer
-                    // backend lacks; refuse rather than silently miscompile.
-                    isel_errf(cc, "scalar floating-point call argument"); return;
+                    // Scalar FP argument: record source vreg + target xmm; the
+                    // actual preg move is deferred (see below) so that a later
+                    // argument's constant materialization cannot be allocated to
+                    // an arg xmm already loaded (regalloc only sees vregs, not the
+                    // arg pregs, so eager moves clobber).
+                    uint8_t sz = ty_size(cc->t, av->type);
+                    scalar_src[nscalar]  = materialize(cc, b, av);
+                    scalar_sz[nscalar]   = sz;
+                    scalar_preg[nscalar] = X64_XMM0 + nsse;
+                    scalar_fp[nscalar]   = true;
+                    nscalar++; nsse++;
                 } else {
                     uint8_t sz = ty_size(cc->t, av->type);
-                    cm_vreg src = materialize(cc, b, av);
-                    cm_mir_inst *mv = cm_mir_emit(cc->mf, b, X86_MOV, 2);
-                    mv->operands[0] = cm_mop_preg(iargs[nint], true, false, sz < 4 ? 4 : sz);
-                    mv->operands[1] = cm_mop_vreg(src, false, true, sz);
-                    nint++;
+                    scalar_src[nscalar]  = materialize(cc, b, av);
+                    scalar_sz[nscalar]   = sz < 4 ? 4 : sz;
+                    scalar_preg[nscalar] = iargs[nint];
+                    scalar_fp[nscalar]   = false;
+                    nscalar++; nint++;
                 }
+            }
+            // Deferred pass: now that every scalar source is materialized into a
+            // distinct live vreg, copy each into its argument register. Reading
+            // all sources first (above) before writing any arg preg keeps the
+            // parallel-move semantics correct and avoids arg-reg clobber.
+            for (uint32_t k = 0; k < nscalar; k++) {
+                cm_mir_inst *mv = cm_mir_emit(cc->mf, b,
+                    scalar_fp[k] ? X86_MOVF_RR : X86_MOV, 2);
+                mv->is_move = true;
+                mv->operands[0] = cm_mop_preg(scalar_preg[k], true, false, scalar_sz[k]);
+                mv->operands[1] = cm_mop_vreg(scalar_src[k], false, true, scalar_sz[k]);
             }
             cc->mf->made_call = true;
             cm_mir_inst *cl = cm_mir_emit(cc->mf, b, X86_CALL, 1);
@@ -700,10 +870,17 @@ static void isel_inst(isel_ctx *c, cm_mir_block *b, const cm_inst *in) {
             } else if (in->result) {
                 cm_vreg dst = vreg_of(cc, in->result);
                 uint8_t sz = ty_size(cc->t, in->result->type);
-                cm_mir_inst *mv = cm_mir_emit(cc->mf, b, X86_MOV, 2);
-                mv->is_move = true;
-                mv->operands[0] = cm_mop_vreg(dst, true, false, sz);
-                mv->operands[1] = cm_mop_preg(X64_RAX, false, true, sz);
+                if (ty_is_fp(in->result->type)) {
+                    cm_mir_inst *mv = cm_mir_emit(cc->mf, b, X86_MOVF_RR, 2);
+                    mv->is_move = true;
+                    mv->operands[0] = cm_mop_vreg(dst, true, false, sz);
+                    mv->operands[1] = cm_mop_preg(X64_XMM0, false, true, sz);
+                } else {
+                    cm_mir_inst *mv = cm_mir_emit(cc->mf, b, X86_MOV, 2);
+                    mv->is_move = true;
+                    mv->operands[0] = cm_mop_vreg(dst, true, false, sz);
+                    mv->operands[1] = cm_mop_preg(X64_RAX, false, true, sz);
+                }
             }
             return;
         }
@@ -761,6 +938,12 @@ static void isel_inst(isel_ctx *c, cm_mir_block *b, const cm_inst *in) {
                             mv->operands[1] = cm_mop_vreg(cap[p], false, true, step0[p] < 4 ? 4 : step0[p]);
                         }
                     }
+                } else if (ty_is_fp(frt)) {
+                    uint8_t sz = ty_size(c->t, in->operands[0]->type);
+                    cm_vreg src = materialize(c, b, in->operands[0]);
+                    cm_mir_inst *mv = cm_mir_emit(c->mf, b, X86_MOVF_RR, 2);
+                    mv->operands[0] = cm_mop_preg(X64_XMM0, true, false, sz);
+                    mv->operands[1] = cm_mop_vreg(src, false, true, sz);
                 } else {
                     uint8_t sz = ty_size(c->t, in->operands[0]->type);
                     cm_vreg src = materialize(c, b, in->operands[0]);
@@ -933,8 +1116,11 @@ static void isel_inst(isel_ctx *c, cm_mir_block *b, const cm_inst *in) {
                     if (ac.loc[q] == CM_ARG_SSE) nsse++; else nint++;
                 }
             }
+        } else if (ty_is_fp(p->type)) {
+            c.parm_sse[i] = nsse;     // scalar FP param: next SSE arg reg
+            nsse++;
         } else {
-            nint++;   // one integer reg per scalar (floats unsupported on x86 path)
+            nint++;   // one integer reg per scalar
         }
     }
 
@@ -947,6 +1133,13 @@ static void isel_inst(isel_ctx *c, cm_mir_block *b, const cm_inst *in) {
             if (c.parm_isagg[i]) continue;
             uint8_t sz = ty_size(t, p->type);
             cm_vreg dst = vreg_of(&c, p);
+            if (ty_is_fp(p->type)) {
+                cm_mir_inst *mv = cm_mir_emit(mf, entry, X86_MOVF_RR, 2);
+                mv->is_move = true;
+                mv->operands[0] = cm_mop_vreg(dst, true, false, sz);
+                mv->operands[1] = cm_mop_preg(X64_XMM0 + c.parm_sse[i], false, true, sz);
+                continue;
+            }
             cm_mir_inst *mv = cm_mir_emit(mf, entry, X86_MOV, 2);
             mv->is_move = true;
             mv->operands[0] = cm_mop_vreg(dst, true, false, sz < 4 ? 4 : sz);

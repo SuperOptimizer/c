@@ -75,6 +75,23 @@ typedef enum cm_arm64_op : uint16_t {
     A64_BLR,        // blr reg
     A64_RET,        // ret (x30)
 
+    // ---- scalar floating-point (FP/SIMD, AAPCS) ----------------------------
+    // Operate on FPR-class (v) registers. Operand size selects single (4 -> s)
+    // vs double (8 -> d) precision.
+    A64_FMOV,       // fmov dst, src   reg<-reg (v<-v)        (size selects s/d)
+    A64_LDRF,       // ldr  v, [base,#disp]   (size selects s/d FP load)
+    A64_STRF,       // str  v, [base,#disp]   (size selects s/d FP store)
+    A64_FADD, A64_FSUB, A64_FMUL, A64_FDIV,   // dst, a, b   (3 reg operands)
+    A64_FNEG,       // fneg dst, src
+    A64_FCMP,       // fcmp a, b  (sets NZCV)
+    A64_SCVTF,      // scvtf v, x   integer -> fp   (op1 size = int width)
+    A64_UCVTF,      // ucvtf v, x   unsigned int -> fp
+    A64_FCVTZS,     // fcvtzs x, v  fp -> signed int (truncate)
+    A64_FCVTZU,     // fcvtzu x, v  fp -> unsigned int (truncate)
+    A64_FCVT,       // fcvt  dst, src   precision convert (s<->d via sizes)
+    A64_FMOV_F2I,   // fmov x, d / w, s   bit-copy FP -> GPR (constant materialize)
+    A64_FMOV_I2F,   // fmov d, x / s, w   bit-copy GPR -> FP
+
     // structural pseudos (consumed by PEI/emitter; emit raw)
     A64_PROLOGUE,   // placeholder, replaced by PEI
     A64_EPILOGUE,   // placeholder, replaced by PEI

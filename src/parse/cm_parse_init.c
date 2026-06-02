@@ -114,15 +114,17 @@ cm_ast_node *cm_parse_initializer(cm_parser *p) {
     cm_vec_init(&elems, sizeof(cm_ast_node *), p->arena);
 
     while (!cm_p_at(p, CM_TOK_RBRACE) && !cm_p_at(p, CM_TOK_EOF)) {
-        cm_token before = cm_p_cur(p);
+        uint64_t before = cm_p_consumed(p);
 
         cm_ast_node *e = parse_init_element(p);
         CM_VEC_PUSH(&elems, cm_ast_node *, e);
 
         if (!cm_p_accept(p, CM_TOK_COMMA)) break;  // no comma => list ends
 
-        // Guard against a non-consuming element (recovery) spinning forever.
-        if (cm_loc_eq(cm_p_cur(p).range.begin, before.range.begin) &&
+        // Guard against a non-consuming element (recovery) spinning forever. Use
+        // the monotone consumed-token count, not source-location equality (macro
+        // expansion tokens share definition locations).
+        if (cm_p_consumed(p) == before &&
             !cm_p_at(p, CM_TOK_RBRACE) && !cm_p_at(p, CM_TOK_EOF)) {
             (void)cm_p_advance(p);
         }
