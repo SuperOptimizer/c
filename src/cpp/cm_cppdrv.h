@@ -43,6 +43,9 @@ typedef struct {
     size_t      size;
     uint32_t    loc_base;
     uint32_t    inc_level;
+    size_t      found_slot;   // search-path slot this file was resolved from
+                              // (SIZE_MAX for the primary input / cur-dir hit),
+                              // used to resume #include_next after it.
     bool        is_system;
 } cm_cppdrv_file;
 

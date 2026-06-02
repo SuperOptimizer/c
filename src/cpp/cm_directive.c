@@ -614,10 +614,33 @@ static cm_status cm__do_include(cm_directive_proc *dp, const cm_pptok *line,
 
     if (!dp->includes) return CM_OK;   // no search path configured (standalone)
 
+    // For the quote-form "current directory" search (docs/04 §4.8), ask the host
+    // reader for the directory of the file issuing this directive. #include_next
+    // skips the current-directory step entirely.
+    const char *cur_dir = nullptr; size_t cur_dir_len = 0;
+    if (!is_next && !angled && dp->hooks.cur_dir) {
+        cm_strview cd = dp->hooks.cur_dir(dp->hooks.ctx, at);
+        cur_dir = cd.ptr; cur_dir_len = cd.len;
+    }
+
+    // #include_next must resume the search strictly AFTER the slot the current
+    // file was found in (docs/04 §4.8); ask the host reader for that slot. A
+    // plain #include searches the whole list (SIZE_MAX). When the slot is
+    // unknown (primary input / cur-dir hit), #include_next falls back to a full
+    // search from slot 0.
+    size_t next_after = SIZE_MAX;
+    if (is_next) {
+        size_t cur_slot = SIZE_MAX;
+        if (dp->hooks.cur_found_slot) {
+            cur_slot = dp->hooks.cur_found_slot(dp->hooks.ctx, at);
+        }
+        next_after = (cur_slot == SIZE_MAX) ? 0 : cur_slot;
+    }
+
     cm_resolved_header hdr;
     cm_status rs = cm_include_resolve(dp->includes, name, name_len, angled,
-                                      nullptr, 0,
-                                      is_next ? 0 : SIZE_MAX, &hdr);
+                                      cur_dir, cur_dir_len,
+                                      next_after, &hdr);
     if (rs != CM_OK) {
         cm_diag_builder b = cm_diag_engine_begin(
             dp->dg, CM_SEV_FATAL, CM_DIAG_DIR_INCLUDE_NOT_FOUND, CM_WGROUP_NONE,

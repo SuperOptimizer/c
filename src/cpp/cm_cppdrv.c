@@ -56,7 +56,8 @@ static cm_strid drv_dirname(cm_cppdrv *d, const char *path, size_t len) {
 // ---------------------------------------------------------------------------
 static uint32_t drv_register_file(cm_cppdrv *d, const char *name,
                                   const char *data, size_t size,
-                                  uint32_t inc_level, bool is_system) {
+                                  uint32_t inc_level, bool is_system,
+                                  size_t found_slot) {
     cm_cppdrv_file f = {
         .name = drv_intern_cstr(d, name),
         .dir  = drv_dirname(d, name, strlen(name)),
@@ -64,6 +65,7 @@ static uint32_t drv_register_file(cm_cppdrv *d, const char *name,
         .size = size,
         .loc_base = d->next_loc_base,
         .inc_level = inc_level,
+        .found_slot = found_slot,
         .is_system = is_system,
     };
     d->next_loc_base += (uint32_t)size + 1u;
@@ -213,7 +215,8 @@ static void drv_define_object(cm_cppdrv *d, const char *name, const char *body) 
     size_t blen = strlen(body);
     char *buf = CM_ARENA_NEW_N(d->arena, char, blen + 1);
     memcpy(buf, body, blen + 1);
-    uint32_t fid = drv_register_file(d, "<built-in>", buf, blen, 0, false);
+    uint32_t fid = drv_register_file(d, "<built-in>", buf, blen, 0, false,
+                                     SIZE_MAX);
     cm_cppdrv_file *f = &CM_VEC_AT(&d->files, cm_cppdrv_file, fid);
 
     cm_lexer *lx = nullptr;
@@ -361,6 +364,28 @@ static cm_status reader_on_include(void *ctx, const cm_resolved_header *hdr,
     return CM_OK;
 }
 
+// Directory of the file containing `at` (for the quote-form #include current-
+// directory search, docs/04 §4.8). Empty view when unknown.
+static cm_strview reader_cur_dir(void *ctx, cm_loc at) {
+    cm_reader *r = ctx;
+    cm_cppdrv *d = r->d;
+    const cm_cppdrv_file *f = drv_file_of_loc(d, at);
+    if (!f) return CM_SV("");
+    size_t len = 0;
+    const char *s = cm_intern_str(d->in, f->dir, &len);
+    return (cm_strview){ .ptr = s, .len = len };
+}
+
+// Search-path slot the file containing `at` was resolved from, so an
+// #include_next in it resumes after that slot (docs/04 §4.8). SIZE_MAX when
+// unknown (primary input / cur-dir hit).
+static size_t reader_cur_found_slot(void *ctx, cm_loc at) {
+    cm_reader *r = ctx;
+    cm_cppdrv *d = r->d;
+    const cm_cppdrv_file *f = drv_file_of_loc(d, at);
+    return f ? f->found_slot : SIZE_MAX;
+}
+
 static bool reader_push_file(cm_reader *r, const cm_resolved_header *hdr,
                              cm_loc at) {
     cm_cppdrv *d = r->d;
@@ -393,7 +418,8 @@ static bool reader_push_file(cm_reader *r, const cm_resolved_header *hdr,
     char *namebuf = CM_ARENA_NEW_N(d->arena, char, plen + 1);
     memcpy(namebuf, path, plen + 1);
     uint32_t fid = drv_register_file(d, namebuf, (const char *)sp.data, sp.len,
-                                     parent_level + 1, hdr->is_system);
+                                     parent_level + 1, hdr->is_system,
+                                     hdr->found_slot);
     cm_cppdrv_file *f = &CM_VEC_AT(&d->files, cm_cppdrv_file, fid);
 
     cm_lexer *lx = nullptr;
@@ -439,7 +465,8 @@ static void reader_lex_buffer(cm_cppdrv *d, const char *buf, size_t len,
                               cm_vec *out_toks) {
     char *copy = CM_ARENA_NEW_N(d->arena, char, len + 1);
     memcpy(copy, buf, len); copy[len] = '\0';
-    uint32_t fid = drv_register_file(d, "<_Pragma>", copy, len, 0, false);
+    uint32_t fid = drv_register_file(d, "<_Pragma>", copy, len, 0, false,
+                                     SIZE_MAX);
     cm_cppdrv_file *f = &CM_VEC_AT(&d->files, cm_cppdrv_file, fid);
     cm_lexer *lx = nullptr;
     if (cm_lex_create(&lx, d->arena, &d->lo, d->in, d->dg, copy, len,
@@ -775,7 +802,9 @@ cm_status cm_cppdrv_run(cm_cppdrv *d, const char *input_path) {
         .arena = d->arena, .lo = &d->lo, .in = d->in, .dg = d->dg,
         .macros = d->me, .includes = d->sp,
         .hooks = { .on_include = reader_on_include,
-                   .on_pragma  = reader_on_pragma, .ctx = &reader },
+                   .on_pragma  = reader_on_pragma,
+                   .cur_dir    = reader_cur_dir,
+                   .cur_found_slot = reader_cur_found_slot, .ctx = &reader },
         .max_cond_depth = 0,
     };
     if (cm_directive_proc_create(&d->dp, &dcfg) != CM_OK) {
@@ -787,7 +816,7 @@ cm_status cm_cppdrv_run(cm_cppdrv *d, const char *input_path) {
         return CM_ERR_IO;
     }
     uint32_t mfid = drv_register_file(d, input_path, (const char *)main_sp.data,
-                                      main_sp.len, 0, false);
+                                      main_sp.len, 0, false, SIZE_MAX);
     cm_cppdrv_file *mf = &CM_VEC_AT(&d->files, cm_cppdrv_file, mfid);
     cm_lexer *mlx = nullptr;
     if (cm_lex_create(&mlx, d->arena, &d->lo, d->in, d->dg,

@@ -83,6 +83,16 @@ typedef struct {
     // the newline). The dispatcher has already handled the pragmas it owns
     // (once / push_macro / pop_macro); this fires for the rest (GCC/STDC/unknown).
     cm_status (*on_pragma)(void *ctx, const cm_pptok *toks, size_t n, cm_loc at);
+    // Directory of the file containing `at` (the file issuing the directive), for
+    // the quote-form #include "current directory" search (docs/04 §4.8). Returns
+    // an empty view when unknown (file scope / built-in). Optional; null disables
+    // the current-file-directory search step.
+    cm_strview (*cur_dir)(void *ctx, cm_loc at);
+    // Search-path slot the file containing `at` was resolved from, so that an
+    // #include_next in that file resumes strictly AFTER it (docs/04 §4.8).
+    // Returns SIZE_MAX when unknown (the primary input or a cur-dir hit), in
+    // which case #include_next searches the whole list. Optional.
+    size_t (*cur_found_slot)(void *ctx, cm_loc at);
     void *ctx;
 } cm_directive_hooks;
 
