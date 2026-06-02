@@ -203,8 +203,10 @@ cm_status cm_emit_lower_module(cm_arena *arena, const cm_target_desc *t,
             if (al > data_align) data_align = al;
             ys.section = 1; ys.value = data_len;
 
-            // Raw byte blob (string-literal data): copy verbatim, then append.
+            // Raw byte blob (string-literal data / serialized aggregate): copy
+            // verbatim, then append.
             if (g->init_bytes) {
+                uint64_t g_start = data_len;   // .data offset of this global
                 for (uint64_t bi = 0; bi < sz; bi++) {
                     if (data_len == data_cap) {
                         size_t nc = data_cap ? data_cap * 2 : 64;
@@ -213,6 +215,30 @@ cm_status cm_emit_lower_module(cm_arena *arena, const cm_target_desc *t,
                         data = nb; data_cap = nc;
                     }
                     data[data_len++] = bi < g->init_len ? g->init_bytes[bi] : 0;
+                }
+                // Data relocations (pointer-to-string members of an aggregate):
+                // patch the pointer slot with the target global's address.
+                for (uint32_t ri = 0; ri < g->n_init_relocs; ri++) {
+                    const cm_global_reloc *gr = &g->init_relocs[ri];
+                    uint32_t tsym = sym_find(&ctx, gr->target_name);
+                    if (tsym == CM_EMIT_UNDEF_SECTION) {
+                        cm_emit_symbol ts; memset(&ts, 0, sizeof ts);
+                        ts.name = cm_arena_strdup(arena, gr->target_name);
+                        ts.section = CM_EMIT_UNDEF_SECTION;
+                        ts.bind = CM_EMIT_BIND_LOCAL;
+                        ts.is_defined = false;
+                        tsym = sym_add(&ctx, &ts);
+                    }
+                    if (ctx.nreloc == ctx.relcap) {
+                        size_t nc = ctx.relcap ? ctx.relcap * 2 : 8;
+                        cm_emit_reloc *nr = cm_arena_alloc(arena, nc * sizeof *nr,
+                                                           alignof(cm_emit_reloc));
+                        if (ctx.nreloc) memcpy(nr, ctx.relocs, ctx.nreloc * sizeof *nr);
+                        ctx.relocs = nr; ctx.relcap = nc;
+                    }
+                    ctx.relocs[ctx.nreloc++] = (cm_emit_reloc){
+                        .section = 1, .offset = g_start + gr->offset,
+                        .sym = tsym, .kind = CM_REL_ABS64, .addend = gr->addend };
                 }
                 uint32_t ex2 = sym_find(&ctx, g->name);
                 if (ex2 != CM_EMIT_UNDEF_SECTION) ctx.syms[ex2] = ys;

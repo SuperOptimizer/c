@@ -782,7 +782,15 @@ static bool type_size_align(cm_sema *s, cm_type *t, uint32_t *out_size,
         case CM_TYPE_ARRAY: {
             // Unsized ([]) arrays have no size; flexible array members are
             // handled by the caller. Fold the length and multiply by elem size.
-            if (!d->u.array.length) return false;
+            if (!d->u.array.length) {
+                // Even with no length, lay out the ELEMENT type now: an unsized
+                // array's bound is deduced from its initializer (cm_sema_init),
+                // and that deduction needs the element's size — which for an
+                // anonymous-struct element is only known once it is laid out.
+                uint32_t esz0, eal0;
+                (void)type_size_align(s, d->u.array.elem, &esz0, &eal0);
+                return false;
+            }
             cm_apint v;
             if (!sema_eval_iconst(s, d->u.array.length, &v)) return false;
             if (!cm_apint_fits_u64(v)) return false;

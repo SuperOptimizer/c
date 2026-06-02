@@ -2827,9 +2827,12 @@ static bool fold_int_const(cm_ast_node *e, uint64_t *out) {
 static const cm_value *fold_global_scalar(cm_lower_ctx *c, cm_ast_node *e,
                                           const cm_type *obj) {
     if (!e) return nullptr;
-    // Integer/bool scalar object: evaluate the (possibly negated) constant.
+    // Integer/bool/enum scalar object: evaluate the (possibly negated) constant.
+    // lower_eval_iconst handles enum constants and folded arithmetic; fall back
+    // to the lighter literal folder.
     if (obj->kind == CM_TY_INT) {
-        uint64_t v;
+        int64_t sv; uint64_t v;
+        if (lower_eval_iconst(c, e, &sv)) return cm_const_int_u64(c->module, obj, (uint64_t)sv);
         if (fold_int_const(e, &v)) return cm_const_int_u64(c->module, obj, v);
         return nullptr;
     }
@@ -2863,6 +2866,155 @@ static const cm_value *fold_global_scalar(cm_lower_ctx *c, cm_ast_node *e,
         default:
             return nullptr;
     }
+}
+
+// Write the little-endian bytes of a folded scalar constant initializer `e`
+// (frontend type `fe`, byte size `esz`) into buf[off..off+esz). Returns false if
+// the initializer is not a pure-data constant we can serialize here — notably a
+// pointer to another object/string (which would need a relocation, not bytes).
+// Accumulator for the relocations of one aggregate global's byte blob.
+typedef struct {
+    cm_global_reloc *relocs;
+    uint32_t         n, cap;
+} reloc_acc;
+
+static void reloc_acc_add(cm_lower_ctx *c, reloc_acc *ra, uint64_t off,
+                          const char *target, int64_t addend) {
+    if (ra->n == ra->cap) {
+        uint32_t nc = ra->cap ? ra->cap * 2u : 4u;
+        cm_global_reloc *nr = cm_arena_alloc(c->arena, (size_t)nc * sizeof *nr,
+                                             alignof(cm_global_reloc));
+        if (ra->n) memcpy(nr, ra->relocs, (size_t)ra->n * sizeof *nr);
+        ra->relocs = nr; ra->cap = nc;
+    }
+    ra->relocs[ra->n++] = (cm_global_reloc){ .offset = off, .target_name = target,
+                                             .addend = addend };
+}
+
+static bool serialize_scalar(cm_lower_ctx *c, cm_ast_node *e, cm_fe_type *fe,
+                             uint8_t *buf, uint32_t off, uint32_t esz,
+                             reloc_acc *ra) {
+    cm_fe_type *d = cm_type_canonical(c->types, fe);
+    if (!d) return false;
+    // Integers / enums / bool / char. Use the full integer-constant evaluator
+    // (handles enum constants, sizeof, nested arithmetic), falling back to the
+    // lighter literal folder.
+    if (cm_type_is_integer(d) || d->kind == CM_TYPE_ENUM ||
+        d->kind == CM_TYPE_BOOL) {
+        int64_t sv; uint64_t v;
+        // An enum-constant element of a static initializer may be an untyped
+        // DECLREF (sema folds aggregate inits without typing each leaf); resolve
+        // it against the target's enum type directly.
+        cm_ast_node *p = e;
+        while (p && (p->kind == CM_AST_IMPLICIT_CONV || p->kind == CM_AST_CAST ||
+                     (p->kind == CM_AST_INIT_LIST && p->kid_count == 1)))
+            p = p->kids[p->kid_count - 1];
+        if (d->kind == CM_TYPE_ENUM && p && p->kind == CM_AST_DECLREF &&
+            lower_eval_enum_const(c, d, p->u.declref.name, &sv))
+            v = (uint64_t)sv;
+        else if (lower_eval_iconst(c, e, &sv)) v = (uint64_t)sv;
+        else if (!fold_int_const(e, &v)) return false;
+        for (uint32_t i = 0; i < esz && i < 8; i++)
+            buf[off + i] = (uint8_t)(v >> (i * 8));
+        return true;
+    }
+    // Floating point.
+    if (d->kind == CM_TYPE_FLOAT || d->kind == CM_TYPE_DOUBLE) {
+        cm_ast_node *p = e;
+        while (p && (p->kind == CM_AST_IMPLICIT_CONV || p->kind == CM_AST_CAST ||
+                     (p->kind == CM_AST_INIT_LIST && p->kid_count == 1)))
+            p = p->kids[p->kid_count - 1];
+        if (!p || p->kind != CM_AST_FLOAT_LIT) return false;
+        if (esz == 4) {
+            float f = (float)p->u.lit.v.f64; uint32_t fb; memcpy(&fb, &f, 4);
+            for (int i = 0; i < 4; i++) buf[off + i] = (uint8_t)(fb >> (i * 8));
+        } else {
+            double dv = p->u.lit.v.f64; uint64_t b; memcpy(&b, &dv, 8);
+            for (uint32_t i = 0; i < esz && i < 8; i++)
+                buf[off + i] = (uint8_t)(b >> (i * 8));
+        }
+        return true;
+    }
+    // Pointers. A null constant is zero bytes. A pointer to a string literal
+    // becomes a data relocation against an interned string global (the slot
+    // holds its address). Other pointer initializers are not yet supported.
+    if (d->kind == CM_TYPE_POINTER || d->kind == CM_TYPE_NULLPTR_T) {
+        uint64_t v;
+        if (fold_int_const(e, &v) && v == 0) return true;   // null -> zero
+        cm_ast_node *p = e;
+        while (p && (p->kind == CM_AST_IMPLICIT_CONV || p->kind == CM_AST_CAST ||
+                     (p->kind == CM_AST_INIT_LIST && p->kid_count == 1)))
+            p = p->kids[p->kid_count - 1];
+        if (p && p->kind == CM_AST_STRING_LIT && ra) {
+            const uint8_t *bytes = (const uint8_t *)p->u.lit.units;
+            uint64_t len = (uint64_t)p->u.lit.unit_count *
+                           (p->u.lit.unit_size ? p->u.lit.unit_size : 1u);
+            if (!bytes || len == 0) return false;
+            const cm_value *sg = lower_string_global(c, bytes, len);
+            if (!sg || sg->kind != CM_VAL_GLOBAL) return false;
+            reloc_acc_add(c, ra, off, sg->u.global->name, 0);
+            return true;   // the pointer slot's bytes stay zero; reloc fills it
+        }
+        return false;
+    }
+    return false;
+}
+
+// Recursively serialize a constant aggregate (or scalar) initializer `init` for
+// frontend type `fe` into buf[off..). Returns false for any component that is
+// not pure serializable data (e.g. a pointer-to-string member needing a
+// relocation), so the caller can fall back to a clean diagnostic. The whole
+// buffer is pre-zeroed, so omitted/short initializers stay zero.
+static bool serialize_global_init(cm_lower_ctx *c, cm_ast_node *init,
+                                  cm_fe_type *fe, uint8_t *buf, uint32_t off,
+                                  reloc_acc *ra) {
+    cm_fe_type *d = cm_type_canonical(c->types, fe);
+    if (!d) return false;
+    bool agg = d->kind == CM_TYPE_STRUCT || d->kind == CM_TYPE_UNION ||
+               d->kind == CM_TYPE_ARRAY;
+    if (!agg) {
+        uint32_t esz = fe_size_of(c, d);
+        if (esz == 0) return false;
+        return serialize_scalar(c, init, d, buf, off, esz, ra);
+    }
+    // A string literal initializing a char array: copy its code units directly.
+    if (d->kind == CM_TYPE_ARRAY && init && init->kind == CM_AST_STRING_LIT) {
+        const uint8_t *bytes = (const uint8_t *)init->u.lit.units;
+        uint64_t len = (uint64_t)init->u.lit.unit_count *
+                       (init->u.lit.unit_size ? init->u.lit.unit_size : 1u);
+        uint32_t cap = fe_size_of(c, d);
+        for (uint64_t i = 0; i < len && i < cap; i++) buf[off + i] = bytes[i];
+        return true;
+    }
+    // Aggregate target must have a brace initializer here.
+    if (!init || init->kind != CM_AST_INIT_LIST) return false;
+
+    if (d->kind == CM_TYPE_ARRAY) {
+        cm_fe_type *et = d->u.array.elem;
+        uint32_t esz = fe_size_of(c, et);
+        if (esz == 0) return false;
+        for (uint32_t i = 0; i < init->kid_count; i++) {
+            cm_ast_node *el = init->kids[i];
+            if (!el || el->kind == CM_AST_DESIGNATED_INIT) return false; // not yet
+            if (!serialize_global_init(c, el, et, buf, off + i * esz, ra))
+                return false;
+        }
+        return true;
+    }
+    // STRUCT/UNION: positional members (no designators in this slice).
+    uint32_t pos = 0;
+    for (uint32_t i = 0; i < init->kid_count; i++) {
+        cm_ast_node *el = init->kids[i];
+        if (!el || el->kind == CM_AST_DESIGNATED_INIT) return false;     // not yet
+        if (pos >= d->u.record.member_count) break;
+        cm_member *m = &d->u.record.members[pos];
+        uint32_t moff = (m->offset != CM_SIZE_UNKNOWN) ? m->offset : 0u;
+        if (!serialize_global_init(c, el, m->type, buf, off + moff, ra))
+            return false;
+        pos++;
+        if (d->kind == CM_TYPE_UNION) break;
+    }
+    return true;
 }
 
 // Emit a file-scope variable declaration as a module global. EXTERN declarations
@@ -2903,8 +3055,32 @@ static void lower_global_var(cm_lower_ctx *c, cm_ast_node *vd) {
     }
     g->is_declaration = false;
     if (init) {
-        const cm_value *cv = fold_global_scalar(c, init, obj);
-        if (cv) g->init = cv;   // else: zero/BSS storage (deterministic)
+        bool is_agg = obj->kind == CM_TY_STRUCT || obj->kind == CM_TY_ARRAY;
+        if (is_agg) {
+            // Aggregate global: serialize the constant initializer into a raw
+            // byte blob. A zero-only init (`= {0}` / `= {}`) is left as BSS.
+            uint32_t sz = fe_size_of(c, fe);
+            if (sz == 0) { lower_errf(c, vd, "aggregate global (unsized)"); return; }
+            uint8_t *buf = cm_arena_alloc(c->arena, sz, 16);
+            memset(buf, 0, sz);
+            reloc_acc ra = { 0 };
+            if (init->kind == CM_AST_INIT_LIST && init->kid_count == 0) {
+                // empty braces -> all zero -> BSS (leave g->init null)
+            } else if (serialize_global_init(c, init, fe, buf, 0, &ra)) {
+                g->init_bytes   = buf;
+                g->init_len     = sz;
+                g->init_relocs  = ra.relocs;
+                g->n_init_relocs = ra.n;
+            } else {
+                // Contains a relocation-needing or unsupported component (e.g. a
+                // pointer-to-string member): refuse rather than silently zero.
+                lower_errf(c, vd, "aggregate (struct/union) type");
+                return;
+            }
+        } else {
+            const cm_value *cv = fold_global_scalar(c, init, obj);
+            if (cv) g->init = cv;   // else: zero/BSS storage (deterministic)
+        }
     }
 }
 

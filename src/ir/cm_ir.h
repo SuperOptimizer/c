@@ -394,8 +394,18 @@ struct cm_global {
     const uint8_t  *init_bytes;     // nullable raw initializer bytes (string lit data)
     uint64_t        init_len;       // length of init_bytes (when non-null)
     bool           is_declaration;  // true: external decl only (no storage here)
+    // Data relocations for an aggregate `init_bytes` blob: at byte `offset` the
+    // (pointer-sized) slot holds the address of global `target_name` + `addend`.
+    // Used for pointer-to-string-literal members of a static aggregate.
+    struct cm_global_reloc {
+        uint64_t    offset;
+        const char *target_name;
+        int64_t     addend;
+    }              *init_relocs;
+    uint32_t        n_init_relocs;
     cm_global     *next;
 };
+typedef struct cm_global_reloc cm_global_reloc;
 
 // ===========================================================================
 // §3 / §13 — module
