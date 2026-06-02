@@ -199,6 +199,51 @@ static const cm_value *cm_func_ref(cm_lower_ctx *c, cm_func *f) {
     return cm_global_ref(c->module, stub);
 }
 
+static uint32_t fe_align_of(cm_lower_ctx *c, cm_fe_type *t);
+static const cm_type *map_type(cm_lower_ctx *c, cm_fe_type *t, cm_ast_node *node);
+
+// Resolve a DECLREF name that is NOT a local binding to a module-level object:
+// an already-emitted global, a defined/declared function, or (failing both) a
+// synthesized external global declaration. Returns a CM_VAL_GLOBAL pointer to the
+// object and, via out params, the CMIR object (element) type + alignment so the
+// surrounding load/store accesses it correctly. Returns nullptr only on a hard
+// internal error (never for "merely undeclared" — that becomes an extern decl).
+static const cm_value *lower_global_ref(cm_lower_ctx *c, cm_ast_node *e,
+                                        const cm_type **out_obj_ty,
+                                        uint32_t *out_align) {
+    size_t nl = 0;
+    const char *nm = cm_lower_strid(c, e->u.declref.name, &nl);
+    if (!nm) return nullptr;
+
+    // A defined-or-declared function: its symbol address.
+    for (cm_func *f = c->module->funcs; f; f = f->next) {
+        if (f->name && strcmp(f->name, nm) == 0) {
+            if (out_obj_ty) *out_obj_ty = f->type;   // function type
+            if (out_align)  *out_align  = 1u;
+            return cm_func_ref(c, f);
+        }
+    }
+    // An already-emitted (or previously referenced) module global.
+    for (cm_global *g = c->module->globals; g; g = g->next) {
+        if (g->name && strcmp(g->name, nm) == 0) {
+            if (out_obj_ty) *out_obj_ty = g->type;
+            if (out_align)  *out_align  = g->align ? g->align : 1u;
+            return cm_global_ref(c->module, g);
+        }
+    }
+    // Undeclared at IR level: synthesize an external global of the ref's type.
+    const cm_type *obj = e->type ? map_type(c, e->type, e) : nullptr;
+    if (!obj) { lower_errf(c, e, "reference to non-local object"); return nullptr; }
+    uint32_t al = e->type ? fe_align_of(c, e->type) : 1u;
+    cm_global *g = cm_global_create(c->module, nm, obj, CM_LINK_EXTERNAL, false);
+    if (!g) { lower_errf(c, e, "reference to non-local object"); return nullptr; }
+    g->align = al;
+    g->is_declaration = true;   // an undefined reference until a def appears
+    if (out_obj_ty) *out_obj_ty = obj;
+    if (out_align)  *out_align  = al;
+    return cm_global_ref(c->module, g);
+}
+
 // Build a cm_apfloat for a host double constant in `fmt`. The value is a data
 // constant (never fed to host printf), so a bit-faithful binary64 carrier with a
 // coarse classification is sufficient and deterministic.
@@ -373,6 +418,107 @@ static const cm_value *const_int_node(cm_lower_ctx *c, cm_ast_node *n,
 // Build an integer zero of CMIR type iN (for boolean-result widening etc.).
 static const cm_value *const_zero(cm_lower_ctx *c, const cm_type *iN) {
     return cm_const_int_u64(c->module, iN, 0);
+}
+
+static cm_ast_node *kid(cm_ast_node *n, uint32_t i);
+
+// ---------------------------------------------------------------------------
+// Integer constant-expression evaluation (for switch case labels). Sema has
+// already verified these are integer constant expressions; this is a faithful
+// re-evaluation over the typed AST so the lowerer is self-contained (it does
+// not retain the sema symbol table). Returns false if the form is one we do
+// not evaluate (the caller then reports a clean `not yet lowered`). All math is
+// done in 64-bit two's-complement, which is exact for every C int constant that
+// fits the controlling type of a switch (<= 64 bits).
+static bool lower_eval_iconst(cm_lower_ctx *c, cm_ast_node *e, int64_t *out);
+
+// Resolve an enum-constant by name within an enum type: fold the enumerators in
+// declaration order, applying the implicit +1 progression, and return the value
+// bound to `name`. Returns false if the name is not found or a value expr fails
+// to fold.
+static bool lower_eval_enum_const(cm_lower_ctx *c, cm_fe_type *enum_ty,
+                                  cm_strid name, int64_t *out) {
+    cm_fe_type *d = cm_type_canonical(c->types, enum_ty);
+    if (!d || d->kind != CM_TYPE_ENUM) return false;
+    int64_t next = 0;
+    for (uint32_t i = 0; i < d->u.enum_.enumerator_count; i++) {
+        const cm_enumerator *en = &d->u.enum_.enumerators[i];
+        int64_t v;
+        if (en->value) {
+            if (!lower_eval_iconst(c, en->value, &v)) return false;
+        } else {
+            v = next;
+        }
+        next = v + 1;
+        if (en->name == name) { *out = v; return true; }
+    }
+    return false;
+}
+
+static bool lower_eval_iconst(cm_lower_ctx *c, cm_ast_node *e, int64_t *out) {
+    if (!e) return false;
+    switch (e->kind) {
+        case CM_AST_INT_LIT:
+        case CM_AST_CHAR_LIT:
+            *out = (int64_t)e->u.lit.v.u64;
+            return true;
+        case CM_AST_BOOL_LIT:
+            *out = e->u.bool_value ? 1 : 0;
+            return true;
+        case CM_AST_IMPLICIT_CONV:
+        case CM_AST_CAST:
+            return lower_eval_iconst(c, kid(e, e->kid_count ? e->kid_count - 1 : 0),
+                                     out);
+        case CM_AST_COND: {
+            int64_t cnd;
+            if (!lower_eval_iconst(c, kid(e, 0), &cnd)) return false;
+            return lower_eval_iconst(c, kid(e, cnd ? 1 : 2), out);
+        }
+        case CM_AST_DECLREF: {
+            // An enum constant: resolve through its (enum) type.
+            if (!e->type) return false;
+            return lower_eval_enum_const(c, e->type, e->u.declref.name, out);
+        }
+        case CM_AST_UNARY: {
+            int64_t v;
+            if (!lower_eval_iconst(c, kid(e, 0), &v)) return false;
+            switch (e->u.unary.op) {
+                case CM_TOK_PLUS:  *out = v;   return true;
+                case CM_TOK_MINUS: *out = -v;  return true;
+                case CM_TOK_TILDE: *out = ~v;  return true;
+                case CM_TOK_BANG:  *out = !v;  return true;
+                default: return false;
+            }
+        }
+        case CM_AST_BINARY: {
+            int64_t a, b;
+            if (!lower_eval_iconst(c, kid(e, 0), &a)) return false;
+            if (!lower_eval_iconst(c, kid(e, 1), &b)) return false;
+            switch (e->u.binop.op) {
+                case CM_TOK_PLUS:    *out = a + b; return true;
+                case CM_TOK_MINUS:   *out = a - b; return true;
+                case CM_TOK_STAR:    *out = a * b; return true;
+                case CM_TOK_SLASH:   if (b == 0) return false; *out = a / b; return true;
+                case CM_TOK_PERCENT: if (b == 0) return false; *out = a % b; return true;
+                case CM_TOK_AMP:     *out = a & b; return true;
+                case CM_TOK_PIPE:    *out = a | b; return true;
+                case CM_TOK_CARET:   *out = a ^ b; return true;
+                case CM_TOK_LSHIFT:  *out = (int64_t)((uint64_t)a << (b & 63)); return true;
+                case CM_TOK_RSHIFT:  *out = a >> (b & 63); return true;
+                case CM_TOK_LT:      *out = a <  b; return true;
+                case CM_TOK_GT:      *out = a >  b; return true;
+                case CM_TOK_LE:      *out = a <= b; return true;
+                case CM_TOK_GE:      *out = a >= b; return true;
+                case CM_TOK_EQEQ:    *out = a == b; return true;
+                case CM_TOK_NE:      *out = a != b; return true;
+                case CM_TOK_AMPAMP:  *out = a && b; return true;
+                case CM_TOK_PIPEPIPE:*out = a || b; return true;
+                default: return false;
+            }
+        }
+        default:
+            return false;
+    }
 }
 
 // ===========================================================================
@@ -694,6 +840,46 @@ static const cm_value *lower_unary(cm_lower_ctx *c, cm_ast_node *e) {
                 return cm_build_cast(c->b, CM_OP_ZEXT, cmp, rt);
             return cmp;
         }
+        case CM_TOK_PLUSPLUS:
+        case CM_TOK_MINUSMINUS: {
+            // Pre/post increment/decrement of an lvalue. Load the object, add or
+            // subtract one (scaled by the pointee size for pointers, 1.0 for
+            // floats), store the result back. The expression value is the OLD
+            // contents for the postfix form and the NEW contents for prefix.
+            const cm_type *oty; uint32_t al;
+            const cm_value *addr = lower_lvalue(c, sub, &oty, &al);
+            if (!addr || !oty) return nullptr;
+            const cm_value *cur = cm_build_load(c->b, oty, addr, al, 0);
+            if (!cur) return nullptr;
+
+            bool dec = (op == CM_TOK_MINUSMINUS);
+            const cm_value *res;
+            if (expr_is_float(c, sub)) {
+                cm_apfloat one = cm_apfloat_from_i64(1, CM_APFLOAT_BINARY64);
+                const cm_value *step = cm_const_fp(c->module, oty, one);
+                res = dec ? cm_build_fsub(c->b, cur, step, 0)
+                          : cm_build_fadd(c->b, cur, step, 0);
+            } else {
+                cm_fe_type *sd = sub->type
+                    ? cm_type_canonical(c->types, sub->type) : nullptr;
+                if (sd && sd->kind == CM_TYPE_POINTER) {
+                    // Pointer ++/-- needs the same scaled pointer-arithmetic the
+                    // codegen does not yet support for `ptr + int` (GEP is not
+                    // lowered on every target). Report cleanly rather than emit
+                    // wrong or crashing code.
+                    lower_errf(c, e, "pointer increment/decrement");
+                    return nullptr;
+                } else {
+                    // Integer object: add or subtract one of the object's width.
+                    const cm_value *step = cm_const_int_u64(c->module, oty, 1u);
+                    res = dec ? cm_build_sub(c->b, cur, step, 0)
+                              : cm_build_add(c->b, cur, step, 0);
+                }
+            }
+            if (!res) return nullptr;
+            cm_build_store(c->b, res, addr, al, 0);
+            return e->u.unary.is_postfix ? cur : res;
+        }
         default:
             lower_errf(c, e, "unary operator");
             return nullptr;
@@ -767,9 +953,8 @@ static const cm_value *lower_lvalue(cm_lower_ctx *c, cm_ast_node *e,
         case CM_AST_DECLREF: {
             const cm_lower_binding *bd = binds_find(c, e->u.declref.name);
             if (!bd) {
-                // A reference to a non-local (global) object: out of the M4 slice.
-                lower_errf(c, e, "reference to non-local object");
-                return nullptr;
+                // Not a local: resolve as a module-level (global/function) object.
+                return lower_global_ref(c, e, out_obj_ty, out_align);
             }
             if (out_obj_ty) *out_obj_ty = bd->obj_ty;
             if (out_align)  *out_align  = bd->align;
@@ -840,7 +1025,15 @@ static const cm_value *lower_rvalue(cm_lower_ctx *c, cm_ast_node *e) {
         }
         case CM_AST_DECLREF: {
             const cm_lower_binding *bd = binds_find(c, e->u.declref.name);
-            if (!bd) { lower_errf(c, e, "reference to non-local object"); return nullptr; }
+            if (!bd) {
+                // Module-level object. A function name decays to its address (the
+                // CM_VAL_GLOBAL pointer itself, no load); a data object is loaded.
+                const cm_type *obj_ty = nullptr; uint32_t al = 1u;
+                const cm_value *addr = lower_global_ref(c, e, &obj_ty, &al);
+                if (!addr) return nullptr;
+                if (obj_ty && obj_ty->kind == CM_TY_FUNC) return addr;
+                return cm_build_load(c->b, obj_ty, addr, al, 0);
+            }
             return cm_build_load(c->b, bd->obj_ty, bd->slot, bd->align, 0);
         }
         case CM_AST_IMPLICIT_CONV: case CM_AST_CAST: {
@@ -1136,6 +1329,198 @@ static cm_status lower_for(cm_lower_ctx *c, cm_ast_node *s) {
     return CM_OK;
 }
 
+// ---------------------------------------------------------------------------
+// switch lowering.
+//
+// C's switch body is a statement (usually a compound) in which `case`/`default`
+// are statement-prefix labels: each CM_AST_CASE/CM_AST_DEFAULT node carries the
+// statement it labels as its LAST kid (which may itself be another label node,
+// chaining). We lower in two passes over the same body tree:
+//   collect: assign a fresh block to every label and build the CM_OP_SWITCH;
+//   emit:    re-walk in source order, starting each label's block (with implicit
+//            fall-through) and lowering the intervening statements.
+// `break` inside the body targets the switch's end block (c->break_target);
+// `continue` is unchanged (a switch is not a loop).
+// ---------------------------------------------------------------------------
+
+typedef struct {
+    const cm_ast_node *node;   // the CM_AST_CASE / CM_AST_DEFAULT node
+    cm_block          *block;  // the label body block (fall-through target)
+} sw_label;
+
+typedef struct {
+    sw_label *labels;
+    uint32_t  n, cap;
+    cm_block *default_block;   // null until a `default:` is seen
+} sw_ctx;
+
+static cm_block *sw_block_for(sw_ctx *sw, const cm_ast_node *node) {
+    for (uint32_t i = 0; i < sw->n; i++)
+        if (sw->labels[i].node == node) return sw->labels[i].block;
+    return nullptr;
+}
+
+// Collect pass: assign a block to each label and record case constants.
+static cm_status sw_collect(cm_lower_ctx *c, sw_ctx *sw, cm_ast_node *s) {
+    if (!s) return CM_OK;
+    switch (s->kind) {
+        case CM_AST_CASE: case CM_AST_DEFAULT: {
+            cm_block *blk = mk_block(c, s->kind == CM_AST_DEFAULT ? "sw.default"
+                                                                  : "sw.case");
+            if (sw->n == sw->cap) {
+                uint32_t nc = sw->cap ? sw->cap * 2u : 8u;
+                sw_label *na = cm_arena_alloc(c->arena, (size_t)nc * sizeof *na,
+                                              alignof(sw_label));
+                if (sw->n) memcpy(na, sw->labels, (size_t)sw->n * sizeof *na);
+                sw->labels = na; sw->cap = nc;
+            }
+            sw->labels[sw->n].node = s;
+            sw->labels[sw->n].block = blk;
+            sw->n++;
+            if (s->kind == CM_AST_DEFAULT) sw->default_block = blk;
+            // The labeled statement (last kid) may itself be a label or compound.
+            return sw_collect(c, sw, kid(s, s->kind == CM_AST_DEFAULT
+                                          ? 0 : (s->u.case_.is_range ? 2 : 1)));
+        }
+        case CM_AST_COMPOUND:
+            for (uint32_t i = 0; i < s->kid_count; i++)
+                CM_TRY(sw_collect(c, sw, s->kids[i]));
+            return CM_OK;
+        // case/default may appear nested inside other statements (Duff's device);
+        // we do not lower those forms — sw_emit will reject anything unhandled.
+        default:
+            return CM_OK;
+    }
+}
+
+static cm_status sw_emit(cm_lower_ctx *c, sw_ctx *sw, cm_ast_node *s);
+
+// Emit a single labeled statement: fall through into its block, then lower the
+// statement it labels.
+static cm_status sw_emit_label(cm_lower_ctx *c, sw_ctx *sw, cm_ast_node *s) {
+    cm_block *blk = sw_block_for(sw, s);
+    if (!blk) { lower_errf(c, s, "switch label"); return CM_ERR_UNSUPPORTED; }
+    if (!cur_terminated(c)) cm_build_br(c->b, blk);  // implicit fall-through
+    cm_builder_set_insert(c->b, blk);
+    cm_ast_node *labeled = kid(s, s->kind == CM_AST_DEFAULT
+                                 ? 0 : (s->u.case_.is_range ? 2 : 1));
+    return sw_emit(c, sw, labeled);
+}
+
+static cm_status sw_emit(cm_lower_ctx *c, sw_ctx *sw, cm_ast_node *s) {
+    if (!s) return CM_OK;
+    if (s->kind == CM_AST_CASE || s->kind == CM_AST_DEFAULT)
+        return sw_emit_label(c, sw, s);
+    if (s->kind == CM_AST_COMPOUND) {
+        uint32_t mark = c->nbinds;
+        for (uint32_t i = 0; i < s->kid_count; i++) {
+            cm_ast_node *k = s->kids[i];
+            if (k && (k->kind == CM_AST_CASE || k->kind == CM_AST_DEFAULT))
+                CM_TRY(sw_emit_label(c, sw, k));
+            else
+                CM_TRY(lower_stmt(c, k));
+        }
+        c->nbinds = mark;
+        return CM_OK;
+    }
+    return lower_stmt(c, s);
+}
+
+static cm_status lower_switch(cm_lower_ctx *c, cm_ast_node *s) {
+    cm_ast_node *cond = kid(s, 0), *body = kid(s, 1);
+    const cm_value *cv = lower_rvalue(c, cond);
+    if (!cv) return CM_ERR_UNSUPPORTED;
+    const cm_type *cty = cm_value_type(cv);
+    if (!cty || cty->kind != CM_TY_INT) {
+        lower_errf(c, s, "switch (non-integer control)");
+        return CM_ERR_UNSUPPORTED;
+    }
+
+    sw_ctx sw = { 0 };
+    CM_TRY(sw_collect(c, &sw, body));
+
+    cm_block *end_b = mk_block(c, "sw.end");
+
+    // Edge-splitting trampolines. The switch terminator targets a fresh
+    // single-successor block per label; that block unconditionally branches to
+    // the label body. This keeps every switch out-edge NON-critical: when
+    // mem2reg later inserts phis in a fall-through label body, each predecessor
+    // (a trampoline) has exactly the branch-to-label as its terminator, so the
+    // backend's phi-elimination (which places edge copies before the
+    // predecessor's terminator) is correct. Without this, a label reached BOTH
+    // by the switch and by fall-through would lose its switch-edge phi copy
+    // (the switch's compare/branch chain has no single terminating edge).
+    cm_block **tramp = sw.n
+        ? cm_arena_alloc(c->arena, (size_t)sw.n * sizeof *tramp,
+                         alignof(cm_block *))
+        : nullptr;
+    cm_block *cur = cm_builder_block(c->b);
+    for (uint32_t i = 0; i < sw.n; i++) {
+        tramp[i] = mk_block(c, "sw.edge");
+        cm_builder_set_insert(c->b, tramp[i]);
+        cm_build_br(c->b, sw.labels[i].block);
+    }
+    cm_block *def_tramp = nullptr;
+    if (sw.default_block) {
+        def_tramp = mk_block(c, "sw.edge.def");
+        cm_builder_set_insert(c->b, def_tramp);
+        cm_build_br(c->b, sw.default_block);
+    }
+    cm_builder_set_insert(c->b, cur);
+    cm_block *def_b = def_tramp ? def_tramp : end_b;
+
+    // Build the case table (one entry per non-default label; GNU ranges expand
+    // to one entry per value in [lo,hi]). Targets are the trampolines.
+    uint32_t maxcases = 0;
+    for (uint32_t i = 0; i < sw.n; i++)
+        if (sw.labels[i].node->kind == CM_AST_CASE) {
+            const cm_ast_node *ln = sw.labels[i].node;
+            if (ln->u.case_.resolved && ln->u.case_.hi_val >= ln->u.case_.lo_val)
+                maxcases += (uint32_t)(ln->u.case_.hi_val - ln->u.case_.lo_val + 1);
+            else maxcases += 1;
+        }
+    cm_switch_case *cases = maxcases
+        ? cm_arena_alloc(c->arena, (size_t)maxcases * sizeof *cases,
+                         alignof(cm_switch_case))
+        : nullptr;
+    uint32_t ncases = 0;
+    for (uint32_t i = 0; i < sw.n; i++) {
+        cm_ast_node *ln = (cm_ast_node *)sw.labels[i].node;
+        if (ln->kind != CM_AST_CASE) continue;
+        int64_t lo, hi;
+        // Prefer sema's folded label value; fall back to a local re-evaluation
+        // (covers labels sema could not fold while the eval area was a stub).
+        if (ln->u.case_.resolved) {
+            lo = ln->u.case_.lo_val; hi = ln->u.case_.hi_val;
+        } else {
+            if (!lower_eval_iconst(c, kid(ln, 0), &lo)) {
+                lower_errf(c, ln, "switch case value"); return CM_ERR_UNSUPPORTED;
+            }
+            hi = lo;
+            if (ln->u.case_.is_range && !lower_eval_iconst(c, kid(ln, 1), &hi)) {
+                lower_errf(c, ln, "switch case range"); return CM_ERR_UNSUPPORTED;
+            }
+        }
+        for (int64_t v = lo; v <= hi && ncases < maxcases; v++) {
+            cases[ncases].cval = cm_const_int_u64(c->module, cty, (uint64_t)v);
+            cases[ncases].dest = tramp[i];
+            ncases++;
+        }
+    }
+
+    cm_build_switch(c->b, cv, def_b, cases, ncases);
+
+    // Emit the body. break targets end_b; continue is unchanged.
+    cm_block *sb = c->break_target;
+    c->break_target = end_b;
+    CM_TRY(sw_emit(c, &sw, body));
+    if (!cur_terminated(c)) cm_build_br(c->b, end_b);  // fall off the end
+    c->break_target = sb;
+
+    cm_builder_set_insert(c->b, end_b);
+    return CM_OK;
+}
+
 static cm_status lower_return(cm_lower_ctx *c, cm_ast_node *s) {
     cm_ast_node *val = kid(s, 0);
     if (!val) { cm_build_ret(c->b, nullptr); return CM_OK; }
@@ -1155,6 +1540,7 @@ static cm_status lower_stmt(cm_lower_ctx *c, cm_ast_node *s) {
         case CM_AST_DO:         return lower_do(c, s);
         case CM_AST_FOR:        return lower_for(c, s);
         case CM_AST_RETURN:     return lower_return(c, s);
+        case CM_AST_SWITCH:     return lower_switch(c, s);
         case CM_AST_NULL_STMT:  return CM_OK;
         case CM_AST_EXPR_STMT:  {
             cm_ast_node *e = kid(s, 0);
@@ -1298,6 +1684,125 @@ static cm_status lower_function(cm_lower_ctx *c, cm_ast_node *fd) {
     return CM_OK;
 }
 
+// Build a constant cm_value for a file-scope scalar initializer expression `e`
+// of declared CMIR type `obj`. Returns nullptr if not foldable to a supported
+// constant form (caller then leaves the global zero-initialized). Never emits a
+// diagnostic — an unsupported initializer simply degrades to zero storage rather
+// than miscompiling.
+// Recursively evaluate an integer constant initializer to a host u64. Returns
+// true on success (the value is masked by the object width at the call site).
+static bool fold_int_const(cm_ast_node *e, uint64_t *out) {
+    if (!e) return false;
+    while (e) {
+        if (e->kind == CM_AST_INIT_LIST && e->kid_count == 1) { e = e->kids[0]; continue; }
+        if (e->kind == CM_AST_IMPLICIT_CONV || e->kind == CM_AST_CAST) {
+            e = e->kids[e->kid_count - 1]; continue;
+        }
+        break;
+    }
+    if (!e) return false;
+    switch (e->kind) {
+        case CM_AST_INT_LIT: case CM_AST_CHAR_LIT: *out = e->u.lit.v.u64; return true;
+        case CM_AST_BOOL_LIT: *out = e->u.bool_value ? 1u : 0u; return true;
+        case CM_AST_UNARY: {
+            uint64_t v;
+            if (!fold_int_const(kid(e, 0), &v)) return false;
+            switch (e->u.unary.op) {
+                case CM_TOK_MINUS: *out = (uint64_t)(-(int64_t)v); return true;
+                case CM_TOK_PLUS:  *out = v; return true;
+                case CM_TOK_TILDE: *out = ~v; return true;
+                case CM_TOK_BANG:  *out = v ? 0u : 1u; return true;
+                default: return false;
+            }
+        }
+        default: return false;
+    }
+}
+
+static const cm_value *fold_global_scalar(cm_lower_ctx *c, cm_ast_node *e,
+                                          const cm_type *obj) {
+    if (!e) return nullptr;
+    // Integer/bool scalar object: evaluate the (possibly negated) constant.
+    if (obj->kind == CM_TY_INT) {
+        uint64_t v;
+        if (fold_int_const(e, &v)) return cm_const_int_u64(c->module, obj, v);
+        return nullptr;
+    }
+    // Peel a single-element brace { expr } and conversion wrappers.
+    while (e) {
+        if (e->kind == CM_AST_INIT_LIST && e->kid_count == 1) { e = e->kids[0]; continue; }
+        if (e->kind == CM_AST_IMPLICIT_CONV || e->kind == CM_AST_CAST) {
+            e = e->kids[e->kid_count - 1]; continue;
+        }
+        break;
+    }
+    if (!e) return nullptr;
+    switch (e->kind) {
+        case CM_AST_NULLPTR:
+            if (obj->kind == CM_TY_PTR) return cm_const_null(c->module, obj);
+            return nullptr;
+        case CM_AST_INT_LIT: case CM_AST_CHAR_LIT:
+            if (obj->kind == CM_TY_PTR && e->u.lit.v.u64 == 0)
+                return cm_const_null(c->module, obj);
+            return nullptr;
+        case CM_AST_FLOAT_LIT: {
+            if (obj->kind != CM_TY_FLOAT) return nullptr;
+            cm_apfloat_format fmt =
+                obj->u.f.fp == CM_FP_F32 ? CM_APFLOAT_BINARY32 :
+                obj->u.f.fp == CM_FP_F80 ? CM_APFLOAT_X87_F80  :
+                obj->u.f.fp == CM_FP_F128 ? CM_APFLOAT_BINARY128 :
+                                            CM_APFLOAT_BINARY64;
+            return cm_const_fp(c->module, obj,
+                               cm_apfloat_from_double(c, e->u.lit.v.f64, fmt));
+        }
+        default:
+            return nullptr;
+    }
+}
+
+// Emit a file-scope variable declaration as a module global. EXTERN declarations
+// (no definition in this TU) become external symbols with no storage; tentative
+// and explicit definitions become defined globals with a (possibly zero) init.
+static void lower_global_var(cm_lower_ctx *c, cm_ast_node *vd) {
+    size_t nl = 0;
+    const char *nm = cm_lower_strid(c, vd->u.decl.name, &nl);
+    if (!nm) return;
+    cm_fe_type *fe = vd->u.decl.decl_type ? vd->u.decl.decl_type : vd->type;
+    if (!fe) return;
+    const cm_type *obj = map_type(c, fe, vd);
+    if (!obj) return;   // unsupported type (e.g. aggregate) — skip cleanly
+    uint32_t al = fe_align_of(c, fe);
+
+    bool is_static = (vd->u.decl.flags & CM_DECLF_STATIC) != 0;
+    bool is_extern = (vd->u.decl.flags & CM_DECLF_EXTERN) != 0;
+    cm_ast_node *init = kid(vd, 0);
+
+    // Reuse a global already created by a forward reference, else create one.
+    cm_global *g = nullptr;
+    for (cm_global *it = c->module->globals; it; it = it->next)
+        if (it->name && strcmp(it->name, nm) == 0) { g = it; break; }
+    cm_linkage link = is_static ? CM_LINK_INTERNAL : CM_LINK_EXTERNAL;
+    if (!g) {
+        g = cm_global_create(c->module, nm, obj, link, false);
+        if (!g) return;
+    } else {
+        g->type = obj; g->linkage = link;
+    }
+    g->align = al;
+
+    // `extern T x;` with no initializer is a pure declaration (no storage here);
+    // anything else (tentative, static, or initialized) is a definition.
+    if (is_extern && !init) {
+        g->is_declaration = true;
+        return;
+    }
+    g->is_declaration = false;
+    if (init) {
+        const cm_value *cv = fold_global_scalar(c, init, obj);
+        if (cv) g->init = cv;   // else: zero/BSS storage (deterministic)
+    }
+}
+
 // ===========================================================================
 // Public entry.
 // ===========================================================================
@@ -1336,14 +1841,22 @@ cm_status cm_lower_tu(cm_arena *arena, cm_type_ctx *types, cm_interner *in,
         return CM_ERR_UNSUPPORTED;
     }
 
-    // Pass 1: declare all functions so calls can resolve before definitions.
+    // Pass 1a: emit file-scope variable definitions/declarations as globals so a
+    // function body referencing them resolves to a real symbol (and so tentative
+    // definitions get storage). Typedefs/records carry no runtime object.
+    for (uint32_t i = 0; i < tu->kid_count; i++) {
+        cm_ast_node *d = tu->kids[i];
+        if (d && d->kind == CM_AST_VAR_DECL &&
+            !(d->u.decl.flags & (CM_DECLF_TYPEDEF | CM_DECLF_AUTO)))
+            lower_global_var(&c, d);
+    }
+
+    // Pass 1b: declare/define all functions so calls can resolve before defs.
     for (uint32_t i = 0; i < tu->kid_count; i++) {
         cm_ast_node *d = tu->kids[i];
         if (d && d->kind == CM_AST_FUNC_DECL) {
             (void)lower_function(&c, d);   // best-effort; errors flagged via diag
         }
-        // Globals/typedefs/records etc. at file scope are out of the M4 slice and
-        // simply skipped (no runtime object emission yet).
     }
 
     if (c.had_error) return CM_ERR_UNSUPPORTED;

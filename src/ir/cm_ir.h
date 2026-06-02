@@ -385,6 +385,7 @@ struct cm_global {
     bool           is_constant;     // `constant` vs `global`
     uint32_t       align;
     const cm_value *init;           // nullable constant initializer
+    bool           is_declaration;  // true: external decl only (no storage here)
     cm_global     *next;
 };
 

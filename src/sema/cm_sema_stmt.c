@@ -309,6 +309,13 @@ static bool check_case(stmt_cx *cx, cm_ast_node *node, bool reachable) {
     if (cx->switch_depth != 0 && have_lo && have_hi) {
         switch_record_case(cx, node, lo, hi, is_range);
     }
+    // Record the folded value(s) on the node so the lowerer can build the switch
+    // table without retaining/re-walking the sema symbol table.
+    if (have_lo && have_hi) {
+        node->u.case_.resolved = true;
+        node->u.case_.lo_val = (int64_t)cm_apint_to_u64(lo);
+        node->u.case_.hi_val = (int64_t)cm_apint_to_u64(hi);
+    }
     // The labelled body's reachability flows through (a case label is reachable
     // when the switch is reachable, regardless of fallthrough into it). Its
     // fall-through value propagates to the enclosing switch body.

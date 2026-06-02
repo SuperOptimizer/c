@@ -82,6 +82,32 @@ static void sink_reloc(void *self, uint64_t off, uint32_t sym, cm_reloc_kind k, 
                                               .sym = sym, .kind = k, .addend = a };
 }
 
+// ---- global data layout helpers --------------------------------------------
+static uint64_t g_type_size(const cm_target_desc *t, const cm_type *ty) {
+    switch (ty->kind) {
+        case CM_TY_VOID:  return 0;
+        case CM_TY_INT:   return (ty->u.i.bits + 7u) / 8u;
+        case CM_TY_PTR:   return t->dm.size_ptr;
+        case CM_TY_FUNC:  return t->dm.size_ptr;
+        case CM_TY_FLOAT:
+            switch (ty->u.f.fp) {
+                case CM_FP_F16: case CM_FP_BF16: return 2;
+                case CM_FP_F32: return 4; case CM_FP_F64: return 8;
+                case CM_FP_F80: case CM_FP_F128: return 16;
+            }
+            return 0;
+        case CM_TY_ARRAY:  return ty->u.arr.n * g_type_size(t, ty->u.arr.elt);
+        case CM_TY_VECTOR: return ty->u.vec.n * g_type_size(t, ty->u.vec.elt);
+        case CM_TY_STRUCT: {
+            uint64_t sz = 0;
+            for (uint32_t i = 0; i < ty->u.st.nfields; i++)
+                sz += g_type_size(t, ty->u.st.fields[i]);
+            return sz;
+        }
+    }
+    return 0;
+}
+
 static cm_emit_bind bind_of(cm_linkage l) {
     if (l == CM_LINK_INTERNAL || l == CM_LINK_PRIVATE) return CM_EMIT_BIND_LOCAL;
     if (l == CM_LINK_WEAK) return CM_EMIT_BIND_WEAK;
@@ -141,15 +167,119 @@ cm_status cm_emit_lower_module(cm_arena *arena, const cm_target_desc *t,
             }
     }
 
-    // Assemble the single .text section into the unit.
-    cm_emit_section *secs = cm_arena_alloc(arena, sizeof *secs, alignof(cm_emit_section));
+    // ---- file-scope globals -> .data (initialized) / .bss (zero) ------------
+    // Section indices are fixed: 0=.text, 1=.data, 2=.bss. .text relocs already
+    // recorded against section 0; data relocs (pointer initializers) target 1.
+    uint8_t  *data = nullptr; size_t data_len = 0, data_cap = 0;
+    uint64_t  bss_len = 0;
+    uint32_t  data_align = 1, bss_align = 1;
+
+    for (const cm_global *g = m->globals; g; g = g->next) {
+        if (g->is_declaration) continue;        // pure extern: undef symbol only
+        uint64_t sz = g_type_size(t, g->type);
+        if (sz == 0) sz = 1;
+        uint32_t al = g->align ? g->align : 1u;
+
+        bool has_init = g->init != nullptr;
+        cm_emit_symbol ys; memset(&ys, 0, sizeof ys);
+        ys.name = cm_arena_strdup(arena, g->name);
+        ys.size = sz;
+        ys.bind = bind_of(g->linkage);
+        ys.vis  = vis_of(g->visibility);
+        ys.is_func = false;
+        ys.is_defined = true;
+
+        if (has_init) {
+            // .data: align, record offset, append `sz` initializer bytes.
+            while (data_len % al != 0) {
+                if (data_len == data_cap) {
+                    size_t nc = data_cap ? data_cap * 2 : 64;
+                    uint8_t *nb = cm_arena_alloc(arena, nc, 16);
+                    if (data_len) memcpy(nb, data, data_len);
+                    data = nb; data_cap = nc;
+                }
+                data[data_len++] = 0;
+            }
+            if (al > data_align) data_align = al;
+            ys.section = 1; ys.value = data_len;
+
+            // Lay out the constant bytes (little-endian; LP64 both targets).
+            uint8_t buf[16]; memset(buf, 0, sizeof buf);
+            const cm_value *iv = g->init;
+            if (iv->kind == CM_VAL_CONST_INT) {
+                size_t n = sz < sizeof buf ? (size_t)sz : sizeof buf;
+                for (size_t bi = 0; bi < n; bi++) {
+                    uint64_t limb = iv->u.cint.limbs[bi / 8];
+                    buf[bi] = (uint8_t)(limb >> ((bi % 8) * 8));
+                }
+            } else if (iv->kind == CM_VAL_CONST_FP) {
+                if (sz == 4) {
+                    float f = (float)0.0; double d;
+                    uint64_t b = iv->u.cfp.bits64; memcpy(&d, &b, 8); f = (float)d;
+                    uint32_t fb; memcpy(&fb, &f, 4);
+                    for (int bi = 0; bi < 4; bi++) buf[bi] = (uint8_t)(fb >> (bi * 8));
+                } else {
+                    uint64_t b = iv->u.cfp.bits64;
+                    for (int bi = 0; bi < 8 && (uint64_t)bi < sz; bi++)
+                        buf[bi] = (uint8_t)(b >> (bi * 8));
+                }
+            } else if (iv->kind == CM_VAL_CONST_NULL) {
+                /* zero bytes already */
+            }
+            // Append sz bytes (buffered constants cover <=16; larger -> zero pad).
+            for (uint64_t bi = 0; bi < sz; bi++) {
+                if (data_len == data_cap) {
+                    size_t nc = data_cap ? data_cap * 2 : 64;
+                    uint8_t *nb = cm_arena_alloc(arena, nc, 16);
+                    if (data_len) memcpy(nb, data, data_len);
+                    data = nb; data_cap = nc;
+                }
+                data[data_len++] = bi < sizeof buf ? buf[bi] : 0;
+            }
+        } else {
+            // .bss: align, record offset, reserve `sz` zero bytes.
+            while (bss_len % al != 0) bss_len++;
+            if (al > bss_align) bss_align = al;
+            ys.section = 2; ys.value = bss_len;
+            bss_len += sz;
+        }
+
+        uint32_t ex = sym_find(&ctx, g->name);
+        if (ex != CM_EMIT_UNDEF_SECTION) ctx.syms[ex] = ys; else (void)sym_add(&ctx, &ys);
+    }
+
+    // Assemble sections (.text always present; .data/.bss only if nonempty so the
+    // common all-function object stays single-section and byte-identical).
+    bool have_data = data_len != 0, have_bss = bss_len != 0;
+    size_t nsec = 1 + (have_data ? 1u : 0u) + (have_bss ? 1u : 0u);
+    cm_emit_section *secs = cm_arena_alloc(arena, nsec * sizeof *secs,
+                                           alignof(cm_emit_section));
     secs[0] = (cm_emit_section){ .name = cm_arena_strdup(arena, ".text"),
                                  .data = ctx.code_len ? ctx.code
                                        : (const uint8_t *)cm_arena_alloc(arena, 1, 1),
                                  .size = ctx.code_len, .align = 16, .is_code = true };
+    size_t si = 1;
+    if (have_data) {
+        secs[si++] = (cm_emit_section){ .name = cm_arena_strdup(arena, ".data"),
+                                        .data = data, .size = data_len,
+                                        .align = data_align, .is_writable = true };
+    }
+    if (have_bss) {
+        secs[si++] = (cm_emit_section){ .name = cm_arena_strdup(arena, ".bss"),
+                                        .data = nullptr, .size = bss_len,
+                                        .align = bss_align, .is_nobits = true,
+                                        .is_writable = true };
+    }
+    // If .bss exists but .data does not, the global symbols recorded section==2
+    // must map to the actual emitted index. Re-map: when no .data, .bss is at 1.
+    if (have_bss && !have_data) {
+        for (size_t i = 0; i < ctx.nsym; i++)
+            if (ctx.syms[i].is_defined && ctx.syms[i].section == 2)
+                ctx.syms[i].section = 1;
+    }
 
     out->arch = (uint8_t)arch;
-    out->secs = secs; out->nsec = 1;
+    out->secs = secs; out->nsec = nsec;
     out->syms = ctx.syms; out->nsym = ctx.nsym;
     out->relocs = ctx.relocs; out->nreloc = ctx.nreloc;
     out->arena = arena;

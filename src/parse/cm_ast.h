@@ -165,8 +165,16 @@ struct cm_ast_node {
         // attribute leaf
         struct { cm_strid ns; cm_strid name; cm_strid args_raw; } attr;
 
-        // case range (gnu): present iff `kids` carries lo (and hi for ranges)
-        struct { bool is_range; } case_;
+        // case range (gnu): present iff `kids` carries lo (and hi for ranges).
+        // `resolved` is set by sema once it has folded the label's integer
+        // constant value(s) into lo_val/hi_val (== lo_val for a non-range case),
+        // so the lowerer can build the switch table without re-evaluating.
+        struct {
+            bool    is_range;
+            bool    resolved;
+            int64_t lo_val;
+            int64_t hi_val;
+        } case_;
 
         // asm leaf: volatile/goto/inline qualifiers; operands are kids
         struct { bool is_volatile, is_goto, is_inline; } asm_;

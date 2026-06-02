@@ -383,6 +383,29 @@ static void isel_inst(isel_ctx *c, cm_mir_block *b, const cm_inst *in) {
             cm_mir_add_succ(c->mf, b, c->blk2mir[in->x.condbr.f->id]);
             return;
         }
+        case CM_OP_SWITCH: {
+            // Lower as a compare-and-branch chain: for each case constant emit
+            // `cmp ctrl, cval; je dest`; fall through to the default at the end.
+            uint8_t sz = ty_size(c->t, in->operands[0]->type);
+            if (sz < 4) sz = 4;
+            cm_vreg ctrl = materialize(c, b, in->operands[0]);
+            for (uint32_t i = 0; i < in->x.sw.ncases; i++) {
+                const cm_switch_case *cs = &in->x.sw.cases[i];
+                cm_vreg cval = materialize(c, b, cs->cval);
+                cm_mir_inst *cm = cm_mir_emit(c->mf, b, X86_CMP, 2);
+                cm->operands[0] = cm_mop_vreg(ctrl, false, true, sz);
+                cm->operands[1] = cm_mop_vreg(cval, false, true, sz);
+                cm_mir_inst *je = cm_mir_emit(c->mf, b, X86_JCC, 2);
+                je->operands[0] = cm_mop_label(c->blk2mir[cs->dest->id]);
+                je->operands[1] = cm_mop_imm((int64_t)X86_CC_E);
+                cm_mir_add_succ(c->mf, b, c->blk2mir[cs->dest->id]);
+            }
+            cm_mir_inst *jd = cm_mir_emit(c->mf, b, X86_JMP, 1);
+            jd->is_terminator = true;
+            jd->operands[0] = cm_mop_label(c->blk2mir[in->x.sw.default_dest->id]);
+            cm_mir_add_succ(c->mf, b, c->blk2mir[in->x.sw.default_dest->id]);
+            return;
+        }
         case CM_OP_UNREACHABLE:
             return;
         default:

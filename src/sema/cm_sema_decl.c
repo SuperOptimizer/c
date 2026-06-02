@@ -186,33 +186,34 @@ static void resolve_rec(cm_sema *s, cm_type *t, resolve_guard *g) {
                     t->u.typedef_.aliased = sym->type;
                 }
             }
-            // Recurse through the alias so nested typedef sugar resolves too.
+            // The aliased type is a (potentially cyclic) definitional link: gate it
+            // with the cycle guard so self-referential typedefs terminate.
             if (t->u.typedef_.aliased && guard_enter(g, t->u.typedef_.aliased))
                 resolve_rec(s, t->u.typedef_.aliased, g);
             break;
         }
+        // Structural spine of a declarator type (pointee/elem/params/ret) is a
+        // FINITE tree — always recurse so every leaf typedef/tag is resolved. The
+        // cycle guard must NOT gate these edges: a guard trip earlier in the walk
+        // (e.g. while expanding a recursive struct's members) would otherwise
+        // starve a later sibling's resolution and leave it dangling, which makes
+        // two structurally-identical declarations compare as incompatible.
         case CM_TYPE_POINTER:
         case CM_TYPE_ATOMIC:
         case CM_TYPE_COMPLEX:
         case CM_TYPE_IMAGINARY:
-            if (t->u.ptr.pointee && guard_enter(g, t->u.ptr.pointee))
-                resolve_rec(s, t->u.ptr.pointee, g);
+            resolve_rec(s, t->u.ptr.pointee, g);
             break;
         case CM_TYPE_ARRAY:
-            if (t->u.array.elem && guard_enter(g, t->u.array.elem))
-                resolve_rec(s, t->u.array.elem, g);
+            resolve_rec(s, t->u.array.elem, g);
             break;
         case CM_TYPE_VLA:
-            if (t->u.vla.elem && guard_enter(g, t->u.vla.elem))
-                resolve_rec(s, t->u.vla.elem, g);
+            resolve_rec(s, t->u.vla.elem, g);
             break;
         case CM_TYPE_FUNCTION:
-            if (t->u.func.ret && guard_enter(g, t->u.func.ret))
-                resolve_rec(s, t->u.func.ret, g);
-            for (uint32_t i = 0; i < t->u.func.param_count; ++i) {
-                cm_type *pt = t->u.func.params[i].type;
-                if (pt && guard_enter(g, pt)) resolve_rec(s, pt, g);
-            }
+            resolve_rec(s, t->u.func.ret, g);
+            for (uint32_t i = 0; i < t->u.func.param_count; ++i)
+                resolve_rec(s, t->u.func.params[i].type, g);
             break;
         case CM_TYPE_STRUCT:
         case CM_TYPE_UNION: {
@@ -629,9 +630,21 @@ static cm_type_kind tag_kind_of(cm_ast_node *decl) {
 static cm_status check_tag(cm_sema *s, cm_ast_node *decl) {
     cm_type *ty = decl->type;
     if (!ty) return CM_OK;
-    ty = sema_resolve_type(s, ty);
     cm_strid tag = decl->u.tag.tag;
     cm_type_kind kind = tag_kind_of(decl);
+
+    // Whether THIS syntactic declaration carries a body, read from the parser's
+    // node BEFORE sema_resolve_type / interning. Both of those can fold a prior
+    // completing definition's body into this (possibly shared) node in place, so
+    // its is_complete bit afterwards reflects ANY definition of the tag, not this
+    // declaration. A bare re-declaration `struct S;` after a definition (or before
+    // one) must read incomplete here — it is a re-mention, not a (re)definition.
+    bool is_complete = (kind == CM_TYPE_ENUM)
+        ? ty->u.enum_.is_complete
+        : ((kind == CM_TYPE_STRUCT || kind == CM_TYPE_UNION) &&
+           ty->u.record.is_complete);
+
+    ty = sema_resolve_type(s, ty);
 
     // Intern this tag node so completion folds into the single canonical (kind,
     // tag) representative shared by all references (docs/04 §7.5). For a complete
@@ -643,10 +656,6 @@ static cm_status check_tag(cm_sema *s, cm_ast_node *decl) {
         if (canon) ty = canon;
         decl->type = ty;
     }
-    bool is_complete = (kind == CM_TYPE_ENUM)
-        ? ty->u.enum_.is_complete
-        : ((kind == CM_TYPE_STRUCT || kind == CM_TYPE_UNION) &&
-           ty->u.record.is_complete);
 
     // Tag attributes (on the type node) — applies to a TYPE entity.
     cm_ast_node *tag_attrs = (kind == CM_TYPE_ENUM) ? ty->u.enum_.attrs
@@ -667,9 +676,13 @@ static cm_status check_tag(cm_sema *s, cm_ast_node *decl) {
                                  "previous use is here");
                 return CM_ERR_VERIFY;
             }
-            bool prev_complete = pc &&
-                ((pkind == CM_TYPE_ENUM) ? pc->u.enum_.is_complete
-                                         : pc->u.record.is_complete);
+            // Use the per-declaration `is_defined` flag, NOT the type node's
+            // is_complete bit: tag interning shares ONE canonical node across the
+            // forward decl and this definition, and intern_tag above may have
+            // already folded this definition's body into that shared node (so its
+            // is_complete now reads true even though the prior *declaration* was a
+            // forward decl). is_defined is set only when a definition is seen.
+            bool prev_complete = prev->is_defined;
             if (is_complete && prev_complete) {
                 sema_error(s, CM_DIAG_TAG_REDEFINED, decl->range,
                            "redefinition of tag");

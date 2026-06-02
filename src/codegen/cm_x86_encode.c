@@ -142,6 +142,26 @@ static void encode_mem_rbp(x86_buf *b, uint32_t reg, int32_t disp) {
     emit32(b, (uint32_t)disp);
 }
 
+// Resolve a CM_MOP_MEM base to a physical register id (post-regalloc).
+static uint32_t mem_base_reg(const cm_mir_func *f, const cm_mem *m) {
+    if (m->base_is_preg) return m->base;
+    return resolve_reg(f, m->base, false);
+}
+
+// ModRM (+SIB) for a [base + disp32] memory operand. `reg` is the ModRM.reg
+// field (the register operand). Uses mod=10 (disp32) uniformly for determinism.
+// Index/scale are not used by current isel for base-pointer dereferences.
+static void encode_mem_base(x86_buf *b, uint32_t reg, uint32_t base, int32_t disp) {
+    uint8_t rm = (uint8_t)(base & 7);
+    if (rm == X64_RSP) {                 // RSP/R12 base require a SIB byte
+        modrm(b, 2, reg, X64_RSP);
+        emit8(b, (uint8_t)((0u << 6) | (X64_RSP << 3) | X64_RSP)); // scale=1,no idx
+    } else {
+        modrm(b, 2, reg, rm);
+    }
+    emit32(b, (uint32_t)disp);
+}
+
 // Two-operand reg/reg or reg/imm ALU with a primary opcode (reg<-reg form uses
 // the /r reg-to-rm encoding; operand[0]=dst, operand[1]=src per MIR convention).
 static cm_status enc_alu_rr(x86_enc *e, uint8_t op_rr, const cm_mir_inst *in,
@@ -203,6 +223,38 @@ static cm_status enc_mov(x86_enc *e, const cm_mir_inst *in) {
         uint32_t sym = e->env->resolve_sym(e->env->ctx, src->u.sym);
         add_fixup(e, e->buf.len, sym, CM_REL_PC32, -4);
         emit32(&e->buf, 0);
+        return CM_OK;
+    }
+    if (dst->kind == CM_MOP_MEM) {                   // store reg -> [base+disp]
+        uint32_t rs = op_reg(e->f, src);
+        uint32_t base = mem_base_reg(e->f, &dst->u.mem);
+        uint8_t  msz = dst->size ? dst->size : (src->size ? src->size : 8);
+        bool w2 = msz == 8;
+        if (msz == 2) emit8(&e->buf, 0x66);
+        rex(&e->buf, w2, rs, 0, base);
+        emit8(&e->buf, msz == 1 ? 0x88 : 0x89);
+        encode_mem_base(&e->buf, rs, base, dst->u.mem.disp);
+        return CM_OK;
+    }
+    if (src->kind == CM_MOP_MEM) {                   // load [base+disp] -> reg
+        uint32_t rd = op_reg(e->f, dst);
+        uint32_t base = mem_base_reg(e->f, &src->u.mem);
+        uint8_t  msz = src->size ? src->size : (dst->size ? dst->size : 8);
+        if (msz == 1) {                              // movzx byte -> 32-bit
+            rex(&e->buf, false, rd, 0, base);
+            emit8(&e->buf, 0x0F); emit8(&e->buf, 0xB6);
+            encode_mem_base(&e->buf, rd, base, src->u.mem.disp);
+            return CM_OK;
+        }
+        if (msz == 2) {                              // movzx word -> 32-bit
+            rex(&e->buf, false, rd, 0, base);
+            emit8(&e->buf, 0x0F); emit8(&e->buf, 0xB7);
+            encode_mem_base(&e->buf, rd, base, src->u.mem.disp);
+            return CM_OK;
+        }
+        rex(&e->buf, msz == 8, rd, 0, base);
+        emit8(&e->buf, 0x8B);
+        encode_mem_base(&e->buf, rd, base, src->u.mem.disp);
         return CM_OK;
     }
     // reg <- reg

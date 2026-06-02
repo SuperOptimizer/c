@@ -608,6 +608,15 @@ static cm_type *find_member(cm_sema *s, cm_type *rec, cm_strid name) {
         cm_member *m = &rec->u.record.members[i];
         if (m->name == name) return m->type;
     }
+    // C11 §6.7.2.1: a member of an anonymous struct/union is considered a member
+    // of the containing record — look up transparently into anonymous members.
+    for (uint32_t i = 0; i < rec->u.record.member_count; ++i) {
+        cm_member *m = &rec->u.record.members[i];
+        if (m->is_anonymous) {
+            cm_type *t = find_member(s, m->type, name);
+            if (t) return t;
+        }
+    }
     return nullptr;
 }
 
