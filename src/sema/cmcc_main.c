@@ -20,6 +20,11 @@
 #  ifndef _POSIX_C_SOURCE
 #    define _POSIX_C_SOURCE 200809L
 #  endif
+// mkstemps() is a GNU/BSD extension (used by the driver for the temp object
+// file): expose it from <stdlib.h> when building against glibc/musl.
+#  ifndef _GNU_SOURCE
+#    define _GNU_SOURCE 1
+#  endif
 #endif
 
 #include <stdio.h>

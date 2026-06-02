@@ -952,7 +952,10 @@ static cm_status type_expr(cm_sema *s, cm_ast_node *expr, cm_ast_node **out) {
                         bool convertible =
                             (cm_type_is_arithmetic(at) && cm_type_is_arithmetic(pt)) ||
                             (is_pointer(pt) && (is_pointer(at) ||
-                             is_null_pointer_constant(s, arg) || is_nullptr_t(at)));
+                             is_null_pointer_constant(s, arg) || is_nullptr_t(at))) ||
+                            // by-value struct/union argument, qualifier-insensitive
+                            (is_record(pt) && is_record(at) &&
+                             records_assignment_compatible(s, pt, at));
                         if (convertible)
                             set_kid(expr, a + 1, convert_to(s, arg, pt));
                         else
