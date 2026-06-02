@@ -461,11 +461,15 @@ static cm_status check_init(cm_sema *s, cm_type *target, cm_ast_node *init,
             return check_string_init(s, d, str);
         if (init->kind == CM_AST_INIT_LIST)
             return check_aggregate(s, d, init, require_const, constexpr_ctx);
-        // Aggregate initialized by a non-brace, non-string expression: allowed only
-        // for a struct/union from a compatible expression (copy-init). Treat as OK
-        // structurally; type compatibility is the decl checker's concern. For a
-        // top-level array this is an error.
+        // Aggregate initialized by a non-brace, non-string expression. For an
+        // array this is normally an error — EXCEPT under brace elision, where a
+        // scalar initializes the array's leftmost element (e.g. `(struct{int
+        // a[4];}){ 0 }` flows the `0` to a[0]). Descend into the element type;
+        // a genuinely bad array initializer is then caught at the scalar leaf.
         if (d->kind == CM_TYPE_ARRAY || d->kind == CM_TYPE_VLA) {
+            if (init->kind != CM_AST_INIT_LIST && init->kind != CM_AST_STRING_LIT)
+                return check_init(s, d->u.array.elem, init, require_const,
+                                  constexpr_ctx);
             idiag(s, init, CM_DIAG_INIT_STR_TYPE,
                   "array initializer must be an initializer list or string literal");
             return CM_ERR_VERIFY;
