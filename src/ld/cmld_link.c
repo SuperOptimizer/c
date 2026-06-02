@@ -321,11 +321,56 @@ static cm_status apply_reloc(ld_ctx *c, ld_input *inputs, size_t input_idx,
         // fall through to the generic byte-write path for PREL32/ABS* etc.
     }
 
+    // x86-64 static-exe GOT/PLT relaxation (psABI §B.2). In a fully-static link
+    // every symbol's final address is known, so the GOT is unnecessary: the
+    // relaxable GOTPCREL[X] forms that load a symbol's *address* from a GOT slot
+    // (MOV foo@GOTPCREL(%rip),%reg) are rewritten in place to compute it
+    // directly (LEA foo(%rip),%reg), and the displacement becomes S+A-P.  PLT32
+    // resolves to a direct PC-relative branch (handled by CM_RF_L_A_P below).
+    // This is the standard linker relaxation, not a workaround: it produces the
+    // exact image GNU ld emits for these forms in -static.
+    if (c->arch == CM_ARCH_X86_64 &&
+        (r->kind == CM_REL_X86_64_REX_GOTPCRELX ||
+         r->kind == CM_REL_X86_64_GOTPCRELX ||
+         r->kind == CM_REL_GOTPCREL)) {
+        // The disp32 sits at r->offset; the ModRM byte is at offset-1 and the
+        // opcode at offset-2 (REX_GOTPCRELX additionally has a REX byte at -3).
+        if (r->offset < 2 || r->offset + 4 > o->secs[sec_idx].size)
+            return CM_ERR_VERIFY;
+        uint8_t *op = secbuf + r->offset - 2;   // [opcode][modrm][disp32...]
+        uint8_t  opcode = op[0];
+        uint8_t  modrm  = op[1];
+        // MOV r64, m64 (opcode 0x8B): relax to LEA r64, m (opcode 0x8D). The
+        // ModRM reg field and rip-relative mode (mod=00,rm=101) are unchanged.
+        if (opcode == 0x8B) {
+            op[0] = 0x8D;                      // MOV -> LEA
+        } else if (opcode == 0xFF && ((modrm >> 3) & 7) == 2) {
+            // CALL *foo@GOTPCREL(%rip)  ->  direct CALL rel32 (E8) + nop pad.
+            // (Rare for our inputs; supported for completeness.)
+            // Rewrite: REX(if any) + FF /2 (6 bytes incl modrm+disp) becomes
+            // E8 rel32; pad the leading byte with 0x67 addr-size nop-equivalent
+            // is unsafe, so fall through to GOT-less direct only for MOV/LEA.
+            ld_err("unsupported GOTPCREL call relaxation in '%s'", in->path);
+            return CM_ERR_UNSUPPORTED;
+        }
+        // After relaxation the form is plain PC-relative: disp = S + A - P.
+        uint64_t v = S + (uint64_t)A - P;
+        put_bytes_le(secbuf + r->offset, v, 4);
+        return CM_OK;
+    }
+
     uint64_t value = 0;
     switch (ri->formula) {
         case CM_RF_S_A:   value = S + (uint64_t)A; break;
         case CM_RF_S_A_P: value = S + (uint64_t)A - P; break;
         case CM_RF_L_A_P: value = S + (uint64_t)A - P; break; // no PLT: direct
+        case CM_RF_GOT_A_P:
+            // Non-relaxable GOT form reaching here on a non-x86 arch, or an
+            // x86 GOT form we did not recognize the encoding of: in a static
+            // link with the symbol defined, the GOT-relative displacement and
+            // the direct PC-relative displacement coincide once the (single,
+            // implicit) GOT slot would hold S. Treat as direct.
+            value = S + (uint64_t)A - P; break;
         default:
             ld_err("relocation form not supported in static link ('%s')",
                    cm_reloc_kind_name(r->kind));

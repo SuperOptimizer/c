@@ -164,16 +164,22 @@ cm_status cm_obj_verify(const cm_obj *o, void *diag) {
         }
     }
 
-    // symbol validity + LOCAL-before-GLOBAL ordering invariant
-    int last_rank = -1;
+    // symbol validity + the ELF symbol-table ordering invariant. ELF only
+    // requires that every LOCAL symbol precede every non-LOCAL one (sh_info is
+    // the index of the first non-LOCAL); GLOBAL and WEAK may interleave freely
+    // (musl's crt1.o has GLOBAL,WEAK,...,GLOBAL). Enforcing the canonical
+    // LOCAL<GLOBAL<WEAK sort here would reject conforming foreign objects, so
+    // verify only checks the LOCAL/non-LOCAL partition. (The canonical sort is
+    // still applied on write via bind_rank; this only loosens the read gate.)
+    bool seen_nonlocal = false;
     for (size_t i = 0; i < o->nsym; i++) {
         const cm_symbol *sy = &o->syms[i];
         if (sy->section != CM_SHN_UNDEF && sy->section != CM_SHN_ABS &&
             sy->section != CM_SHN_COMMON && sy->section >= o->nsec)
             return CM_ERR_VERIFY;
-        int r = bind_rank(sy->bind);
-        if (r < last_rank) return CM_ERR_VERIFY;   // not LOCAL<GLOBAL<WEAK
-        last_rank = r;
+        bool is_local = (sy->bind == CM_BIND_LOCAL);
+        if (is_local && seen_nonlocal) return CM_ERR_VERIFY; // LOCAL after non-LOCAL
+        if (!is_local) seen_nonlocal = true;
     }
     return CM_OK;
 }

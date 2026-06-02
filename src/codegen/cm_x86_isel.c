@@ -806,10 +806,34 @@ static void isel_inst(isel_ctx *c, cm_mir_block *b, const cm_inst *in) {
                     nscalar++; nint++;
                 }
             }
-            // Deferred pass: now that every scalar source is materialized into a
-            // distinct live vreg, copy each into its argument register. Reading
-            // all sources first (above) before writing any arg preg keeps the
-            // parallel-move semantics correct and avoids arg-reg clobber.
+            // Deferred pass: every scalar source is now materialized into a
+            // distinct vreg. Copy each into its argument register.
+            //
+            // SOUNDNESS (arg-reg clobber): the moves below write the argument
+            // pregs (rdi,rsi,... / xmm0,...) SEQUENTIALLY. If the register
+            // allocator had placed any source vreg INTO an argument preg, an
+            // earlier move would clobber that source before a later move reads
+            // it — a real parallel-move hazard that bites calls of >=4 integer
+            // args (e.g. a 6-arg mmap, where rsi/rdx were overwritten before
+            // they fed rdx/rcx, corrupting the 5th/6th args). Merely
+            // materializing into distinct vregs does NOT prevent the allocator
+            // from assigning those vregs to arg pregs. We fix it the same way
+            // the backend models any fixed-register clobber: a barrier whose
+            // implicit_defs covers every argument preg. The source vregs are
+            // defined above (before the barrier) and used in the moves below
+            // (after it), so their live ranges SPAN the barrier and the
+            // allocator (cm_regalloc.c §forbidden) keeps them off the arg regs.
+            // With no source in an arg preg, the sequential writes are safe.
+            if (nscalar > 0) {
+                uint64_t argmask = 0;
+                const cm_target_desc *tt = cc->t;
+                for (size_t r = 0; r < tt->cc.n_int_arg; r++)
+                    argmask |= (1ull << tt->cc.int_arg_regs[r]);
+                for (size_t r = 0; r < tt->cc.n_sse_arg; r++)
+                    argmask |= (1ull << tt->cc.sse_arg_regs[r]);
+                cm_mir_inst *pin = cm_mir_emit(cc->mf, b, X86_NOP, 0);
+                pin->implicit_defs = argmask;
+            }
             for (uint32_t k = 0; k < nscalar; k++) {
                 cm_mir_inst *mv = cm_mir_emit(cc->mf, b,
                     scalar_fp[k] ? X86_MOVF_RR : X86_MOV, 2);

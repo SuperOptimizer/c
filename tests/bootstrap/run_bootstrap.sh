@@ -66,7 +66,11 @@ mkdir -p "$OD"
 
 echo "== stage1: stage0 cmcc -c every TU -> Linux-ELF objects ($ARCH) =="
 ok=0; tot=0; fail=""
-for f in $(find src -name '*.c' | sort); do
+# src/rt/cmlibc/*.c is the freestanding C library: it *defines* variadic
+# functions (printf), which cmcc deliberately does not lower (it only *calls*
+# them — see src/parse/cm_parse_decl.c). cmlibc is bring-up scaffolding built by
+# the host cross-compiler and is excluded from the cmcc self-compile set.
+for f in $(find src -name '*.c' -not -path 'src/rt/cmlibc/*' | sort); do
   tot=$((tot+1))
   b=$(basename "$f" .c)
   # cm_sema.c needs the per-area "real hook present" gates (mirrors build.c).

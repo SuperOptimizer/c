@@ -92,6 +92,11 @@ void cm_diag_policy_werror_all(cm_diag_policy *p) { p->werror_all = true; }
 
 [[nodiscard]] cm_status cm_diag_engine_init(cm_diag_engine *e,
                                             const cm_diag_engine_cfg *cfg) {
+#ifdef CM_DBG_DIAG
+    if (e == nullptr) return (cm_status)101;
+    if (cfg == nullptr) return (cm_status)102;
+    if (cfg->arena == nullptr) return (cm_status)103;
+#endif
     if (e == nullptr || cfg == nullptr) return CM_ERR_INVALID_ARG;
     if (cfg->arena == nullptr) return CM_ERR_INVALID_ARG;
     *e = (cm_diag_engine){0};

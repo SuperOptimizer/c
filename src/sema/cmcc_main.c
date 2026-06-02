@@ -304,9 +304,16 @@ int main(int argc, char **argv) {
                                 .error_limit = CM_DIAG_DEFAULT_ERROR_LIMIT };
     cm_diag_policy_init(&ecfg.policy);
     if (lo.pedantic) cm_diag_policy_pedantic(&ecfg.policy, lo.pedantic_errors);
+#ifdef CM_DBG_DIAG
+    { cm_status st = cm_diag_engine_init(&eng, &ecfg);
+      fprintf(stderr, "DBG arena=%p ecfg.arena=%p lim=%u st=%d\n",
+              (void*)arena, (void*)ecfg.arena, ecfg.error_limit, (int)st);
+      if (st != CM_OK) return 1; }
+#else
     if (cm_diag_engine_init(&eng, &ecfg) != CM_OK) {
         fprintf(stderr, "cmcc: cannot init diag engine\n"); return 1;
     }
+#endif
     d.dg = &eng;
 
     if (cm_search_paths_create(&d.sp, arena, in) != CM_OK) {
