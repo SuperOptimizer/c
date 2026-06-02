@@ -727,6 +727,21 @@ static cm_status type_expr(cm_sema *s, cm_ast_node *expr, cm_ast_node **out) {
                 expr->type = type_int(s);
                 return CM_OK;
             }
+            // An enum constant (and an integer constexpr object) is a compile-
+            // time integer with no storage. Rewrite the reference to an integer
+            // literal carrying the folded value so every downstream consumer —
+            // constant folding, codegen, static initializers — treats it as the
+            // constant it is rather than an undefined object/symbol reference.
+            if (sym->has_value && !sym->value_is_float && !sym->is_typedef &&
+                sym->linkage == CM_LINK_NONE && sym->type &&
+                cm_type_is_integer(cm_type_canonical(cm_sema_types(s), sym->type))) {
+                cm_type *ct = sym->type;
+                expr->kind = CM_AST_INT_LIT;
+                expr->u.lit = (cm_literal){ 0 };
+                expr->u.lit.v.u64 = cm_apint_to_u64(sym->ival);
+                expr->type = ct;
+                return CM_OK;
+            }
             expr->type = sym->type;
             return CM_OK;
         }

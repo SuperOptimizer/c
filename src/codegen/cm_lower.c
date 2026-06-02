@@ -1565,6 +1565,18 @@ static const cm_value *lower_rvalue(cm_lower_ctx *c, cm_ast_node *e) {
         case CM_AST_DECLREF: {
             const cm_lower_binding *bd = binds_find(c, e->u.declref.name);
             if (!bd) {
+                // An enum constant is a compile-time integer, not an object: fold
+                // it to a constant of its (enum's underlying) integer type rather
+                // than emitting an undefined symbol reference.
+                cm_fe_type *et = e->type ? cm_type_canonical(c->types, e->type)
+                                         : nullptr;
+                if (et && et->kind == CM_TYPE_ENUM) {
+                    int64_t ev;
+                    if (lower_eval_enum_const(c, et, e->u.declref.name, &ev)) {
+                        const cm_type *it = map_type(c, et, e);
+                        if (it) return cm_const_int_u64(c->module, it, (uint64_t)ev);
+                    }
+                }
                 // Module-level object. A function name decays to its address (the
                 // CM_VAL_GLOBAL pointer itself, no load); a data object is loaded.
                 const cm_type *obj_ty = nullptr; uint32_t al = 1u;
