@@ -391,6 +391,8 @@ struct cm_global {
     bool           is_constant;     // `constant` vs `global`
     uint32_t       align;
     const cm_value *init;           // nullable constant initializer
+    const uint8_t  *init_bytes;     // nullable raw initializer bytes (string lit data)
+    uint64_t        init_len;       // length of init_bytes (when non-null)
     bool           is_declaration;  // true: external decl only (no storage here)
     cm_global     *next;
 };

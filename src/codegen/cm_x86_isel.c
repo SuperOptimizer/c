@@ -33,7 +33,30 @@ typedef struct {
     cm_mir_block       **mblocks;     // parallel to fn->blocks
     cm_diag_engine      *diag;
     bool                 had_error;   // set when an unlowered form is hit
+    // ---- SysV aggregate-by-value incoming-parameter assignment -------------
+    // Computed once in the driver, parallel to fn->params. For each parameter:
+    //   parm_isagg : aggregate (struct/array) formal passed by value
+    //   parm_byref : MEMORY-class (>16B) — passed on the stack (byval copy)
+    //   parm_ireg  : first INTEGER arg-reg index it occupies (rdi=0..r9=5)
+    //   parm_sse   : first SSE arg-reg index it occupies (xmm0=0..7)
+    //   parm_loc[2]: per-eightbyte class (CM_ARG_INTEGER / CM_ARG_SSE)
+    //   parm_stkoff: rbp-relative offset of the incoming byval copy (>16B)
+    uint8_t  *parm_ireg;
+    uint8_t  *parm_sse;
+    bool     *parm_isagg;
+    bool     *parm_byref;
+    int32_t  *parm_stkoff;
+    cm_arg_loc *parm_loc;     // [nparm*2] per-eightbyte class, indexed [i*2+q]
+    uint32_t  nparm;
+    int32_t   incoming_stk;   // running rbp+ offset for the next byval stack param
+    // Large-aggregate return: hidden sret pointer arrives in rdi; we save it to
+    // a frame slot in the prologue and reload it at RET to write [sret].
+    bool      has_sret;
+    int32_t   sret_slot;
 } isel_ctx;
+
+// xmm physreg ids (match cm_target.c: xmm0 == 16).
+#define X64_XMM0 16u
 
 // True for an aggregate type that needs by-value ABI handling at a call/ret
 // boundary (struct/union/array passed or returned by value).
@@ -201,6 +224,89 @@ static cm_mop ptr_mem(isel_ctx *c, cm_mir_block *b, const cm_value *ptr, uint8_t
     return (cm_mop){ .kind = CM_MOP_MEM, .is_use = true, .size = sz, .u.mem = mem };
 }
 
+// ---------------------------------------------------------------------------
+// SysV aggregate-by-value support (eightbyte split / SSE / sret / byval).
+// ---------------------------------------------------------------------------
+
+// Padded byte size of an aggregate (or scalar) type.
+static uint64_t agg_size(const cm_target_desc *t, const cm_type *ty) {
+    uint64_t sz; uint32_t al; cm_target_type_size_align(t, ty, &sz, &al);
+    return sz;
+}
+
+// [base_vreg + disp] memory operand of a given size.
+static cm_mop mem_base_disp(cm_vreg base, int32_t disp, uint8_t sz) {
+    cm_mem mem = { .base = base, .index = CM_VREG_NONE, .disp = disp, .scale = 1 };
+    return (cm_mop){ .kind = CM_MOP_MEM, .is_use = true, .size = sz, .u.mem = mem };
+}
+
+// store integer preg `src` (size) into [base_vreg + disp].
+static void st_int_mem(isel_ctx *c, cm_mir_block *b, uint32_t src,
+                       cm_vreg base, int32_t disp, uint8_t sz) {
+    cm_mir_inst *m = cm_mir_emit(c->mf, b, X86_MOV, 2);
+    cm_mop d = mem_base_disp(base, disp, sz); d.is_def = true; d.is_use = false;
+    m->operands[0] = d;
+    m->operands[1] = cm_mop_preg(src, false, true, sz);
+}
+// load [base_vreg + disp] (size) into integer preg `dst`.
+static void ld_int_mem(isel_ctx *c, cm_mir_block *b, uint32_t dst,
+                       cm_vreg base, int32_t disp, uint8_t sz) {
+    cm_mir_inst *m = cm_mir_emit(c->mf, b, X86_MOV, 2);
+    m->operands[0] = cm_mop_preg(dst, true, false, sz < 4 ? 4 : sz);
+    m->operands[1] = mem_base_disp(base, disp, sz);
+}
+// movsd [base_vreg + disp] -> xmm preg (8 bytes).
+static void ld_xmm_mem(isel_ctx *c, cm_mir_block *b, uint32_t xmm,
+                       cm_vreg base, int32_t disp) {
+    cm_mir_inst *m = cm_mir_emit(c->mf, b, X86_MOVSD_LOAD, 2);
+    m->operands[0] = cm_mop_preg(xmm, true, false, 8);
+    m->operands[1] = mem_base_disp(base, disp, 8);
+}
+// movsd xmm preg -> [base_vreg + disp] (8 bytes).
+static void st_xmm_mem(isel_ctx *c, cm_mir_block *b, uint32_t xmm,
+                       cm_vreg base, int32_t disp) {
+    cm_mir_inst *m = cm_mir_emit(c->mf, b, X86_MOVSD_STORE, 2);
+    cm_mop d = mem_base_disp(base, disp, 8); d.is_def = true; d.is_use = false;
+    m->operands[0] = d;
+    m->operands[1] = cm_mop_preg(xmm, false, true, 8);
+}
+
+// byte-faithful copy of `nbytes` from [src + soff] to [dst + doff] using
+// 8/4/2/1 chunks through a scratch integer vreg. src/dst are vregs (addresses).
+static void block_copy(isel_ctx *c, cm_mir_block *b, cm_vreg dst, int32_t doff,
+                       cm_vreg src, int32_t soff, uint64_t nbytes) {
+    uint64_t off = 0;
+    while (off < nbytes) {
+        uint8_t step = (nbytes - off) >= 8 ? 8 : (nbytes - off) >= 4 ? 4
+                      : (nbytes - off) >= 2 ? 2 : 1;
+        cm_vreg tmp = cm_mir_new_vreg(c->mf, CLS_GR);
+        cm_mir_inst *ld = cm_mir_emit(c->mf, b, X86_MOV, 2);
+        ld->operands[0] = cm_mop_vreg(tmp, true, false, step < 4 ? 4 : step);
+        ld->operands[1] = mem_base_disp(src, soff + (int32_t)off, step);
+        cm_mir_inst *st = cm_mir_emit(c->mf, b, X86_MOV, 2);
+        cm_mop d = mem_base_disp(dst, doff + (int32_t)off, step);
+        d.is_def = true; d.is_use = false;
+        st->operands[0] = d;
+        st->operands[1] = cm_mop_vreg(tmp, false, true, step < 4 ? 4 : step);
+        off += step;
+    }
+}
+
+// Address (into a fresh vreg) of value `ptr` (an alloca slot or general ptr).
+static cm_vreg addr_of(isel_ctx *c, cm_mir_block *b, const cm_value *ptr) {
+    if (ptr->kind == CM_VAL_INST && ptr->u.inst->op == CM_OP_ALLOCA) {
+        cm_vreg r = cm_mir_new_vreg(c->mf, CLS_GR);
+        int32_t slot = c->val2slot[ptr->id];
+        cm_mir_inst *in = cm_mir_emit(c->mf, b, X86_LEA, 2);
+        in->operands[0] = cm_mop_vreg(r, true, false, 8);
+        cm_mop fm = { .kind = CM_MOP_FRAME, .is_use = true, .size = 8 };
+        fm.u.frame_slot = (uint32_t)slot;
+        in->operands[1] = fm;
+        return r;
+    }
+    return materialize(c, b, ptr);
+}
+
 static void isel_inst(isel_ctx *c, cm_mir_block *b, const cm_inst *in) {
     switch (in->op) {
         case CM_OP_ALLOCA: {
@@ -221,6 +327,49 @@ static void isel_inst(isel_ctx *c, cm_mir_block *b, const cm_inst *in) {
             return;
         }
         case CM_OP_STORE: {
+            const cm_value *sv = in->operands[0];
+            // Aggregate store: either reconstruct an incoming struct PARAMETER
+            // from its SysV argument registers (the param-prologue copy of a
+            // CM_VAL_ARG), or a general struct-to-struct copy (rvalue == address).
+            if (ty_is_aggregate(sv->type)) {
+                const cm_value *dstp = in->operands[1];
+                cm_vreg dst = addr_of(c, b, dstp);
+                uint64_t osz = agg_size(c->t, sv->type);
+                if (sv->kind == CM_VAL_ARG && sv->u.arg.index < c->nparm) {
+                    uint32_t pi = sv->u.arg.index;
+                    if (c->parm_byref[pi]) {
+                        // MEMORY-class: arg arrived as a byval copy on the caller
+                        // stack at [rbp + parm_stkoff]. Copy it into the dest.
+                        cm_vreg srcb = cm_mir_new_vreg(c->mf, CLS_GR);
+                        cm_mir_inst *lea = cm_mir_emit(c->mf, b, X86_LEA, 2);
+                        lea->operands[0] = cm_mop_vreg(srcb, true, false, 8);
+                        cm_mem sm = { .base = X64_RBP, .base_is_preg = true,
+                                      .index = CM_VREG_NONE, .disp = c->parm_stkoff[pi],
+                                      .scale = 1 };
+                        lea->operands[1] = (cm_mop){ .kind = CM_MOP_MEM, .is_use = true,
+                                                     .size = 8, .u.mem = sm };
+                        block_copy(c, b, dst, 0, srcb, 0, osz);
+                    } else {
+                        // In-register: store each eightbyte from its INTEGER/SSE
+                        // arg reg into the destination object.
+                        const uint8_t *iargs = c->t->cc.int_arg_regs;
+                        uint8_t ni = c->parm_ireg[pi], ns = c->parm_sse[pi];
+                        uint8_t nparts = (uint8_t)((osz + 7) / 8); if (!nparts) nparts = 1;
+                        for (uint8_t p = 0; p < nparts; p++) {
+                            uint64_t rem = osz - (uint64_t)p * 8u;
+                            uint8_t step = rem >= 8 ? 8 : (uint8_t)rem;
+                            if (c->parm_loc[pi*2+p] == CM_ARG_SSE)
+                                st_xmm_mem(c, b, X64_XMM0 + (ns++), dst, (int32_t)(p * 8));
+                            else
+                                st_int_mem(c, b, iargs[ni++], dst, (int32_t)(p * 8), step);
+                        }
+                    }
+                } else {
+                    cm_vreg srcb = addr_of(c, b, sv);
+                    block_copy(c, b, dst, 0, srcb, 0, osz);
+                }
+                return;
+            }
             uint8_t sz = ty_size(c->t, in->operands[0]->type);
             cm_vreg src = materialize(c, b, in->operands[0]);
             cm_mop mem = ptr_mem(c, b, in->operands[1], sz);
@@ -298,6 +447,10 @@ static void isel_inst(isel_ctx *c, cm_mir_block *b, const cm_inst *in) {
                 cm_mir_inst *mc = cm_mir_emit(c->mf, b, X86_MOV, 2);
                 mc->operands[0] = cm_mop_preg(X64_RCX, true, false, sz);
                 mc->operands[1] = cm_mop_vreg(rhs, false, true, sz);
+                // Pin the count into RCX: mark RCX clobbered so regalloc keeps any
+                // other value live across the shift OUT of RCX (else the move here
+                // would silently overwrite it).
+                mc->implicit_defs = (1ull<<X64_RCX);
                 cm_mir_inst *sh = cm_mir_emit(c->mf, b, binop_for(in->op), 2);
                 sh->operands[0] = cm_mop_vreg(dst, true, true, sz);
                 sh->operands[1] = cm_mop_preg(X64_RCX, false, true, 1); // %cl
@@ -416,23 +569,83 @@ static void isel_inst(isel_ctx *c, cm_mir_block *b, const cm_inst *in) {
             const cm_value *callee = in->operands[0];
             uint32_t nargs = in->num_operands - 1;
             const uint8_t *iargs = cc->t->cc.int_arg_regs;
-            uint32_t nint = 0;
-            // Aggregate by-value args/returns need SysV eightbyte/sret handling
-            // that this ISel does not implement; refuse rather than miscompile.
-            if (in->x.call.sret || (in->result && ty_is_aggregate(in->result->type))) {
-                isel_errf(cc, "aggregate (struct/union) by-value return"); return;
+            const cm_type *fnty = in->x.call.fnty;
+            uint32_t nint = 0, nsse = 0;
+            const cm_type *ret = fnty ? fnty->u.fn.ret : nullptr;
+
+            // sret: a large (>16B) aggregate return uses a hidden pointer in rdi
+            // (the caller's destination object); rax returns it. Consume the
+            // first integer arg reg for it.
+            const cm_value *sret = in->x.call.sret;
+            bool ret_byref = false;
+            if (sret && ret && ty_is_aggregate(ret)) {
+                cm_arg_class rc; cc->t->classify_return(cc->t, ret, &rc);
+                ret_byref = rc.by_ref;
+                if (ret_byref) {
+                    cm_vreg d = addr_of(cc, b, sret);
+                    cm_mir_inst *mv = cm_mir_emit(cc->mf, b, X86_MOV, 2);
+                    mv->is_move = true;
+                    mv->operands[0] = cm_mop_preg(iargs[nint++], true, false, 8);
+                    mv->operands[1] = cm_mop_vreg(d, false, true, 8);
+                }
             }
+
+            // Aggregate ARGUMENTS arrive as pointer-typed values (the "aggregate
+            // rvalue == address" invariant): the formal type (from fnty) decides
+            // by-value handling, NOT av->type (which is a pointer). A variadic
+            // tail arg (i >= nparams) is by value of its own type.
+            uint32_t nformal = fnty ? fnty->u.fn.nparams : 0;
+            // First pass over args to size the outgoing MEMORY (byval) stack area.
+            uint32_t stk = 0;
+            for (uint32_t i = 0; i < nargs; i++) {
+                const cm_type *ft = (i < nformal) ? fnty->u.fn.params[i] : nullptr;
+                if (!ft || !ty_is_aggregate(ft)) continue;
+                cm_arg_class ac; cc->t->classify_arg(cc->t, ft, &ac);
+                if (ac.by_ref) stk += (uint32_t)((agg_size(cc->t, ft) + 7u) & ~7u);
+            }
+            if (stk > cc->mf->outgoing_args) cc->mf->outgoing_args = stk;
+            uint32_t stkoff = 0;
+
             for (uint32_t i = 0; i < nargs; i++) {
                 const cm_value *av = in->operands[1 + i];
-                if (ty_is_aggregate(av->type)) {
-                    isel_errf(cc, "aggregate (struct/union) by-value argument"); return;
+                const cm_type *ft = (i < nformal) ? fnty->u.fn.params[i] : av->type;
+                if (ft && ty_is_aggregate(ft)) {
+                    cm_arg_class ac; cc->t->classify_arg(cc->t, ft, &ac);
+                    cm_vreg srcb = addr_of(cc, b, av);   // av is &object
+                    uint64_t osz = agg_size(cc->t, ft);
+                    if (ac.by_ref) {
+                        // MEMORY-class: copy the object onto the outgoing stack
+                        // area at [%rsp + stkoff]; the callee reads it there.
+                        cm_vreg rspv = cm_mir_new_vreg(cc->mf, CLS_GR);
+                        cm_mir_inst *mv = cm_mir_emit(cc->mf, b, X86_MOV, 2);
+                        mv->is_move = true;
+                        mv->operands[0] = cm_mop_vreg(rspv, true, false, 8);
+                        mv->operands[1] = cm_mop_preg(X64_RSP, false, true, 8);
+                        block_copy(cc, b, rspv, (int32_t)stkoff, srcb, 0, osz);
+                        stkoff += (uint32_t)((osz + 7u) & ~7u);
+                    } else {
+                        uint8_t nparts = (uint8_t)((osz + 7) / 8); if (!nparts) nparts = 1;
+                        for (uint8_t p = 0; p < nparts; p++) {
+                            uint64_t rem = osz - (uint64_t)p * 8u;
+                            uint8_t step = rem >= 8 ? 8 : (uint8_t)rem;
+                            if (ac.loc[p] == CM_ARG_SSE)
+                                ld_xmm_mem(cc, b, X64_XMM0 + (nsse++), srcb, (int32_t)(p * 8));
+                            else
+                                ld_int_mem(cc, b, iargs[nint++], srcb, (int32_t)(p * 8), step);
+                        }
+                    }
+                } else if (ty_is_fp(av->type)) {
+                    // Scalar floating-point arguments need an xmm move the integer
+                    // backend lacks; refuse rather than silently miscompile.
+                    isel_errf(cc, "scalar floating-point call argument"); return;
+                } else {
+                    uint8_t sz = ty_size(cc->t, av->type);
+                    cm_vreg src = materialize(cc, b, av);
+                    cm_mir_inst *mv = cm_mir_emit(cc->mf, b, X86_MOV, 2);
+                    mv->operands[0] = cm_mop_preg(iargs[nint], true, false, sz < 4 ? 4 : sz);
+                    mv->operands[1] = cm_mop_vreg(src, false, true, sz);
+                    nint++;
                 }
-                uint8_t sz = ty_size(cc->t, av->type);
-                cm_vreg src = materialize(cc, b, av);
-                cm_mir_inst *mv = cm_mir_emit(cc->mf, b, X86_MOV, 2);
-                mv->operands[0] = cm_mop_preg(iargs[nint], true, false, sz < 4 ? 4 : sz);
-                mv->operands[1] = cm_mop_vreg(src, false, true, sz);
-                nint++;
             }
             cc->mf->made_call = true;
             cm_mir_inst *cl = cm_mir_emit(cc->mf, b, X86_CALL, 1);
@@ -445,7 +658,46 @@ static void isel_inst(isel_ctx *c, cm_mir_block *b, const cm_inst *in) {
                 cm_vreg cr = materialize(cc, b, callee);
                 cl->operands[0] = cm_mop_vreg(cr, false, true, 8);
             }
-            if (in->result) {
+            // Aggregate return: write the small (in-reg) result into [sret].
+            if (sret && ret && ty_is_aggregate(ret)) {
+                if (!ret_byref) {
+                    cm_arg_class rc; cc->t->classify_return(cc->t, ret, &rc);
+                    uint64_t osz = agg_size(cc->t, ret);
+                    // CAPTURE the INTEGER return regs (rax/rdx) into fresh vregs
+                    // FIRST: computing the dest address uses GR registers and the
+                    // allocator may pick rax/rdx, which would clobber the result
+                    // before we store it. SSE parts stay in xmm (untouched by GR
+                    // address math), so store those directly.
+                    static const uint8_t IRET[2] = { X64_RAX, X64_RDX };
+                    cm_vreg cap[2] = { CM_VREG_NONE, CM_VREG_NONE };
+                    uint8_t ni0 = 0;
+                    for (uint8_t p = 0; p < rc.n_parts; p++) {
+                        if (rc.loc[p] == CM_ARG_SSE) continue;
+                        cm_vreg v = cm_mir_new_vreg(cc->mf, CLS_GR);
+                        cm_mir_inst *mv = cm_mir_emit(cc->mf, b, X86_MOV, 2);
+                        mv->is_move = true;
+                        mv->operands[0] = cm_mop_vreg(v, true, false, 8);
+                        mv->operands[1] = cm_mop_preg(IRET[ni0++], false, true, 8);
+                        cap[p] = v;
+                    }
+                    cm_vreg dst = addr_of(cc, b, sret);
+                    uint8_t ns = 0;
+                    for (uint8_t p = 0; p < rc.n_parts; p++) {
+                        uint64_t rem = osz - (uint64_t)p * 8u;
+                        uint8_t step = rem >= 8 ? 8 : (uint8_t)rem;
+                        if (rc.loc[p] == CM_ARG_SSE) {
+                            st_xmm_mem(cc, b, X64_XMM0 + (ns++), dst, (int32_t)(p * 8));
+                        } else {
+                            cm_mir_inst *m = cm_mir_emit(cc->mf, b, X86_MOV, 2);
+                            cm_mop d = mem_base_disp(dst, (int32_t)(p * 8), step);
+                            d.is_def = true; d.is_use = false;
+                            m->operands[0] = d;
+                            m->operands[1] = cm_mop_vreg(cap[p], false, true, step);
+                        }
+                    }
+                }
+                // by_ref: callee wrote [rdi]; nothing to copy.
+            } else if (in->result) {
                 cm_vreg dst = vreg_of(cc, in->result);
                 uint8_t sz = ty_size(cc->t, in->result->type);
                 cm_mir_inst *mv = cm_mir_emit(cc->mf, b, X86_MOV, 2);
@@ -456,15 +708,66 @@ static void isel_inst(isel_ctx *c, cm_mir_block *b, const cm_inst *in) {
             return;
         }
         case CM_OP_RET: {
+            const cm_type *frt = c->fn->type->u.fn.ret;
             if (in->num_operands == 1) {
-                if (ty_is_aggregate(in->operands[0]->type)) {
-                    isel_errf(c, "aggregate (struct/union) by-value return"); return;
+                if (ty_is_aggregate(frt)) {
+                    // The return value arrives as a POINTER (aggregate rvalue ==
+                    // address); frt is the real aggregate type to classify.
+                    cm_arg_class rc; c->t->classify_return(c->t, frt, &rc);
+                    cm_vreg srcb = addr_of(c, b, in->operands[0]);
+                    uint64_t osz = agg_size(c->t, frt);
+                    if (rc.by_ref) {
+                        // Large: copy into [sret] (the rdi pointer saved at entry);
+                        // rax must return that pointer.
+                        cm_vreg dstb = cm_mir_new_vreg(c->mf, CLS_GR);
+                        cm_mir_inst *ld = cm_mir_emit(c->mf, b, X86_MOV, 2);
+                        ld->operands[0] = cm_mop_vreg(dstb, true, false, 8);
+                        cm_mop fm = { .kind = CM_MOP_FRAME, .is_use = true, .size = 8 };
+                        fm.u.frame_slot = (uint32_t)c->sret_slot;
+                        ld->operands[1] = fm;
+                        block_copy(c, b, dstb, 0, srcb, 0, osz);
+                        cm_mir_inst *rx = cm_mir_emit(c->mf, b, X86_MOV, 2);
+                        rx->operands[0] = cm_mop_preg(X64_RAX, true, false, 8);
+                        cm_mop fm2 = { .kind = CM_MOP_FRAME, .is_use = true, .size = 8 };
+                        fm2.u.frame_slot = (uint32_t)c->sret_slot;
+                        rx->operands[1] = fm2;
+                    } else {
+                        // Small: place eightbytes in rax:rdx / xmm0:xmm1 per class.
+                        // INTEGER parts go via fresh vregs first so loading them
+                        // cannot clobber `srcb` (which the allocator may have put
+                        // in rax/rdx) before every load has read it.
+                        static const uint8_t IRET[2] = { X64_RAX, X64_RDX };
+                        cm_vreg cap[2] = { CM_VREG_NONE, CM_VREG_NONE };
+                        uint8_t step0[2] = { 8, 8 };
+                        uint8_t ns = 0;
+                        for (uint8_t p = 0; p < rc.n_parts; p++) {
+                            uint64_t rem = osz - (uint64_t)p * 8u;
+                            uint8_t step = rem >= 8 ? 8 : (uint8_t)rem; step0[p] = step;
+                            if (rc.loc[p] == CM_ARG_SSE) {
+                                ld_xmm_mem(c, b, X64_XMM0 + (ns++), srcb, (int32_t)(p * 8));
+                            } else {
+                                cm_vreg v = cm_mir_new_vreg(c->mf, CLS_GR);
+                                cm_mir_inst *m = cm_mir_emit(c->mf, b, X86_MOV, 2);
+                                m->operands[0] = cm_mop_vreg(v, true, false, step < 4 ? 4 : step);
+                                m->operands[1] = mem_base_disp(srcb, (int32_t)(p * 8), step);
+                                cap[p] = v;
+                            }
+                        }
+                        uint8_t ni = 0;
+                        for (uint8_t p = 0; p < rc.n_parts; p++) {
+                            if (rc.loc[p] == CM_ARG_SSE) continue;
+                            cm_mir_inst *mv = cm_mir_emit(c->mf, b, X86_MOV, 2);
+                            mv->operands[0] = cm_mop_preg(IRET[ni++], true, false, step0[p] < 4 ? 4 : step0[p]);
+                            mv->operands[1] = cm_mop_vreg(cap[p], false, true, step0[p] < 4 ? 4 : step0[p]);
+                        }
+                    }
+                } else {
+                    uint8_t sz = ty_size(c->t, in->operands[0]->type);
+                    cm_vreg src = materialize(c, b, in->operands[0]);
+                    cm_mir_inst *mv = cm_mir_emit(c->mf, b, X86_MOV, 2);
+                    mv->operands[0] = cm_mop_preg(X64_RAX, true, false, sz);
+                    mv->operands[1] = cm_mop_vreg(src, false, true, sz);
                 }
-                uint8_t sz = ty_size(c->t, in->operands[0]->type);
-                cm_vreg src = materialize(c, b, in->operands[0]);
-                cm_mir_inst *mv = cm_mir_emit(c->mf, b, X86_MOV, 2);
-                mv->operands[0] = cm_mop_preg(X64_RAX, true, false, sz);
-                mv->operands[1] = cm_mop_vreg(src, false, true, sz);
             }
             cm_mir_inst *r = cm_mir_emit(c->mf, b, X86_RET, 0);
             r->is_terminator = true;
@@ -578,24 +881,76 @@ static void isel_inst(isel_ctx *c, cm_mir_block *b, const cm_inst *in) {
         }
     }
 
-    // Entry: copy incoming argument registers into their vregs.
-    if (fn->nblocks > 0) {
-        cm_mir_block *entry = c.mblocks[0];
+    // ---- SysV incoming-argument register assignment ------------------------
+    // Classify each parameter, recording which INTEGER/SSE arg regs (or stack
+    // byval slot) it occupies, so the param-prologue STORE can reconstruct an
+    // aggregate from its registers. Mirrors x64_classify_arg eightbyte rules.
+    c.nparm = fn->nparams;
+    c.parm_ireg   = CM_ARENA_NEW_N(a, uint8_t, c.nparm ? c.nparm : 1);
+    c.parm_sse    = CM_ARENA_NEW_N(a, uint8_t, c.nparm ? c.nparm : 1);
+    c.parm_isagg  = CM_ARENA_NEW_N(a, bool,    c.nparm ? c.nparm : 1);
+    c.parm_byref  = CM_ARENA_NEW_N(a, bool,    c.nparm ? c.nparm : 1);
+    c.parm_stkoff = CM_ARENA_NEW_N(a, int32_t, c.nparm ? c.nparm : 1);
+    c.parm_loc    = CM_ARENA_NEW_N(a, cm_arg_loc, (c.nparm ? c.nparm : 1) * 2);
+
+    const cm_type *frt = fn->type->u.fn.ret;
+    uint8_t nint = 0, nsse = 0;
+    // Large aggregate return consumes rdi (sret hidden pointer); save it.
+    c.has_sret = false;
+    if (ty_is_aggregate(frt)) {
+        cm_arg_class rc; t->classify_return(t, frt, &rc);
+        c.has_sret = rc.by_ref;
+    }
+    cm_mir_block *entry = fn->nblocks > 0 ? c.mblocks[0] : nullptr;
+    if (c.has_sret && entry) {
+        c.sret_slot = (int32_t)cm_mir_new_slot(mf, 8, 8);
         const uint8_t *iargs = t->cc.int_arg_regs;
-        uint32_t nint = 0;
+        cm_mir_inst *mv = cm_mir_emit(mf, entry, X86_MOV, 2);
+        cm_mop d = { .kind = CM_MOP_FRAME, .is_def = true, .size = 8 };
+        d.u.frame_slot = (uint32_t)c.sret_slot;
+        mv->operands[0] = d;
+        mv->operands[1] = cm_mop_preg(iargs[nint++], false, true, 8);
+    }
+
+    // Incoming byval (MEMORY-class) params live above the return address; the
+    // first is at [rbp+16] (saved rbp + return addr = 16 bytes).
+    int32_t in_stk = 16;
+    for (uint32_t i = 0; i < fn->nparams; i++) {
+        const cm_value *p = fn->params[i];
+        c.parm_isagg[i] = ty_is_aggregate(p->type);
+        c.parm_byref[i] = false;
+        c.parm_ireg[i] = nint; c.parm_sse[i] = nsse;
+        c.parm_loc[i*2+0] = CM_ARG_INTEGER; c.parm_loc[i*2+1] = CM_ARG_INTEGER;
+        if (c.parm_isagg[i]) {
+            cm_arg_class ac; t->classify_arg(t, p->type, &ac);
+            if (ac.by_ref) {
+                c.parm_byref[i] = true;
+                c.parm_stkoff[i] = in_stk;
+                in_stk += (int32_t)((agg_size(t, p->type) + 7u) & ~7u);
+            } else {
+                for (uint8_t q = 0; q < ac.n_parts && q < 2; q++) {
+                    c.parm_loc[i*2+q] = ac.loc[q];
+                    if (ac.loc[q] == CM_ARG_SSE) nsse++; else nint++;
+                }
+            }
+        } else {
+            nint++;   // one integer reg per scalar (floats unsupported on x86 path)
+        }
+    }
+
+    // Entry: copy incoming SCALAR argument registers into their vregs. Aggregate
+    // params are reconstructed by the param-prologue STORE handler from regs.
+    if (entry) {
+        const uint8_t *iargs = t->cc.int_arg_regs;
         for (uint32_t i = 0; i < fn->nparams; i++) {
             const cm_value *p = fn->params[i];
-            if (ty_is_aggregate(p->type)) {
-                isel_errf(&c, "aggregate (struct/union) by-value parameter");
-                return nullptr;
-            }
+            if (c.parm_isagg[i]) continue;
             uint8_t sz = ty_size(t, p->type);
             cm_vreg dst = vreg_of(&c, p);
             cm_mir_inst *mv = cm_mir_emit(mf, entry, X86_MOV, 2);
             mv->is_move = true;
             mv->operands[0] = cm_mop_vreg(dst, true, false, sz < 4 ? 4 : sz);
-            mv->operands[1] = cm_mop_preg(iargs[nint], false, true, sz < 4 ? 4 : sz);
-            nint++;
+            mv->operands[1] = cm_mop_preg(iargs[c.parm_ireg[i]], false, true, sz < 4 ? 4 : sz);
         }
     }
 

@@ -321,6 +321,11 @@ typedef struct {
     bool         pending_include;
     cm_resolved_header pending;
     bool         pending_is_next;
+    // One-token seed for the streaming macro-expansion source: the first token
+    // of a logical line is read by the main loop before expansion begins; it is
+    // handed to the expander via this slot before the source pulls more tokens.
+    bool         src_have_seed;
+    cm_pptok     src_seed;
 } cm_reader;
 
 static cm_pptok reader_next(cm_reader *r) {
@@ -519,18 +524,48 @@ static void reader_do_pragma_operator(cm_reader *r, cm_strid str_spelling,
     (void)cm_directive_line(d->dp, (const cm_pptok *)ptoks.data, ptoks.len, at);
 }
 
-static void reader_emit_expanded(cm_reader *r, const cm_pptok *toks, size_t n) {
+// Streaming source for macro-expanding one logical line. Yields the seed token
+// (the line's first token, already read by the main loop) once, then pulls raw
+// pp-tokens from the current file frame. Argument-list collection inside a
+// function-like macro therefore continues across physical newlines (docs/04
+// §4.5). At frame EOF it leaves the EOF token in the lookahead (returns it) so
+// the main loop still observes it and pops the frame.
+static cm_pptok reader_line_src(void *ctx) {
+    cm_reader *r = ctx;
+    if (r->src_have_seed) {
+        r->src_have_seed = false;
+        return r->src_seed;
+    }
+    cm_pptok t = reader_peek(r);
+    if (t.kind == CM_PPTOK_EOF) return t;   // leave EOF in lookahead
+    return reader_next(r);
+}
+
+static void reader_emit_run(cm_reader *r, const cm_pptok *et, size_t n);
+
+// Expand the logical line whose first token is `first` (already consumed from
+// the frame), collecting continuation tokens across newlines as needed, then
+// emit the expanded run. The terminating top-level NEWLINE (if any) is emitted
+// by the streaming expander and forwarded here.
+static void reader_emit_line(cm_reader *r, cm_pptok first) {
     cm_cppdrv *d = r->d;
-    if (n == 0) return;
     cm_vec exp; cm_vec_init(&exp, sizeof(cm_pptok), d->arena);
-    (void)cm_macro_expand_run(d->me, toks, n, &exp);
-    const cm_pptok *et = (const cm_pptok *)exp.data;
-    for (size_t i = 0; i < exp.len; i++) {
+    r->src_have_seed = true;
+    r->src_seed = first;
+    bool hit_eof = false;
+    (void)cm_macro_expand_stream(d->me, reader_line_src, r, &exp, &hit_eof);
+    r->src_have_seed = false;
+    reader_emit_run(r, (const cm_pptok *)exp.data, exp.len);
+}
+
+static void reader_emit_run(cm_reader *r, const cm_pptok *et, size_t n) {
+    cm_cppdrv *d = r->d;
+    for (size_t i = 0; i < n; i++) {
         if (et[i].kind == CM_PPTOK_IDENT && et[i].spelling == d->id_Pragma &&
-            i + 1 < exp.len && et[i + 1].kind == CM_PPTOK_PUNCT &&
+            i + 1 < n && et[i + 1].kind == CM_PPTOK_PUNCT &&
             et[i + 1].punct == CM_PUNCT_LPAREN &&
-            i + 2 < exp.len && et[i + 2].kind == CM_PPTOK_STRINGLIT &&
-            i + 3 < exp.len && et[i + 3].kind == CM_PPTOK_PUNCT &&
+            i + 2 < n && et[i + 2].kind == CM_PPTOK_STRINGLIT &&
+            i + 3 < n && et[i + 3].kind == CM_PPTOK_PUNCT &&
             et[i + 3].punct == CM_PUNCT_RPAREN) {
             reader_do_pragma_operator(r, et[i + 2].spelling, et[i].range.begin);
             i += 3;
@@ -615,8 +650,6 @@ static cm_status reader_on_pragma(void *ctx, const cm_pptok *toks, size_t n,
 
 static void reader_run(cm_reader *r) {
     cm_cppdrv *d = r->d;
-    cm_vec linebuf;
-    cm_vec_init(&linebuf, sizeof(cm_pptok), d->arena);
 
     while (r->depth > 0) {
         cm_pptok t = reader_next(r);
@@ -680,17 +713,21 @@ static void reader_run(cm_reader *r) {
             continue;
         }
 
-        cm_vec_clear(&linebuf);
-        cm_vec_push_value(&linebuf, &t);
-        for (;;) {
-            cm_pptok nx = reader_peek(r);
-            if (nx.kind == CM_PPTOK_NEWLINE || nx.kind == CM_PPTOK_EOF) break;
-            if (nx.at_bol) break;
-            cm_vec_push_value(&linebuf, &nx);
-            (void)reader_next(r);
-        }
         if (cm_directive_is_live(d->dp)) {
-            reader_emit_expanded(r, (const cm_pptok *)linebuf.data, linebuf.len);
+            // Stream-expand the logical line starting at `t`, pulling
+            // continuation tokens across newlines so a function-like macro
+            // invocation whose argument list spans lines is gathered correctly
+            // (docs/04 §4.5). The terminating top-level NEWLINE is emitted by
+            // the expander.
+            reader_emit_line(r, t);
+        } else {
+            // Dead region: skip the rest of this physical line (no expansion).
+            for (;;) {
+                cm_pptok nx = reader_peek(r);
+                if (nx.kind == CM_PPTOK_NEWLINE || nx.kind == CM_PPTOK_EOF) break;
+                if (nx.at_bol) break;
+                (void)reader_next(r);
+            }
         }
     }
 

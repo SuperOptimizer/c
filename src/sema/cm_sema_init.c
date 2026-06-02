@@ -85,6 +85,46 @@ static int64_t array_len(cm_sema *s, cm_type *d) {
     return (int64_t)cm_apint_to_u64(v);
 }
 
+// Byte size of a (complete) element type, for deducing an unsized array's bound
+// from its initializer. Scalars read the target layout; an already-laid-out
+// aggregate/array reads its cached `size`. Returns 0 if not statically known
+// (caller then leaves the array unsized — codegen still sizes the slot from the
+// initializer element count, this only feeds sizeof/_Alignof).
+static uint32_t init_elem_size(cm_sema *s, cm_type *elem) {
+    cm_type *d = desugar(s, elem);
+    if (!d) return 0;
+    if (d->kind == CM_TYPE_POINTER || d->kind == CM_TYPE_NULLPTR_T)
+        return cm_sema_target(s)->pointer_size;
+    if ((uint32_t)d->kind < CM_TYPE__BUILTIN_COUNT) {
+        uint16_t sz = cm_target_size_of(cm_sema_target(s), d->kind);
+        return sz;
+    }
+    if (d->size != CM_SIZE_UNKNOWN) return d->size;
+    return 0;
+}
+
+// Record an unsized array's deduced bound (`count` elements) onto the type node
+// so sizeof/_Alignof and the codegen size queries answer correctly. No-op when
+// the array already has a size or the element size is not statically known.
+static void deduce_array_size(cm_sema *s, cm_type *d, int64_t count) {
+    if (!d || d->kind != CM_TYPE_ARRAY) return;
+    if (d->size != CM_SIZE_UNKNOWN) return;          // already sized
+    if (count < 0) return;
+    uint32_t esz = init_elem_size(s, d->u.array.elem);
+    if (esz == 0) return;
+    uint64_t total = (uint64_t)esz * (uint64_t)count;
+    if (total >= CM_SIZE_UNKNOWN) return;            // overflow guard
+    d->size = (uint32_t)total;
+    if (d->align == 0) {
+        cm_type *de = desugar(s, d->u.array.elem);
+        if (de && (uint32_t)de->kind < CM_TYPE__BUILTIN_COUNT)
+            d->align = cm_target_align_of(cm_sema_target(s), de->kind);
+        else if (de && de->align)
+            d->align = de->align;
+        if (d->align == 0) d->align = esz ? esz : 1u;
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Forward decls.
 // ---------------------------------------------------------------------------
@@ -121,6 +161,17 @@ static cm_status check_scalar(cm_sema *s, cm_type *d, cm_ast_node *init,
         }
     }
     if (!value) return CM_OK;
+
+    // Type the value expression so its sub-tree (member accesses, calls, casts,
+    // etc.) carries result types and inner implicit conversions for codegen. The
+    // decl checker only folds constant initializers; a runtime scalar initializer
+    // would otherwise reach the lowerer untyped. Any top-level conversion-to-target
+    // wrapper is re-derived by the lowerer against the member type, so we type the
+    // node in place and do not need to splice a replacement into the parent.
+    {
+        cm_ast_node *typed = value;
+        (void)sema_type_expr(s, value, &typed);
+    }
 
     if (require_const || constexpr_ctx) {
         cm_const_value cv;
@@ -179,7 +230,11 @@ static bool init_is_string_for_array(cm_sema *s, cm_type *d, cm_ast_node *init,
 
 static cm_status check_string_init(cm_sema *s, cm_type *d, cm_ast_node *str) {
     int64_t n = array_len(s, d);
-    if (n < 0) return CM_OK;   // unsized array: takes the string length
+    if (n < 0) {
+        // Unsized array takes the string length (including the terminating NUL).
+        deduce_array_size(s, d, (int64_t)str->u.lit.unit_count);
+        return CM_OK;
+    }
     const cm_literal *lit = &str->u.lit;
     // unit_count includes the terminating NUL (per cm_token.h). A char array of
     // size N may hold a string of up to N units; N == count-1 drops just the NUL
@@ -382,8 +437,11 @@ static cm_status check_aggregate(cm_sema *s, cm_type *d, cm_ast_node *list,
             }
         }
     }
-    // Unsized array: record the implied length is fine; missing trailing elements
-    // are zero-initialized (no diagnostic). Nothing else to enforce here.
+    // Unsized array: the highest index touched implies the bound; missing
+    // trailing elements are zero-initialized (no diagnostic). Record the
+    // deduced size so sizeof/_Alignof on the object answer correctly.
+    if (st.is_array && st.arr_len < 0)
+        deduce_array_size(s, d, st.max_seen);
     return worst;
 }
 
@@ -411,6 +469,15 @@ static cm_status check_init(cm_sema *s, cm_type *target, cm_ast_node *init,
             idiag(s, init, CM_DIAG_INIT_STR_TYPE,
                   "array initializer must be an initializer list or string literal");
             return CM_ERR_VERIFY;
+        }
+        // Struct/union copy-init from an expression (e.g. `(T){ .x = ... }` or a
+        // call returning the aggregate). Type the expression so its sub-tree
+        // (compound literals, calls, member accesses, casts) carries result types
+        // and implicit conversions; an untyped node would otherwise reach the
+        // lowerer. Type compatibility itself is the decl checker's concern.
+        {
+            cm_ast_node *typed = init;
+            (void)sema_type_expr(s, init, &typed);
         }
         if (require_const) {
             cm_const_value cv;

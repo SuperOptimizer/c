@@ -39,8 +39,13 @@ static const char *const X64_CC[10] = {
     "e","ne","l","le","g","ge","b","be","a","ae",
 };
 
+static const char *const X64_XMM[16] = {
+    "%xmm0","%xmm1","%xmm2","%xmm3","%xmm4","%xmm5","%xmm6","%xmm7",
+    "%xmm8","%xmm9","%xmm10","%xmm11","%xmm12","%xmm13","%xmm14","%xmm15",
+};
+
 static const char *reg_name(uint32_t pr, uint8_t size) {
-    if (pr >= 16) return "%xmm0";  // simplistic; fp not in M4 exec subset
+    if (pr >= 16) return X64_XMM[(pr - 16) & 15];
     switch (size) {
         case 1: return X64_R8L[pr];
         case 2: return X64_R16[pr];
@@ -69,8 +74,12 @@ static void x86_pei(cm_mir_func *f, uint32_t ncsr) {
         f->slots[i].offset = -(int32_t)off;   // below rbp + csr area
         f->slots[i].assigned = true;
     }
+    // Outgoing MEMORY-class call-arg area sits at the very BOTTOM of the frame
+    // (lowest addresses == the call-time rsp), below all locals; it is addressed
+    // as [%rsp + k]. Reserve it as part of frame_size after the locals.
+    uint32_t outgoing = (f->outgoing_args + 15u) & ~15u;
     // Local area size (excludes csr pushes), 16-byte aligned for SysV call sites.
-    uint32_t local = off - base;
+    uint32_t local = (off - base) + outgoing;
     local = (local + 15u) & ~15u;
     // SysV: rsp must be 16-byte aligned immediately before any `call`. At entry
     // rsp ≡ 8 (mod 16); `pushq %rbp` makes it ≡ 0; each of the `ncsr`
@@ -263,6 +272,13 @@ static void emit_inst(const cm_mir_func *f, cm_bytes *out, const cm_mir_inst *in
             cm_text_putc(out, '\n');
             break;
         }
+        case X86_MOVSD_LOAD: case X86_MOVSD_STORE:
+            cm_text_puts(out, "\tmovsd\t");
+            emit_operand(f, out, &in->operands[1]);
+            cm_text_puts(out, ", ");
+            emit_operand(f, out, &in->operands[0]);
+            cm_text_putc(out, '\n');
+            break;
         case X86_JMP:
             cm_text_puts(out, "\tjmp\t");
             emit_operand(f, out, &in->operands[0]);

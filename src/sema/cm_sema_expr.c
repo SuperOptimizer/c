@@ -700,7 +700,14 @@ static cm_status type_expr(cm_sema *s, cm_ast_node *expr, cm_ast_node **out) {
             if (lt && (lt->quals & CM_QUAL_CONST))
                 sema_err(s, expr->range,
                          CM_SV("assignment to a 'const'-qualified type"));
-            if (lt && rt) {
+            // Pointer arithmetic compound assignment: `p += n` / `p -= n` where
+            // p is an object pointer and n is an integer (C23 6.5.16.2). The
+            // result keeps p's type; n is not converted to the pointer type.
+            bool ptr_arith_compound =
+                (expr->u.binop.op == CM_TOK_PLUSEQ ||
+                 expr->u.binop.op == CM_TOK_MINUSEQ) &&
+                lt && rt && is_pointer(lt) && cm_type_is_integer(rt);
+            if (lt && rt && !ptr_arith_compound) {
                 bool ok = false;
                 if (cm_type_is_arithmetic(lt) && cm_type_is_arithmetic(rt)) ok = true;
                 else if (is_pointer(lt) && (is_pointer(rt) ||

@@ -132,6 +132,18 @@ void cm_macro_pop (cm_macro_engine *me, cm_strid name);
                                             const cm_pptok *in, size_t n,
                                             void *out_vec /* cm_vec<cm_pptok>* */);
 
+// Streaming expansion of ONE logical line. `src(src_ctx)` yields the next raw
+// pp-token (returning a CM_PPTOK_EOF token at end of input); the engine pulls
+// tokens lazily so a function-like macro invocation whose argument list spans
+// physical newlines is collected correctly (docs/04 §4.5). Expansion stops at
+// the first TOP-LEVEL newline (which is emitted into `out`) or at EOF. The
+// expanded cm_pptok run is appended to `out` (a cm_vec<cm_pptok>). On return,
+// `*hit_eof` (optional) is set true iff the source reached EOF before a
+// top-level newline.
+[[nodiscard]] cm_status cm_macro_expand_stream(
+    cm_macro_engine *me, cm_pptok (*src)(void *ctx), void *src_ctx,
+    void *out_vec /* cm_vec<cm_pptok>* */, bool *hit_eof);
+
 // Stable-sorted (-dM) dump key support: visit all macro names in byte order.
 // `fn` is called once per defined macro with its name id and definition. The
 // engine sorts by interned bytes (never by id) per the determinism contract.

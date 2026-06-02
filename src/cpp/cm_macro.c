@@ -1164,6 +1164,21 @@ cm_status cm_macro_expand_run(cm_macro_engine *me, const cm_pptok *in, size_t n,
     return CM_OK;
 }
 
+cm_status cm_macro_expand_stream(cm_macro_engine *me, cm__src_fn src,
+                                 void *src_ctx, void *out_vec, bool *hit_eof) {
+    if (!me || !src || !out_vec) return CM_ERR_INVALID_ARG;
+    cm_vec *dst = (cm_vec *)out_vec;
+    cm__strm s;
+    cm__strm_init(&s, me, src, src_ctx, /*stop_nl=*/true);
+    cm_vec mout; cm_vec_init(&mout, sizeof(cm__mtok), me->arena);
+    size_t budget = CM_MACRO_OUTPUT_CAP;
+    cm_status st = cm__expand_stream(me, &s, &mout, &budget);
+    for (size_t i = 0; i < mout.len; i++)
+        CM_VEC_PUSH(dst, cm_pptok, CM_VEC_AT(&mout, cm__mtok, i).tok);
+    if (hit_eof) *hit_eof = s.src_done && !s.hit_nl;
+    return st;
+}
+
 // ===========================================================================
 // -dM dump: stable sort by interned macro NAME bytes (docs/02 §7.3).
 // ===========================================================================

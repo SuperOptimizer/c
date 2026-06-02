@@ -129,7 +129,8 @@ static void x86_pei_layout(cm_mir_func *f, uint32_t ncsr) {
         f->slots[i].offset = -(int32_t)off;
         f->slots[i].assigned = true;
     }
-    uint32_t local = off - base;
+    uint32_t outgoing = (f->outgoing_args + 15u) & ~15u;  // bottom-of-frame [rsp+k]
+    uint32_t local = (off - base) + outgoing;
     local = (local + 15u) & ~15u;
     if (ncsr & 1u) local += 8u;
     f->frame_size = local;
@@ -303,6 +304,13 @@ static cm_status enc_lea(x86_enc *e, const cm_mir_inst *in) {
         encode_mem_rbp(&e->buf, rd, e->f->slots[src->u.frame_slot].offset);
         return CM_OK;
     }
+    if (src->kind == CM_MOP_MEM) {                   // lea disp(%base), reg
+        uint32_t base = mem_base_reg(e->f, &src->u.mem);
+        rex(&e->buf, true, rd, 0, base);
+        emit8(&e->buf, 0x8D);
+        encode_mem_base(&e->buf, rd, base, src->u.mem.disp);
+        return CM_OK;
+    }
     return CM_ERR_UNSUPPORTED;
 }
 
@@ -427,6 +435,27 @@ static cm_status enc_call(x86_enc *e, const cm_mir_inst *in) {
     return CM_OK;
 }
 
+// movsd between an xmm physreg and memory ([rbp+disp] frame slot or [base+disp]).
+// load:  F2 0F 10 /r   xmm <- mem      (op0 = xmm preg, op1 = mem/frame)
+// store: F2 0F 11 /r   mem <- xmm      (op0 = mem/frame, op1 = xmm preg)
+static cm_status enc_movsd_mem(x86_enc *e, const cm_mir_inst *in, bool store) {
+    const cm_mop *xm  = store ? &in->operands[1] : &in->operands[0];
+    const cm_mop *mem = store ? &in->operands[0] : &in->operands[1];
+    uint32_t x = xm->u.preg;            // 16..23 for xmm0..7
+    uint8_t  xr = (uint8_t)(x - 16u);   // modrm.reg = xmm number (0..7)
+    emit8(&e->buf, 0xF2);
+    uint32_t base = (mem->kind == CM_MOP_FRAME) ? X64_RBP
+                                                : mem_base_reg(e->f, &mem->u.mem);
+    if (base >= 8) emit8(&e->buf, 0x41);   // REX.B for r8..r15 base
+    emit8(&e->buf, 0x0F);
+    emit8(&e->buf, store ? 0x11 : 0x10);
+    if (mem->kind == CM_MOP_FRAME)
+        encode_mem_rbp(&e->buf, xr, e->f->slots[mem->u.frame_slot].offset);
+    else
+        encode_mem_base(&e->buf, xr, base, mem->u.mem.disp);
+    return CM_OK;
+}
+
 static cm_status enc_push_pop(x86_enc *e, uint32_t r, bool push) {
     if (r >= 8) emit8(&e->buf, 0x41);   // REX.B for r8..r15
     emit8(&e->buf, (uint8_t)((push ? 0x50 : 0x58) + (r & 7)));
@@ -541,6 +570,8 @@ cm_status cm_x86_encode_func(const cm_mir_func *cf, const cm_mc_sink *sink,
                 case X86_SETCC:  s = enc_setcc(&e, in); break;
                 case X86_CMOVCC: s = enc_cmovcc(&e, in); break;
                 case X86_CALL:   s = enc_call(&e, in); break;
+                case X86_MOVSD_LOAD:  s = enc_movsd_mem(&e, in, false); break;
+                case X86_MOVSD_STORE: s = enc_movsd_mem(&e, in, true);  break;
                 case X86_JMP:
                 case X86_JCC:    s = enc_branch(&e, in, &brs, &nbr, &brcap); break;
                 case X86_RET:    enc_epilogue(&e); break;

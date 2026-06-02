@@ -37,6 +37,12 @@ typedef enum cm_x86_op : uint16_t {
     X86_RET,
     X86_JMP,        // operand[0] = label
     X86_JCC,        // operand[0] = label, operand[1] = imm condition code
+    // ---- SSE moves used ONLY on the aggregate (SysV SSE-eightbyte) path ----
+    // These move an 8-byte eightbyte between memory and a *fixed* xmm physreg
+    // (xmm0..7). They never reference vregs, so the integer regallocator needs
+    // no XMM class. operand[0]=dst, operand[1]=src (MIR convention).
+    X86_MOVSD_LOAD,  // movsd  mem/frame -> xmm   (operand0=preg xmm, operand1=mem/frame)
+    X86_MOVSD_STORE, // movsd  xmm -> mem/frame   (operand0=mem/frame, operand1=preg xmm)
     X86__COUNT,
 } cm_x86_op;
 

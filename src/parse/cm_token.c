@@ -355,6 +355,78 @@ static void decode_char_literal(const char *s, size_t len, cm_literal *lit) {
     lit->v.u64 = v;
 }
 
+// Decode one string-literal spelling `s` (length `len`, including any encoding
+// prefix and the surrounding double quotes) into narrow bytes, appending to
+// *buf (grown from `arena`). *n is the current length; *cap the capacity.
+// Escape sequences (\n, \t, \xNN, octal, etc.) are translated to single bytes.
+// Only the body between the quotes is emitted; the terminating NUL is added by
+// the caller once after all adjacent literals are concatenated.
+static void decode_string_spelling(cm_arena *arena, const char *s, size_t len,
+                                   uint8_t **buf, size_t *n, size_t *cap) {
+    size_t i = 0;
+    // Skip an encoding prefix (L, u, U, u8) before the opening quote.
+    if (i < len && (s[i] == 'L' || s[i] == 'u' || s[i] == 'U')) {
+        if (s[i] == 'u' && i + 1 < len && s[i + 1] == '8') i += 2; else i += 1;
+    }
+    if (i < len && s[i] == '"') ++i;
+    while (i < len && s[i] != '"') {
+        uint8_t ch;
+        if (s[i] == '\\' && i + 1 < len) {
+            ++i;
+            char e = s[i++];
+            switch (e) {
+                case 'n': ch = '\n'; break;
+                case 't': ch = '\t'; break;
+                case 'r': ch = '\r'; break;
+                case '\\': ch = '\\'; break;
+                case '\'': ch = '\''; break;
+                case '"': ch = '"'; break;
+                case '?': ch = '?'; break;
+                case 'a': ch = '\a'; break;
+                case 'b': ch = '\b'; break;
+                case 'f': ch = '\f'; break;
+                case 'v': ch = '\v'; break;
+                case 'x': {
+                    unsigned v = 0;
+                    while (i < len &&
+                           ((s[i] >= '0' && s[i] <= '9') ||
+                            (s[i] >= 'a' && s[i] <= 'f') ||
+                            (s[i] >= 'A' && s[i] <= 'F'))) {
+                        char h = s[i++];
+                        unsigned d = h <= '9' ? (unsigned)(h - '0')
+                                   : h <= 'F' ? (unsigned)(h - 'A' + 10)
+                                              : (unsigned)(h - 'a' + 10);
+                        v = v * 16u + d;
+                    }
+                    ch = (uint8_t)v;
+                    break;
+                }
+                default:
+                    if (e >= '0' && e <= '7') {
+                        unsigned v = (unsigned)(e - '0');
+                        unsigned k = 1;
+                        while (k < 3 && i < len && s[i] >= '0' && s[i] <= '7') {
+                            v = v * 8u + (unsigned)(s[i++] - '0'); ++k;
+                        }
+                        ch = (uint8_t)v;
+                    } else {
+                        ch = (uint8_t)e;
+                    }
+                    break;
+            }
+        } else {
+            ch = (uint8_t)s[i++];
+        }
+        if (*n == *cap) {
+            size_t nc = *cap ? *cap * 2 : 32;
+            uint8_t *nb = cm_arena_alloc(arena, nc, 1);
+            if (*n) memcpy(nb, *buf, *n);
+            *buf = nb; *cap = nc;
+        }
+        (*buf)[(*n)++] = ch;
+    }
+}
+
 static cm_pptok pull(cm_token_converter *cv) {
     if (cv->have_pending) {
         cv->have_pending = false;
@@ -437,6 +509,14 @@ cm_token cm_token_next(cm_token_converter *cv) {
                 // are deferred (M3/agent).
                 tok.kind = CM_TOK_STRING_LIT;
                 tok.lit = (cm_literal){ .raw = pt.spelling, .unit_size = 1 };
+                // Decode this literal's bytes, then concatenate (C phase 6) the
+                // bytes of every adjacent string literal into one buffer.
+                uint8_t *bytes = nullptr; size_t blen = 0, bcap = 0;
+                {
+                    size_t sl = 0;
+                    const char *ss = cm_intern_str(cv->in, pt.spelling, &sl);
+                    decode_string_spelling(cv->arena, ss, sl, &bytes, &blen, &bcap);
+                }
                 for (;;) {
                     cm_pptok nx = pull(cv);
                     // Significant-newline markers are insignificant to phase 7a
@@ -445,13 +525,25 @@ cm_token cm_token_next(cm_token_converter *cv) {
                     // same as `"a" "b"` (C translation phase 6). Skip them.
                     if (nx.kind == CM_PPTOK_NEWLINE) continue;
                     if (nx.kind == CM_PPTOK_STRINGLIT) {
-                        // Absorb (decoded concatenation deferred); extend range.
+                        size_t sl = 0;
+                        const char *ss = cm_intern_str(cv->in, nx.spelling, &sl);
+                        decode_string_spelling(cv->arena, ss, sl, &bytes, &blen, &bcap);
                         tok.range = cm_range_hull(tok.range, nx.range);
                         continue;
                     }
                     unpull(cv, nx);
                     break;
                 }
+                // Append the terminating NUL; unit_count INCLUDES it (cm_token.h).
+                if (blen == bcap) {
+                    size_t nc = bcap ? bcap + 1 : 1;
+                    uint8_t *nb = cm_arena_alloc(cv->arena, nc, 1);
+                    if (blen) memcpy(nb, bytes, blen);
+                    bytes = nb; bcap = nc;
+                }
+                bytes[blen++] = 0;
+                tok.lit.units = bytes;
+                tok.lit.unit_count = blen;
                 return tok;
             }
 

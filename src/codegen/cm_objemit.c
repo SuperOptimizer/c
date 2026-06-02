@@ -180,7 +180,7 @@ cm_status cm_emit_lower_module(cm_arena *arena, const cm_target_desc *t,
         if (sz == 0) sz = 1;
         uint32_t al = g->align ? g->align : 1u;
 
-        bool has_init = g->init != nullptr;
+        bool has_init = g->init != nullptr || g->init_bytes != nullptr;
         cm_emit_symbol ys; memset(&ys, 0, sizeof ys);
         ys.name = cm_arena_strdup(arena, g->name);
         ys.size = sz;
@@ -202,6 +202,23 @@ cm_status cm_emit_lower_module(cm_arena *arena, const cm_target_desc *t,
             }
             if (al > data_align) data_align = al;
             ys.section = 1; ys.value = data_len;
+
+            // Raw byte blob (string-literal data): copy verbatim, then append.
+            if (g->init_bytes) {
+                for (uint64_t bi = 0; bi < sz; bi++) {
+                    if (data_len == data_cap) {
+                        size_t nc = data_cap ? data_cap * 2 : 64;
+                        uint8_t *nb = cm_arena_alloc(arena, nc, 16);
+                        if (data_len) memcpy(nb, data, data_len);
+                        data = nb; data_cap = nc;
+                    }
+                    data[data_len++] = bi < g->init_len ? g->init_bytes[bi] : 0;
+                }
+                uint32_t ex2 = sym_find(&ctx, g->name);
+                if (ex2 != CM_EMIT_UNDEF_SECTION) ctx.syms[ex2] = ys;
+                else (void)sym_add(&ctx, &ys);
+                continue;
+            }
 
             // Lay out the constant bytes (little-endian; LP64 both targets).
             uint8_t buf[16]; memset(buf, 0, sizeof buf);

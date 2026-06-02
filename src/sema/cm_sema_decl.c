@@ -1217,6 +1217,17 @@ static cm_status check_object_or_func(cm_sema *s, cm_ast_node *decl) {
         check_array_bounds(s, ty, decl->range, !file_scope) == CM_ERR_VERIFY)
         return CM_ERR_VERIFY;
 
+    // Cache size/align onto the (canonical) declared type for complete object
+    // types. This folds constant array lengths into the type node's `size` so
+    // sizeof/_Alignof on the object — and the codegen size queries — get the
+    // right answer without re-folding the length expression at every use.
+    // Best-effort: types whose size is not statically known here (VLA,
+    // incomplete tag, function) are simply skipped.
+    if (!is_func && ty) {
+        uint32_t osz, oal;
+        (void)type_size_align(s, ty, &osz, &oal);
+    }
+
     // --- linkage + duration -------------------------------------------------
     cm_sema_sym *prev = name != CM_STRID_NONE
         ? cm_sema_lookup_here(s, CM_NS_ORDINARY, name) : nullptr;

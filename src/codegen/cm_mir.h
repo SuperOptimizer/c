@@ -142,6 +142,10 @@ typedef struct cm_mir_func {
     uint64_t             used_callee_saved;  // callee-saved pregs touched (for PEI)
     uint32_t             frame_size;    // total local frame bytes (set by PEI)
     bool                 made_call;     // function performs any call (frame realign)
+    // x86 SysV: bytes reserved at the BOTTOM of the frame (lowest addresses, i.e.
+    // [%rsp + 0 .. outgoing_args)) for MEMORY-class (byval) outgoing call args.
+    // PEI lays these below all locals so they sit exactly at the call-time rsp.
+    uint32_t             outgoing_args;
 } cm_mir_func;
 
 // --- construction helpers (arena-backed) -----------------------------------
