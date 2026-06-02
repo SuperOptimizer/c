@@ -671,6 +671,31 @@ static cm_status type_expr(cm_sema *s, cm_ast_node *expr, cm_ast_node **out) {
                 size_t nlen = 0;
                 const char *nm = cm_intern_str(cm_sema_interner(s),
                                                expr->u.declref.name, &nlen);
+                // __builtin_strlen(s): the only call-style GNU builtin cm itself
+                // uses. Model it as an external `strlen` of type size_t(const
+                // char *): rename the reference and synthesize the function type
+                // so the call types/lowers as an ordinary libc call, with no
+                // dedicated builtin path needed downstream.
+                if (nlen == 16 && memcmp(nm, "__builtin_strlen", 16) == 0) {
+                    cm_type_ctx *tc = cm_sema_types(s);
+                    cm_type *pchar = cm_type_pointer(tc,
+                        builtin(s, CM_TYPE_CHAR), 0);
+                    cm_type *rt = builtin(s, cm_sema_target(s)->size_t_kind);
+                    // cm_type_function stores the param array by pointer (does
+                    // not copy), so it must outlive this call: allocate it in the
+                    // type-context arena, not on the stack.
+                    cm_param *fp = cm_arena_alloc(cm_type_ctx_arena(tc),
+                        sizeof *fp, alignof(cm_param));
+                    *fp = (cm_param){ .name = CM_STRID_NONE, .type = pchar,
+                                      .attrs = nullptr };
+                    cm_type *fnty = cm_type_function(tc, rt, fp, 1,
+                                                     /*variadic=*/false,
+                                                     /*unprototyped=*/false);
+                    expr->u.declref.name = cm_intern_cstr(cm_sema_interner(s),
+                                                          "strlen");
+                    expr->type = fnty;
+                    return CM_OK;
+                }
                 cm_diag_engine *dg = cm_sema_diag(s);
                 cm_diag_builder b = cm_diag_engine_begin(
                     dg, CM_SEV_ERROR, CM_DIAG_SEMA_EXPR, CM_SEMA_WGROUP_NONE,
