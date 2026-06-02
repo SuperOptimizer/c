@@ -2967,6 +2967,24 @@ static bool serialize_scalar(cm_lower_ctx *c, cm_ast_node *e, cm_fe_type *fe,
             reloc_acc_add(c, ra, off, sg->u.global->name, 0);
             return true;   // the pointer slot's bytes stay zero; reloc fills it
         }
+        // A pointer initialized with the address of a named function or object:
+        // `&f`, `f` (function decays), or `&global`. Emit a reloc to that symbol.
+        if (p && ra) {
+            cm_ast_node *r = p;
+            int64_t addend = 0;
+            if (r->kind == CM_AST_UNARY && r->u.unary.op == CM_TOK_AMP &&
+                r->kid_count >= 1)
+                r = r->kids[0];
+            while (r && r->kind == CM_AST_IMPLICIT_CONV) r = r->kids[r->kid_count-1];
+            if (r && r->kind == CM_AST_DECLREF) {
+                size_t nl = 0;
+                const char *nm = cm_lower_strid(c, r->u.declref.name, &nl);
+                if (nm) {
+                    reloc_acc_add(c, ra, off, cm_arena_strdup(c->arena, nm), addend);
+                    return true;
+                }
+            }
+        }
         return false;
     }
     return false;
@@ -3005,19 +3023,45 @@ static bool serialize_global_init(cm_lower_ctx *c, cm_ast_node *init,
         cm_fe_type *et = d->u.array.elem;
         uint32_t esz = fe_size_of(c, et);
         if (esz == 0) return false;
+        uint32_t pos = 0;
         for (uint32_t i = 0; i < init->kid_count; i++) {
             cm_ast_node *el = init->kids[i];
-            if (!el || el->kind == CM_AST_DESIGNATED_INIT) return false; // not yet
-            if (!serialize_global_init(c, el, et, buf, off + i * esz, ra))
+            if (!el) return false;
+            if (el->kind == CM_AST_DESIGNATED_INIT) {
+                // [idx] = val : single index designator only.
+                if (el->kid_count < 2) return false;
+                cm_ast_node *dz = el->kids[0];
+                if (dz->kind != CM_AST_DESIGNATOR_INDEX || el->kid_count != 2)
+                    return false;
+                int64_t ix;
+                if (!lower_eval_iconst(c, dz->kid_count ? dz->kids[0] : nullptr, &ix)
+                    || ix < 0) return false;
+                pos = (uint32_t)ix;
+                el = el->kids[el->kid_count - 1];
+            }
+            if (!serialize_global_init(c, el, et, buf, off + pos * esz, ra))
                 return false;
+            pos++;
         }
         return true;
     }
-    // STRUCT/UNION: positional members (no designators in this slice).
+    // STRUCT/UNION: positional members plus single-level `.field =` designators.
     uint32_t pos = 0;
     for (uint32_t i = 0; i < init->kid_count; i++) {
         cm_ast_node *el = init->kids[i];
-        if (!el || el->kind == CM_AST_DESIGNATED_INIT) return false;     // not yet
+        if (!el) return false;
+        if (el->kind == CM_AST_DESIGNATED_INIT) {
+            if (el->kid_count < 2) return false;
+            cm_ast_node *dz = el->kids[0];
+            if (dz->kind != CM_AST_DESIGNATOR_FIELD || el->kid_count != 2)
+                return false;   // nested designators not yet handled
+            uint32_t found = d->u.record.member_count;
+            for (uint32_t k = 0; k < d->u.record.member_count; k++)
+                if (d->u.record.members[k].name == dz->u.declref.name) { found = k; break; }
+            if (found == d->u.record.member_count) return false;
+            pos = found;
+            el = el->kids[el->kid_count - 1];
+        }
         if (pos >= d->u.record.member_count) break;
         cm_member *m = &d->u.record.members[pos];
         uint32_t moff = (m->offset != CM_SIZE_UNKNOWN) ? m->offset : 0u;
