@@ -2263,11 +2263,24 @@ static bool cur_terminated(cm_lower_ctx *c) {
     return bb && cm_block_terminator(bb) != nullptr;
 }
 
+// True if `s` is (or begins with) a labeled statement — a possible branch
+// target that must still be lowered even when the current block is already
+// terminated (otherwise its label block, created by a forward goto/switch, is
+// left empty and the verifier rejects it).
+static bool stmt_is_label(const cm_ast_node *s) {
+    while (s && (s->kind == CM_AST_LABEL || s->kind == CM_AST_CASE ||
+                 s->kind == CM_AST_DEFAULT))
+        return true;
+    return false;
+}
+
 static cm_status lower_compound(cm_lower_ctx *c, cm_ast_node *cs) {
     uint32_t mark = c->nbinds;          // scope enter
     for (uint32_t i = 0; i < cs->kid_count; i++) {
+        // Skip an unreachable tail (e.g. statements after a return/goto) — BUT
+        // never skip a labeled statement, which a goto/switch may branch into.
+        if (cur_terminated(c) && !stmt_is_label(cs->kids[i])) continue;
         CM_TRY(lower_stmt(c, cs->kids[i]));
-        if (cur_terminated(c)) break;   // unreachable tail (e.g. after return)
     }
     c->nbinds = mark;                   // scope leave (truncate bindings)
     return CM_OK;
@@ -2601,7 +2614,10 @@ static cm_status lower_return(cm_lower_ctx *c, cm_ast_node *s) {
 
 static cm_status lower_stmt(cm_lower_ctx *c, cm_ast_node *s) {
     if (!s) return CM_OK;
-    if (cur_terminated(c)) return CM_OK;   // dead code after a terminator
+    // Dead code after a terminator is skipped — EXCEPT a labeled statement,
+    // which is a branch target (a forward goto/switch may reach it) and must
+    // start its own (live) block.
+    if (cur_terminated(c) && s->kind != CM_AST_LABEL) return CM_OK;
     switch (s->kind) {
         case CM_AST_COMPOUND:   return lower_compound(c, s);
         case CM_AST_IF:         return lower_if(c, s);
