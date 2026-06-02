@@ -879,6 +879,14 @@ static cm_status type_expr(cm_sema *s, cm_ast_node *expr, cm_ast_node **out) {
                 if (proto && a < nparams) {
                     cm_type *pt = cm_type_canonical(cm_sema_types(s),
                                                     fn->u.func.params[a].type);
+                    // A parameter declared as array `T[N]` or function `F` is
+                    // adjusted to `T*` / `F*` (C23 6.7.6.3p7-8). Decay here so a
+                    // pointer argument matches a not-yet-adjusted array/function
+                    // parameter type.
+                    if (pt && pt->kind == CM_TYPE_ARRAY)
+                        pt = cm_type_pointer(cm_sema_types(s), pt->u.array.elem, 0);
+                    else if (pt && pt->kind == CM_TYPE_FUNCTION)
+                        pt = cm_type_pointer(cm_sema_types(s), pt, 0);
                     if (at && pt &&
                         !cm_type_same(cm_sema_types(s), at, pt)) {
                         bool convertible =

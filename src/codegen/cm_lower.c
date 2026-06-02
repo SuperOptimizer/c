@@ -65,6 +65,12 @@ typedef struct {
     // remaining a single read_ident token (digits are valid name characters).
     uint32_t block_seq;
 
+    // Named-label -> block map for goto/labeled-statement (C labels share one
+    // function-wide namespace; labels may be forward-referenced, so a goto
+    // get-or-creates the target block and the label binds the same block).
+    struct { cm_strid name; cm_block *block; } *labels;
+    uint32_t nlabels, cap_labels;
+
     bool had_error;
 } cm_lower_ctx;
 
@@ -83,6 +89,28 @@ static cm_block *mk_block(cm_lower_ctx *c, const char *base) {
     while (tn) buf[bl++] = tmp[--tn];
     buf[bl] = '\0';
     return cm_block_create(c->func, buf);
+}
+
+// Get (or lazily create) the block bound to a named C label. Forward gotos
+// create the block before the labeled statement is lowered; the label site then
+// reuses the same block. The block name is "<label>.<seq>" to stay unique.
+static cm_block *label_block(cm_lower_ctx *c, cm_strid name) {
+    for (uint32_t i = 0; i < c->nlabels; i++)
+        if (c->labels[i].name == name) return c->labels[i].block;
+    if (c->nlabels == c->cap_labels) {
+        uint32_t nc = c->cap_labels ? c->cap_labels * 2u : 8u;
+        void *na = cm_arena_alloc(c->arena, (size_t)nc * sizeof *c->labels,
+                                  alignof(cm_block *));
+        if (c->nlabels)
+            memcpy(na, c->labels, (size_t)c->nlabels * sizeof *c->labels);
+        c->labels = na;
+        c->cap_labels = nc;
+    }
+    cm_block *blk = mk_block(c, "label");
+    c->labels[c->nlabels].name  = name;
+    c->labels[c->nlabels].block = blk;
+    c->nlabels++;
+    return blk;
 }
 
 // Reorder f->blocks[] into reverse-postorder from entry (the canonical CMIR
@@ -2618,6 +2646,25 @@ static cm_status lower_stmt(cm_lower_ctx *c, cm_ast_node *s) {
             if (!c->continue_target) { lower_errf(c, s, "continue outside loop"); return CM_ERR_UNSUPPORTED; }
             cm_build_br(c->b, c->continue_target);
             return CM_OK;
+        case CM_AST_GOTO: {
+            // Unconditional branch to the (possibly forward) named label's block.
+            // Statements after a goto are unreachable until the next label; emit
+            // them into a fresh dead block so the builder stays well-formed.
+            cm_block *tgt = label_block(c, s->u.declref.name);
+            if (!cur_terminated(c)) cm_build_br(c->b, tgt);
+            cm_builder_set_insert(c->b, mk_block(c, "goto.unreachable"));
+            return CM_OK;
+        }
+        case CM_AST_LABEL: {
+            // A labeled statement starts (falls through into) the label's block,
+            // then lowers the statement it labels (the last kid).
+            cm_block *lb = label_block(c, s->u.declref.name);
+            if (!cur_terminated(c)) cm_build_br(c->b, lb);
+            cm_builder_set_insert(c->b, lb);
+            cm_ast_node *body = s->kid_count ? s->kids[s->kid_count - 1] : nullptr;
+            if (body) return lower_stmt(c, body);
+            return CM_OK;
+        }
         case CM_AST_VAR_DECL:
             return lower_var_decl(c, s);
         case CM_AST_ERROR:
@@ -2678,6 +2725,7 @@ static cm_status lower_function(cm_lower_ctx *c, cm_ast_node *fd) {
 
     c->func = f; c->b = b; c->entry = entry;
     c->break_target = nullptr; c->continue_target = nullptr;
+    c->nlabels = 0;   // C labels are function-scoped; reset per function.
     uint32_t mark = c->nbinds;
 
     cm_builder_set_insert(b, entry);
