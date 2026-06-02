@@ -1231,23 +1231,67 @@ static void isel_inst(isel_ctx *c, cm_mir_block *b, const cm_inst *in) {
                 cm_vreg dv = vreg_of(&c, dstv[e]);
                 emit_mov(&c, pmb, dv, tmp[e], tsz[e]);
             }
-            // The materialize + moves were appended AFTER the terminator. Splice
-            // every instruction that now follows `term` back to BEFORE `term`.
-            if (term && term->next) {
-                cm_mir_inst *first_copy = term->next;
-                // Detach the copy chain [first_copy .. last] from after term.
-                cm_mir_inst *last = pmb->last;
-                term->next = nullptr;
-                pmb->last = term;
-                first_copy->prev = nullptr;
-                // Re-insert the chain before term, preserving its internal order.
+            // The materialize + moves were appended AFTER the terminator(s).
+            // Detach that copy chain.
+            if (!term || !term->next) continue;
+            cm_mir_inst *first_copy = term->next;
+            term->next = nullptr;
+            pmb->last = term;
+            first_copy->prev = nullptr;
+
+            // Decide WHERE the edge pred->bb physically transfers control, and
+            // place the copies there. A CONDBR/SWITCH predecessor ends in one or
+            // more conditional jumps (X86_JCC, targeting bb by label) followed by
+            // a final unconditional X86_JMP (the fall-through edge). Splicing the
+            // copies before the LAST instruction (the JMP) is only correct when
+            // bb IS that JMP's target; for a JCC (taken) edge the copies would be
+            // skipped when the branch is taken, corrupting the phi. So for a JCC
+            // edge we SPLIT the critical edge: redirect the JCC to a fresh block
+            // holding the copies + a JMP to the original target.
+            uint32_t bbmir = c.blk2mir[bb->id];
+            cm_mir_inst *jcc = nullptr;
+            for (cm_mir_inst *it = pmb->first; it; it = it->next) {
+                if (it->op == X86_JCC && it->noperands >= 1 &&
+                    it->operands[0].kind == CM_MOP_LABEL &&
+                    it->operands[0].u.label == bbmir) { jcc = it; break; }
+            }
+            if (jcc) {
+                // Edge is the conditional (taken) edge: split it. Give the new
+                // block a unique local label: .L<fn>_split<index>.
+                size_t nlen = strlen(fn->name);
+                char *lbl = CM_ARENA_NEW_N(a, char, nlen + 32);
+                size_t lp = 0; lbl[lp++]='.'; lbl[lp++]='L';
+                memcpy(lbl+lp, fn->name, nlen); lp += nlen;
+                const char *sfx = "_split"; for (const char *s=sfx; *s; s++) lbl[lp++]=*s;
+                uint32_t sid = mf->nblocks; char tb[12]; int tn=0;
+                if (sid==0) tb[tn++]='0'; else { while(sid){tb[tn++]=(char)('0'+sid%10); sid/=10;} }
+                for (int k=tn-1;k>=0;k--) lbl[lp++]=tb[k];
+                lbl[lp]='\0';
+                cm_mir_block *split = cm_mir_block_new(mf, lbl);
+                jcc->operands[0].u.label = split->index;   // JCC now -> split
+                for (cm_mir_inst *it = first_copy; it; ) {
+                    cm_mir_inst *nx = it->next;
+                    it->prev = nullptr; it->next = nullptr;
+                    if (split->last) { split->last->next = it; it->prev = split->last; }
+                    else split->first = it;
+                    split->last = it;
+                    it = nx;
+                }
+                cm_mir_inst *jmp = cm_mir_inst_alloc(mf, X86_JMP, 1);
+                jmp->is_terminator = true;
+                jmp->operands[0] = cm_mop_label(bbmir);
+                if (split->last) { split->last->next = jmp; jmp->prev = split->last; }
+                else split->first = jmp;
+                split->last = jmp;
+            } else {
+                // Edge is the final unconditional JMP (fall-through): inline the
+                // copies before the terminator, preserving their order.
                 for (cm_mir_inst *it = first_copy; it; ) {
                     cm_mir_inst *nx = it->next;
                     it->prev = nullptr; it->next = nullptr;
                     cm_mir_insert_before(pmb, term, it);
                     it = nx;
                 }
-                (void)last;
             }
         }
         // Finally, the phi instructions themselves emit nothing (isel skips PHI;

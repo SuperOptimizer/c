@@ -11,3 +11,4 @@ fact 120
 cast 42
 shift 42
 cmp 42
+booltest 42

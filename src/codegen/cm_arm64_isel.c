@@ -969,11 +969,46 @@ static void lower_inst(a64_ctx *c, cm_mir_block *b, cm_inst *ins) {
                 emit_load_slot(&c, pmb, SCRATCH_A, tmpslot[e], vsz[e], false);
                 emit_store_slot(&c, pmb, SCRATCH_A, ds, vsz[e]);
             }
-            // The copies appended AFTER the terminator; splice them before it,
-            // preserving their relative order.
-            if (term && term->next) {
-                cm_mir_inst *first_copy = term->next;
-                term->next = nullptr; pmb->last = term; first_copy->prev = nullptr;
+            // The copies appended AFTER the terminator(s). Detach the chain.
+            if (!term || !term->next) continue;
+            cm_mir_inst *first_copy = term->next;
+            term->next = nullptr; pmb->last = term; first_copy->prev = nullptr;
+
+            // Place the copies on the correct PHYSICAL edge. A CONDBR/SWITCH
+            // predecessor ends in one or more conditional branches (A64_CBNZ /
+            // A64_BCOND, label in operand[1]) followed by a final unconditional
+            // A64_B (the fall-through edge, label in operand[0]). Splicing before
+            // the LAST instruction (the B) is only correct when bb IS the B's
+            // target; for a conditional (taken) edge the copies would be skipped
+            // when the branch is taken, corrupting the phi. So for a conditional
+            // edge we SPLIT the critical edge: redirect the conditional branch to
+            // a fresh block holding the copies + a B to the original target.
+            uint32_t bbidx = c.blk_map[bb->id]->index;
+            cm_mir_inst *cbr = nullptr;
+            for (cm_mir_inst *it = pmb->first; it; it = it->next) {
+                if ((it->op == A64_CBNZ || it->op == A64_BCOND) &&
+                    it->noperands >= 2 &&
+                    it->operands[1].kind == CM_MOP_LABEL &&
+                    it->operands[1].u.label == bbidx) { cbr = it; break; }
+            }
+            if (cbr) {
+                cm_mir_block *split = cm_mir_block_new(mf, nullptr);
+                cbr->operands[1].u.label = split->index;   // cond branch -> split
+                for (cm_mir_inst *it = first_copy; it; ) {
+                    cm_mir_inst *nx = it->next;
+                    it->prev = nullptr; it->next = nullptr;
+                    if (split->last) { split->last->next = it; it->prev = split->last; }
+                    else split->first = it;
+                    split->last = it;
+                    it = nx;
+                }
+                cm_mir_inst *b = cm_mir_inst_alloc(mf, A64_B, 1);
+                b->is_terminator = true;
+                b->operands[0] = cm_mop_label(bbidx);
+                if (split->last) { split->last->next = b; b->prev = split->last; }
+                else split->first = b;
+                split->last = b;
+            } else {
                 for (cm_mir_inst *it = first_copy; it; ) {
                     cm_mir_inst *nx = it->next;
                     it->prev = nullptr; it->next = nullptr;

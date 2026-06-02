@@ -1078,6 +1078,9 @@ static const cm_value *lower_conv_cmir(cm_lower_ctx *c, cm_ast_node *node,
     const cm_type *ft = cm_value_type(src);
     if (!ft || !to) { lower_errf(c, node, "conversion (unresolved)"); return nullptr; }
     if (ft == to) return src;
+    // Scalar -> _Bool (CMIR i1): C23 6.3.2.2 requires "(x != 0)" (pointer:
+    // "x != NULL"), NOT a representation truncation. to_i1() does exactly this.
+    if (to->kind == CM_TY_INT && to->u.i.bits == 1) return to_i1(c, src);
     if (ft->kind == CM_TY_INT && to->kind == CM_TY_INT) {
         uint32_t fw = ft->u.i.bits, tw = to->u.i.bits;
         if (tw < fw) return cm_build_cast(c->b, CM_OP_TRUNC, src, to);
@@ -1137,6 +1140,11 @@ static const cm_value *lower_conv(cm_lower_ctx *c, cm_ast_node *node,
 
     // No-op conversion: same CMIR type.
     if (cm_value_type(src) == to) return src;
+
+    // Scalar -> _Bool (CMIR i1): C23 6.3.2.2 requires "(x != 0)" (pointer:
+    // "x != NULL"), NEVER a TRUNC/PTRTOINT to one bit. to_i1() does this for
+    // int/ptr/float; src already i1 is returned unchanged.
+    if (to->kind == CM_TY_INT && to->u.i.bits == 1) return to_i1(c, src);
 
     // Aggregate (struct/union/array) identity conversion: the source and target
     // map to the same laid-out blob, but the aggregate rvalue is carried as an
