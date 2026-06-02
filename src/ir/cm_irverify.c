@@ -158,12 +158,24 @@ static void check_inst(V *v, cm_func *f, cm_block *b, cm_inst *i) {
                 verr(v, i->loc, "variadic call missing fixed arguments");
             // Bound the per-arg type check by the actual arg count so a malformed
             // arity does not read past num_operands (and crash the verifier).
-            for (uint32_t k = 0; k < fnty->u.fn.nparams && k < nargs; k++)
-                if (i->operands[1 + k]->type != fnty->u.fn.params[k])
-                    verr(v, i->loc, "call argument type mismatch");
+            // By-value aggregates (struct/array): the operand carries the object's
+            // ADDRESS (a pointer) under the documented "aggregate rvalue == its
+            // address" invariant, while the formal type is the aggregate itself.
+            // Accept a pointer operand against an aggregate formal here; the
+            // backend ABI lowering reads/writes the object through that pointer.
+            for (uint32_t k = 0; k < fnty->u.fn.nparams && k < nargs; k++) {
+                const cm_type *formal = fnty->u.fn.params[k];
+                const cm_type *got = i->operands[1 + k]->type;
+                if (got == formal) continue;
+                if ((formal->kind == CM_TY_STRUCT || formal->kind == CM_TY_ARRAY) &&
+                    got->kind == CM_TY_PTR) continue;
+                verr(v, i->loc, "call argument type mismatch");
+            }
             const cm_type *rty = fnty->u.fn.ret;
             if (rty->kind == CM_TY_VOID) { if (i->result) verr(v, i->loc, "void call has a result"); }
-            else if (!i->result || i->result->type != rty)
+            else if (!i->result || (i->result->type != rty &&
+                     !((rty->kind == CM_TY_STRUCT || rty->kind == CM_TY_ARRAY) &&
+                       i->result->type->kind == CM_TY_PTR)))
                 verr(v, i->loc, "call result type mismatch");
             break;
         }
@@ -174,7 +186,10 @@ static void check_inst(V *v, cm_func *f, cm_block *b, cm_inst *i) {
             const cm_type *rt = f->type->u.fn.ret;
             if (i->num_operands == 0) {
                 if (rt->kind != CM_TY_VOID) verr(v, i->loc, "ret void in non-void function");
-            } else if (i->operands[0]->type != rt) {
+            } else if (i->operands[0]->type != rt &&
+                       !((rt->kind == CM_TY_STRUCT || rt->kind == CM_TY_ARRAY) &&
+                         i->operands[0]->type->kind == CM_TY_PTR)) {
+                // By-value aggregate return: the operand is the object ADDRESS.
                 verr(v, i->loc, "ret type does not match function result");
             }
             break;

@@ -371,6 +371,11 @@ static bool fold_sizeof(cm_sema *s, cm_ast_node *e, bool is_alignof,
     cm_type *t = op->type;
     if (op->kind == CM_AST_TYPE_EXPR) t = op->type;
     if (!t) return false;            // operand type not yet known: non-constant here
+    // Resolve typedef-name / tag references so a `sizeof(Typedef)` /
+    // `sizeof(struct Tag)` operand routes to the interned, laid-out node (the
+    // parser leaves typedef-name uses with aliased==null; without this the
+    // canonical query below returns the unresolved typedef node, size UNKNOWN).
+    t = sema_resolve_type(s, t);
     cm_type *d = cm_type_desugar(tc, t);
     if (!d) return false;
     // Only builtin scalar sizes are known at this layer (record/array layout is
@@ -388,9 +393,14 @@ static bool fold_sizeof(cm_sema *s, cm_ast_node *e, bool is_alignof,
         bytes = is_alignof ? cm_target_align_of(tl, d->kind)
                            : cm_target_size_of(tl, d->kind);
     } else {
-        // Aggregate / array: size known only after record-layout; if the type
-        // carries a folded size use it, else non-constant at this layer.
-        if (d->size != CM_SIZE_UNKNOWN)
+        // Aggregate / array: size is filled by sema record layout. Route through
+        // cm_type_canonical so a by-name `struct X` reference resolves to the
+        // interned representative node (the one layout wrote size/align onto);
+        // plain desugar does NOT intern tags, so its size can read UNKNOWN.
+        cm_type *c = cm_type_canonical(tc, t);
+        if (c && c->size != CM_SIZE_UNKNOWN)
+            bytes = is_alignof ? (c->align ? c->align : 1u) : c->size;
+        else if (d->size != CM_SIZE_UNKNOWN)
             bytes = is_alignof ? (d->align ? d->align : 1u) : d->size;
         else return false;
     }

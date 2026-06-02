@@ -204,6 +204,15 @@ cm_status cm_arm64_encode_func(const cm_mir_func *cf, const cm_mc_sink *sink,
                 case A64_SUB: {
                     uint32_t op = in->op == A64_SUB ? 1u : 0u;
                     uint32_t rd = op_reg(f, &in->operands[0]);
+                    // Frame-LEA form: `add dst, sp, #frame_off` when operand[1]
+                    // is a FRAME slot (mirrors the text emitter). The address of
+                    // a local/alloca object as a pointer VALUE.
+                    if (in->noperands == 2 && in->operands[1].kind == CM_MOP_FRAME) {
+                        uint32_t slot = in->operands[1].u.frame_slot;
+                        int32_t foff = (slot < f->nslots) ? f->slots[slot].offset : 0;
+                        buf_word(&e.buf, enc_addsub_imm(1, op, rd, E_SP, (uint32_t)foff));
+                        break;
+                    }
                     uint32_t rn = op_reg(f, &in->operands[1]);
                     if (in->noperands > 2 && in->operands[2].kind == CM_MOP_IMM)
                         buf_word(&e.buf, enc_addsub_imm(sf, op, rd, rn, (uint32_t)in->operands[2].u.imm));

@@ -106,20 +106,147 @@ static uint64_t type_size_bytes(const cm_target_desc *t, const cm_type *ty) {
     return 0;
 }
 
+// Padded size + alignment of a CMIR type using standard C layout. Distinct from
+// the unpadded type_size_bytes above (which the eightbyte classifier uses): this
+// is the allocation-correct size for frame slots and struct copies.
+static void type_size_align(const cm_target_desc *t, const cm_type *ty,
+                            uint64_t *out_size, uint32_t *out_align) {
+    switch (ty->kind) {
+        case CM_TY_VOID:  *out_size = 0; *out_align = 1; return;
+        case CM_TY_INT: {
+            uint32_t by = (ty->u.i.bits + 7u) / 8u;
+            // Round to the natural power-of-two bucket (i1 -> 1, i24 -> 4, ...).
+            uint32_t b = 1; while (b < by) b <<= 1;
+            *out_size = b ? b : 1; *out_align = b ? b : 1; return;
+        }
+        case CM_TY_PTR:
+        case CM_TY_FUNC:  *out_size = t->dm.size_ptr; *out_align = t->dm.size_ptr; return;
+        case CM_TY_FLOAT:
+            switch (ty->u.f.fp) {
+                case CM_FP_F16: case CM_FP_BF16: *out_size = 2; *out_align = 2; return;
+                case CM_FP_F32: *out_size = 4; *out_align = 4; return;
+                case CM_FP_F64: *out_size = 8; *out_align = 8; return;
+                case CM_FP_F80: case CM_FP_F128: *out_size = 16; *out_align = 16; return;
+            }
+            *out_size = 8; *out_align = 8; return;
+        case CM_TY_ARRAY: {
+            uint64_t esz; uint32_t eal;
+            type_size_align(t, ty->u.arr.elt, &esz, &eal);
+            *out_size = esz * ty->u.arr.n; *out_align = eal; return;
+        }
+        case CM_TY_VECTOR: {
+            uint64_t esz; uint32_t eal;
+            type_size_align(t, ty->u.vec.elt, &esz, &eal);
+            uint64_t sz = esz * ty->u.vec.n;
+            *out_size = sz; *out_align = (uint32_t)(sz ? sz : eal); return;
+        }
+        case CM_TY_STRUCT: {
+            uint64_t off = 0; uint32_t al = 1;
+            for (uint32_t i = 0; i < ty->u.st.nfields; i++) {
+                uint64_t fsz; uint32_t fal;
+                type_size_align(t, ty->u.st.fields[i], &fsz, &fal);
+                if (fal == 0) fal = 1;
+                if (fal > al) al = fal;
+                if (!ty->u.st.packed)
+                    off = (off + (fal - 1u)) & ~(uint64_t)(fal - 1u);
+                off += fsz;
+            }
+            if (ty->u.st.packed) al = 1;
+            uint64_t total = (off + (al - 1u)) & ~(uint64_t)(al - 1u);
+            *out_size = total; *out_align = al; return;
+        }
+    }
+    *out_size = 0; *out_align = 1;
+}
+
+void cm_target_type_size_align(const cm_target_desc *t, const cm_type *ty,
+                               uint64_t *out_size, uint32_t *out_align) {
+    uint64_t sz = 0; uint32_t al = 1;
+    type_size_align(t, ty, &sz, &al);
+    if (al == 0) al = 1;
+    if (out_size) *out_size = sz;
+    if (out_align) *out_align = al;
+}
+
 // ---------------------------------------------------------------------------
 // x86-64 SysV classification (docs/07 §7.2, §7.4): eightbyte INTEGER/SSE/MEMORY,
 // up to 16 bytes in registers; larger aggregates -> indirect (sret/byval).
+//
+// The eightbyte rule (SysV §3.2.3) requires per-FIELD classification: each
+// eightbyte is SSE only if EVERY scalar field overlapping it is floating, else
+// INTEGER. We therefore walk the real field types with their padded byte
+// offsets (the CMIR struct must carry field types — the lowerer emits a real
+// cm_ty_struct for aggregate params/returns specifically so this works; an
+// opaque [N x i8] would misclassify mixed int+double and silently miscompile).
 // ---------------------------------------------------------------------------
+
+// Merge a newly-seen class into eightbyte slot `c` per SysV merge rules.
+static cm_arg_loc eb_merge(cm_arg_loc cur, cm_arg_loc next) {
+    if (cur == next) return cur;
+    if (cur == CM_ARG_MEMORY || next == CM_ARG_MEMORY) return CM_ARG_MEMORY;
+    if (cur == CM_ARG_INTEGER || next == CM_ARG_INTEGER) return CM_ARG_INTEGER;
+    return CM_ARG_SSE;
+}
+
+// Classify the bytes of scalar/aggregate `ty` placed at byte offset `base` into
+// the eightbyte class array `cls` (length up to 2 used here). `seen[i]` tracks
+// whether eightbyte i has been assigned at least once (NO_CLASS otherwise).
+static void eb_walk(const cm_target_desc *t, const cm_type *ty, uint64_t base,
+                    cm_arg_loc cls[2], bool seen[2]) {
+    switch (ty->kind) {
+        case CM_TY_STRUCT: {
+            uint64_t off = 0;
+            for (uint32_t i = 0; i < ty->u.st.nfields; i++) {
+                uint64_t fsz; uint32_t fal;
+                type_size_align(t, ty->u.st.fields[i], &fsz, &fal);
+                if (fal == 0) fal = 1;
+                if (!ty->u.st.packed)
+                    off = (off + (fal - 1u)) & ~(uint64_t)(fal - 1u);
+                eb_walk(t, ty->u.st.fields[i], base + off, cls, seen);
+                off += fsz;
+            }
+            return;
+        }
+        case CM_TY_ARRAY: {
+            uint64_t esz; uint32_t eal;
+            type_size_align(t, ty->u.arr.elt, &esz, &eal);
+            for (uint64_t i = 0; i < ty->u.arr.n; i++)
+                eb_walk(t, ty->u.arr.elt, base + i * esz, cls, seen);
+            return;
+        }
+        default: {
+            // A scalar (int/ptr/float). It contributes its class to every
+            // eightbyte its bytes overlap (a scalar never straddles an eightbyte
+            // boundary in well-formed C layout, but be robust anyway).
+            uint64_t sz; uint32_t al; type_size_align(t, ty, &sz, &al);
+            cm_arg_loc loc = scalar_loc(ty);
+            uint64_t lo = base, hi = base + (sz ? sz : 1);
+            for (int eb = 0; eb < 2; eb++) {
+                uint64_t ebl = (uint64_t)eb * 8u, ebh = ebl + 8u;
+                if (hi > ebl && lo < ebh) {
+                    cls[eb] = seen[eb] ? eb_merge(cls[eb], loc) : loc;
+                    seen[eb] = true;
+                }
+            }
+            return;
+        }
+    }
+}
+
 static void x64_classify_arg(const cm_target_desc *t, const cm_type *ty, cm_arg_class *out) {
     *out = (cm_arg_class){ 0 };
     if (ty->kind != CM_TY_STRUCT && ty->kind != CM_TY_ARRAY) {
         out->n_parts = 1; out->loc[0] = scalar_loc(ty); return;
     }
-    uint64_t sz = type_size_bytes(t, ty);
+    uint64_t sz; uint32_t al; type_size_align(t, ty, &sz, &al);
     if (sz > 16) { out->by_ref = true; out->n_parts = 1; out->loc[0] = CM_ARG_MEMORY; return; }
     uint8_t n = (uint8_t)((sz + 7) / 8); if (n == 0) n = 1;
+    cm_arg_loc cls[2] = { CM_ARG_SSE, CM_ARG_SSE };
+    bool seen[2] = { false, false };
+    eb_walk(t, ty, 0, cls, seen);
     out->n_parts = n;
-    for (uint8_t i = 0; i < n; i++) out->loc[i] = CM_ARG_INTEGER;  // conservative
+    for (uint8_t i = 0; i < n; i++)
+        out->loc[i] = seen[i] ? cls[i] : CM_ARG_INTEGER;
 }
 static void x64_classify_return(const cm_target_desc *t, const cm_type *ret, cm_arg_class *out) {
     *out = (cm_arg_class){ 0 };
@@ -127,7 +254,8 @@ static void x64_classify_return(const cm_target_desc *t, const cm_type *ret, cm_
     if (ret->kind != CM_TY_STRUCT && ret->kind != CM_TY_ARRAY) {
         out->n_parts = 1; out->loc[0] = scalar_loc(ret); return;
     }
-    if (type_size_bytes(t, ret) > 16) { out->by_ref = true; out->n_parts = 1; out->loc[0] = CM_ARG_INDIRECT; return; }
+    uint64_t rsz; uint32_t ral; type_size_align(t, ret, &rsz, &ral);
+    if (rsz > 16) { out->by_ref = true; out->n_parts = 1; out->loc[0] = CM_ARG_INDIRECT; return; }
     x64_classify_arg(t, ret, out);
 }
 static void x64_classify_aggregate(const cm_target_desc *t, const cm_type *agg, cm_arg_class *out) {

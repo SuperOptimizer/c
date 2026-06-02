@@ -13,6 +13,7 @@
 #include "cm_mir.h"
 #include "cm_target.h"
 #include "cm_x86.h"
+#include "cm_diag_engine.h"
 
 // Register classes as ordered in cm_target.c: 0 = GR64, 1 = XMM.
 #define CLS_GR 0u
@@ -30,7 +31,34 @@ typedef struct {
     // CMIR block id -> MIR block index
     uint32_t            *blk2mir;
     cm_mir_block       **mblocks;     // parallel to fn->blocks
+    cm_diag_engine      *diag;
+    bool                 had_error;   // set when an unlowered form is hit
 } isel_ctx;
+
+// True for an aggregate type that needs by-value ABI handling at a call/ret
+// boundary (struct/union/array passed or returned by value).
+static bool ty_is_aggregate(const cm_type *ty) {
+    return ty && (ty->kind == CM_TY_STRUCT || ty->kind == CM_TY_ARRAY);
+}
+
+// Emit a hard "not yet lowered" error instead of silently miscompiling. The
+// x86-64 SysV by-value aggregate CALL/RET path (eightbyte split, SSE class,
+// sret, byval stack args) is not implemented yet; emitting wrong scalar code
+// here would be a silent miscompile (forbidden). Fail the function instead.
+static void isel_errf(isel_ctx *c, const char *what) {
+    c->had_error = true;
+    if (!c->diag) return;
+    const char *prefix = "x86-64 codegen not yet lowered: ";
+    size_t pl = strlen(prefix), wl = what ? strlen(what) : 0;
+    char *msg = cm_arena_alloc(c->arena, pl + wl + 1, 1);
+    memcpy(msg, prefix, pl);
+    if (wl) memcpy(msg + pl, what, wl);
+    msg[pl + wl] = '\0';
+    cm_strview m = { .ptr = msg, .len = pl + wl };
+    cm_diag_builder db = cm_diag_engine_begin(c->diag, CM_SEV_ERROR, 7100, 0,
+                                              false, (cm_loc){ 0 }, m);
+    (void)cm_diag_engine_emit(c->diag, &db);
+}
 
 static uint8_t ty_size(const cm_target_desc *t, const cm_type *ty) {
     switch (ty->kind) {
@@ -100,6 +128,22 @@ static cm_vreg materialize(isel_ctx *c, cm_mir_block *b, const cm_value *v) {
             in->operands[1] = cm_mop_imm(0);
             return r;
         }
+        case CM_VAL_INST:
+            // The ADDRESS of an alloca slot used as a pointer VALUE (GEP base,
+            // &x, aggregate copy). `lea frame_slot, vreg` computes it. Plain
+            // load/store of an alloca slot uses ptr_mem directly and never hits
+            // this path.
+            if (v->u.inst->op == CM_OP_ALLOCA) {
+                cm_vreg r = vreg_of(c, v);
+                int32_t slot = c->val2slot[v->id];
+                cm_mir_inst *in = cm_mir_emit(c->mf, b, X86_LEA, 2);
+                in->operands[0] = cm_mop_vreg(r, true, false, 8);
+                cm_mop fm = { .kind = CM_MOP_FRAME, .is_use = true, .size = 8 };
+                fm.u.frame_slot = (uint32_t)slot;
+                in->operands[1] = fm;
+                return r;
+            }
+            return vreg_of(c, v);
         default:
             return vreg_of(c, v);
     }
@@ -184,6 +228,60 @@ static void isel_inst(isel_ctx *c, cm_mir_block *b, const cm_inst *in) {
             mem.is_def = true; mem.is_use = false;
             m->operands[0] = mem;
             m->operands[1] = cm_mop_vreg(src, false, true, sz);
+            return;
+        }
+        case CM_OP_GEP: {
+            // result = base + sum(index_k * elt_size). At -O0 compute the byte
+            // offset into the result vreg. The member-access lowering uses an i8
+            // element type so each index contributes index*1 byte; array/pointer
+            // GEPs scale by the element size. Correct for any single/multi index.
+            cm_vreg dst = vreg_of(c, in->result);
+            cm_vreg base = materialize(c, b, in->operands[0]);
+            emit_mov(c, b, dst, base, 8);
+            uint64_t esz = (uint64_t)ty_size(c->t, in->x.gep.elt);
+            // GEP elt may be an aggregate (rare here); use padded size if so.
+            if (in->x.gep.elt->kind == CM_TY_STRUCT ||
+                in->x.gep.elt->kind == CM_TY_ARRAY) {
+                uint64_t s2; uint32_t a2;
+                cm_target_type_size_align(c->t, in->x.gep.elt, &s2, &a2);
+                esz = s2;
+            }
+            for (uint32_t k = 1; k < in->num_operands; k++) {
+                cm_vreg idx = materialize(c, b, in->operands[k]);
+                // GEP index arithmetic is 64-bit. A narrower (e.g. i32) index
+                // must be sign-extended to 64 bits first, or its garbage upper
+                // bits corrupt the computed address. Always widen into a fresh
+                // 64-bit reg via movslq when the index type is < 8 bytes.
+                uint8_t isz = ty_size(c->t, in->operands[k]->type);
+                cm_vreg idx64 = idx;
+                if (isz < 8) {
+                    idx64 = cm_mir_new_vreg(c->mf, CLS_GR);
+                    cm_mir_inst *sx = cm_mir_emit(c->mf, b, X86_MOVSX, 2);
+                    sx->operands[0] = cm_mop_vreg(idx64, true, false, 8);
+                    sx->operands[1] = cm_mop_vreg(idx, false, true, isz < 4 ? isz : 4);
+                }
+                if (esz != 1) {
+                    // tmp = idx64 * esz. The integrated encoder's IMUL only has
+                    // a reg<-reg form, so materialize the element size into a
+                    // register rather than using an immediate-multiply.
+                    cm_vreg tmp = cm_mir_new_vreg(c->mf, CLS_GR);
+                    cm_mir_inst *mv = cm_mir_emit(c->mf, b, X86_MOV, 2);
+                    mv->is_move = true;
+                    mv->operands[0] = cm_mop_vreg(tmp, true, false, 8);
+                    mv->operands[1] = cm_mop_vreg(idx64, false, true, 8);
+                    cm_vreg szr = cm_mir_new_vreg(c->mf, CLS_GR);
+                    cm_mir_inst *ms = cm_mir_emit(c->mf, b, X86_MOV, 2);
+                    ms->operands[0] = cm_mop_vreg(szr, true, false, 8);
+                    ms->operands[1] = cm_mop_imm((int64_t)esz);
+                    cm_mir_inst *im = cm_mir_emit(c->mf, b, X86_IMUL, 2);
+                    im->operands[0] = cm_mop_vreg(tmp, true, true, 8);
+                    im->operands[1] = cm_mop_vreg(szr, false, true, 8);
+                    idx64 = tmp;
+                }
+                cm_mir_inst *ad = cm_mir_emit(c->mf, b, X86_ADD, 2);
+                ad->operands[0] = cm_mop_vreg(dst, true, true, 8);
+                ad->operands[1] = cm_mop_vreg(idx64, false, true, 8);
+            }
             return;
         }
         case CM_OP_ADD: case CM_OP_SUB: case CM_OP_MUL:
@@ -319,8 +417,16 @@ static void isel_inst(isel_ctx *c, cm_mir_block *b, const cm_inst *in) {
             uint32_t nargs = in->num_operands - 1;
             const uint8_t *iargs = cc->t->cc.int_arg_regs;
             uint32_t nint = 0;
+            // Aggregate by-value args/returns need SysV eightbyte/sret handling
+            // that this ISel does not implement; refuse rather than miscompile.
+            if (in->x.call.sret || (in->result && ty_is_aggregate(in->result->type))) {
+                isel_errf(cc, "aggregate (struct/union) by-value return"); return;
+            }
             for (uint32_t i = 0; i < nargs; i++) {
                 const cm_value *av = in->operands[1 + i];
+                if (ty_is_aggregate(av->type)) {
+                    isel_errf(cc, "aggregate (struct/union) by-value argument"); return;
+                }
                 uint8_t sz = ty_size(cc->t, av->type);
                 cm_vreg src = materialize(cc, b, av);
                 cm_mir_inst *mv = cm_mir_emit(cc->mf, b, X86_MOV, 2);
@@ -351,6 +457,9 @@ static void isel_inst(isel_ctx *c, cm_mir_block *b, const cm_inst *in) {
         }
         case CM_OP_RET: {
             if (in->num_operands == 1) {
+                if (ty_is_aggregate(in->operands[0]->type)) {
+                    isel_errf(c, "aggregate (struct/union) by-value return"); return;
+                }
                 uint8_t sz = ty_size(c->t, in->operands[0]->type);
                 cm_vreg src = materialize(c, b, in->operands[0]);
                 cm_mir_inst *mv = cm_mir_emit(c->mf, b, X86_MOV, 2);
@@ -417,12 +526,11 @@ static void isel_inst(isel_ctx *c, cm_mir_block *b, const cm_inst *in) {
 
 [[nodiscard]] cm_mir_func *cm_x86_isel_func(cm_arena *a, const cm_target_desc *t,
                                             const cm_func *fn, cm_diag_engine *diag) {
-    (void)diag;
     bool is_global = (fn->linkage == CM_LINK_EXTERNAL);
     cm_mir_func *mf = cm_mir_func_new(a, t, fn->name, is_global);
 
     isel_ctx c = {
-        .arena = a, .t = t, .fn = fn, .mf = mf,
+        .arena = a, .t = t, .fn = fn, .mf = mf, .diag = diag,
         .nvals = fn->next_value_id ? fn->next_value_id : 1,
     };
     c.val2vreg = CM_ARENA_NEW_N(a, cm_vreg, c.nvals);
@@ -459,10 +567,13 @@ static void isel_inst(isel_ctx *c, cm_mir_block *b, const cm_inst *in) {
         for (cm_inst *in = bb->first; in; in = in->next) {
             if (in->op == CM_OP_ALLOCA && in->result) {
                 const cm_type *elt = in->x.alloca_.elt;
-                uint32_t sz = ty_size(t, elt);
-                if (sz < 8) sz = 8;
-                uint32_t al = in->x.alloca_.align ? in->x.alloca_.align : 8;
-                c.val2slot[in->result->id] = (int32_t)cm_mir_new_slot(mf, sz, al);
+                // Aggregates need their full padded size; ty_size caps at 8.
+                uint64_t osz; uint32_t oal;
+                cm_target_type_size_align(t, elt, &osz, &oal);
+                if (osz < 8) osz = 8;
+                uint32_t al = in->x.alloca_.align ? in->x.alloca_.align
+                                                  : (oal ? oal : 8);
+                c.val2slot[in->result->id] = (int32_t)cm_mir_new_slot(mf, (uint32_t)osz, al);
             }
         }
     }
@@ -474,6 +585,10 @@ static void isel_inst(isel_ctx *c, cm_mir_block *b, const cm_inst *in) {
         uint32_t nint = 0;
         for (uint32_t i = 0; i < fn->nparams; i++) {
             const cm_value *p = fn->params[i];
+            if (ty_is_aggregate(p->type)) {
+                isel_errf(&c, "aggregate (struct/union) by-value parameter");
+                return nullptr;
+            }
             uint8_t sz = ty_size(t, p->type);
             cm_vreg dst = vreg_of(&c, p);
             cm_mir_inst *mv = cm_mir_emit(mf, entry, X86_MOV, 2);
@@ -567,5 +682,6 @@ static void isel_inst(isel_ctx *c, cm_mir_block *b, const cm_inst *in) {
         // see CM_OP_PHI case). Nothing to remove from MIR.
     }
 
+    if (c.had_error) return nullptr;
     return mf;
 }

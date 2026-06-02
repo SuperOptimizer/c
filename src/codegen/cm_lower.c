@@ -201,6 +201,7 @@ static const cm_value *cm_func_ref(cm_lower_ctx *c, cm_func *f) {
 
 static uint32_t fe_align_of(cm_lower_ctx *c, cm_fe_type *t);
 static const cm_type *map_type(cm_lower_ctx *c, cm_fe_type *t, cm_ast_node *node);
+static bool lower_eval_iconst(cm_lower_ctx *c, cm_ast_node *e, int64_t *out);
 
 // Resolve a DECLREF name that is NOT a local binding to a module-level object:
 // an already-emitted global, a defined/declared function, or (failing both) a
@@ -376,9 +377,19 @@ static const cm_type *map_type(cm_lower_ctx *c, cm_fe_type *t, cm_ast_node *node
             const cm_type *elt = map_type(c, d->u.array.elem, node);
             if (!elt) return nullptr;
             uint64_t n = 0;
-            if (d->size != CM_SIZE_UNKNOWN) {
-                uint32_t esz = fe_size_of(c, d->u.array.elem);
-                if (esz) n = d->size / esz;
+            uint32_t esz = fe_size_of(c, d->u.array.elem);
+            if (d->size != CM_SIZE_UNKNOWN && esz) {
+                n = d->size / esz;
+            } else if (d->u.array.length) {
+                // The frontend array type's cached size can be UNKNOWN here for
+                // an aggregate-element array (element size computed lazily). Fold
+                // the (constant) length expression directly so the alloca slot
+                // gets the correct count — a wrong count under-sizes the slot and
+                // corrupts the frame. esz==0 only for an incomplete element,
+                // which sema rejects before lowering.
+                int64_t len = 0;
+                if (lower_eval_iconst(c, d->u.array.length, &len) && len > 0)
+                    n = (uint64_t)len;
             }
             return cm_ty_array(m, elt, n);
         }
@@ -397,9 +408,26 @@ static const cm_type *map_type(cm_lower_ctx *c, cm_fe_type *t, cm_ast_node *node
             }
             return cm_ty_func(m, ret, ps, np, d->u.func.variadic);
         }
-        case CM_TYPE_STRUCT: case CM_TYPE_UNION:
-            lower_errf(c, node, "aggregate (struct/union) type");
-            return nullptr;
+        case CM_TYPE_STRUCT: case CM_TYPE_UNION: {
+            // Map a frontend record to a CMIR struct. For a UNION (and for any
+            // record we only need as an opaque blob with the right size/align at
+            // -O0), we model the storage as a single i8 array of the record's
+            // laid-out size: member access never indexes CMIR fields (it GEPs by
+            // the frontend byte offset onto an i8 base, see lower_member), so the
+            // exact CMIR field list is immaterial — only the total size/align of
+            // the alloca slot matters, and an i8[size] gives the correct size.
+            // Alignment is carried by the alloca instruction (fe_align_of), so
+            // i8 element alignment is fine.
+            uint32_t sz = fe_size_of(c, d);
+            if (sz == 0 && d->kind == CM_TYPE_STRUCT && d->u.record.is_complete
+                && d->u.record.member_count == 0)
+                sz = 1;                          // gnu empty struct: 1 byte
+            if (sz == 0) {
+                lower_errf(c, node, "aggregate (struct/union) type");
+                return nullptr;
+            }
+            return cm_ty_array(m, cm_ty_int(m, 8), sz);
+        }
         default:
             lower_errf(c, node, "type");
             return nullptr;
@@ -535,6 +563,117 @@ static const cm_value *lower_lvalue(cm_lower_ctx *c, cm_ast_node *e,
 static const cm_type *expr_cmty(cm_lower_ctx *c, cm_ast_node *e) {
     if (!e || !e->type) { lower_errf(c, e, "expression (untyped)"); return nullptr; }
     return map_type(c, e->type, e);
+}
+
+// Find member `name` in (possibly anonymous-flattened) frontend record `rec`,
+// accumulating the byte offset from `rec`'s base into *acc_off. On success
+// returns the member's frontend type and adds the member's offset (and any
+// enclosing anonymous-member offsets) to *acc_off. Mirrors sema's find_member;
+// offsets come from the PHASE 1 record layout (cm_member.offset). Returns null
+// if not found (sema already validated existence, so this is defensive).
+static cm_fe_type *member_offset(cm_lower_ctx *c, cm_fe_type *rec,
+                                 cm_strid name, uint32_t *acc_off) {
+    rec = cm_type_canonical(c->types, rec);
+    if (!rec || (rec->kind != CM_TYPE_STRUCT && rec->kind != CM_TYPE_UNION))
+        return nullptr;
+    for (uint32_t i = 0; i < rec->u.record.member_count; ++i) {
+        cm_member *m = &rec->u.record.members[i];
+        if (m->name == name) {
+            if (m->offset != CM_SIZE_UNKNOWN) *acc_off += m->offset;
+            return m->type;
+        }
+    }
+    // Transparent lookup into anonymous struct/union members (C11 §6.7.2.1).
+    for (uint32_t i = 0; i < rec->u.record.member_count; ++i) {
+        cm_member *m = &rec->u.record.members[i];
+        if (m->is_anonymous) {
+            uint32_t inner = (m->offset != CM_SIZE_UNKNOWN) ? m->offset : 0u;
+            uint32_t save = *acc_off;
+            *acc_off += inner;
+            cm_fe_type *t = member_offset(c, m->type, name, acc_off);
+            if (t) return t;
+            *acc_off = save;
+        }
+    }
+    return nullptr;
+}
+
+// Emit a byte-faithful copy of `nbytes` from `src` (ptr) to `dst` (ptr) using a
+// straight-line sequence of pointer-sized (then 4/2/1) load+store pairs. Used
+// for struct/array assignment and aggregate initialization at -O0. Correct for
+// any size; not size-optimal (no loop) which is fine for the small records the
+// toolchain uses. Both pointers must be suitably aligned for `align`.
+static void emit_mem_copy(cm_lower_ctx *c, const cm_value *dst,
+                          const cm_value *src, uint32_t nbytes, uint32_t align) {
+    const cm_type *i8 = cm_ty_int(c->module, 8);
+    const cm_type *i64idx = cm_ty_int(c->module, 64);
+    uint32_t chunk = (align >= 8) ? 8u : (align >= 4) ? 4u : (align >= 2) ? 2u : 1u;
+    uint32_t off = 0;
+    while (off < nbytes) {
+        uint32_t step = chunk;
+        while (step > (nbytes - off)) step >>= 1;     // shrink to fit the tail
+        if (step == 0) step = 1;
+        const cm_type *it = cm_ty_int(c->module, step * 8u);
+        const cm_value *idx = cm_const_int_u64(c->module, i64idx, off);
+        const cm_value *sp = cm_build_gep(c->b, i8, src, &idx, 1, 0);
+        const cm_value *dp = cm_build_gep(c->b, i8, dst, &idx, 1, 0);
+        const cm_value *v = cm_build_load(c->b, it, sp, step, 0);
+        cm_build_store(c->b, v, dp, step, 0);
+        off += step;
+    }
+}
+
+// Lower a member access `base.field` / `base->field` to the field's ADDRESS plus
+// its CMIR object type and alignment. Used by both lvalue and rvalue paths. The
+// record storage is an opaque i8[] blob (see map_type); the field address is
+// `gep i8, base_addr, [byte_offset]`. For `.` the base is itself an lvalue whose
+// address we take; for `->` the base is a pointer rvalue.
+static const cm_value *lower_member_addr(cm_lower_ctx *c, cm_ast_node *e,
+                                         const cm_type **out_obj_ty,
+                                         uint32_t *out_align) {
+    cm_ast_node *base = kid(e, 0);
+    if (!base) { lower_errf(c, e, "member (no base)"); return nullptr; }
+    bool arrow = e->u.member.arrow;
+
+    // Address of the record object.
+    const cm_value *rec_addr;
+    cm_fe_type *rec_fe;
+    if (arrow) {
+        // base is a pointer-to-record rvalue.
+        rec_addr = lower_rvalue(c, base);
+        if (!rec_addr) return nullptr;
+        cm_fe_type *bt = base->type ? cm_type_canonical(c->types, base->type)
+                                    : nullptr;
+        if (!bt || bt->kind != CM_TYPE_POINTER) {
+            lower_errf(c, e, "member access (-> on non-pointer)"); return nullptr;
+        }
+        rec_fe = bt->u.ptr.pointee;
+    } else {
+        const cm_type *bo; uint32_t ba;
+        rec_addr = lower_lvalue(c, base, &bo, &ba);
+        if (!rec_addr) return nullptr;
+        rec_fe = base->type;
+    }
+
+    uint32_t off = 0;
+    cm_fe_type *mt = member_offset(c, rec_fe, e->u.member.member, &off);
+    if (!mt) { lower_errf(c, e, "member (not found)"); return nullptr; }
+
+    // Field address = gep i8, rec_addr, [off]. (off may be 0 for the first
+    // member / a union member: GEP with a zero index is still well-formed.)
+    const cm_type *i8 = cm_ty_int(c->module, 8);
+    const cm_type *idx_ty = cm_ty_int(c->module, 64);
+    const cm_value *idx = cm_const_int_u64(c->module, idx_ty, off);
+    const cm_value *fld = cm_build_gep(c->b, i8, rec_addr, &idx, 1, 0);
+    if (!fld) { lower_errf(c, e, "member (gep)"); return nullptr; }
+
+    if (out_obj_ty) {
+        const cm_type *ot = map_type(c, mt, e);
+        if (!ot) return nullptr;
+        *out_obj_ty = ot;
+    }
+    if (out_align) *out_align = fe_align_of(c, mt);
+    return fld;
 }
 
 // True if the (canonical) frontend type of `e` is a floating type.
@@ -934,11 +1073,35 @@ static const cm_value *lower_call(cm_lower_ctx *c, cm_ast_node *e) {
                          alignof(const cm_value *))
         : nullptr;
     for (uint32_t i = 0; i < nargs; i++) {
+        // Aggregate arguments are passed by value: lower_rvalue yields the
+        // object's ADDRESS (a pointer value) under the "aggregate rvalue ==
+        // address" invariant; the backend ABI reads the eightbytes through it.
         const cm_value *a = lower_rvalue(c, kid(e, i + 1));
         if (!a) return nullptr;
         args[i] = a;
     }
-    return cm_build_call(c->b, fnty, callee_val, args, nargs, nullptr);
+
+    // By-value aggregate return: allocate the caller-side destination object
+    // BEFORE the call (so its address slot is materialized when the backend
+    // lowers the call's sret), then record it on the call. The returned VALUE of
+    // the expression is that destination's ADDRESS (a pointer), keeping struct
+    // rvalues uniformly address-typed for consuming copy/init/assign contexts.
+    const cm_type *rty = fnty->u.fn.ret;
+    const cm_value *dest = nullptr;
+    if (rty && (rty->kind == CM_TY_STRUCT || rty->kind == CM_TY_ARRAY)) {
+        dest = cm_build_alloca(c->b, rty, nullptr, 8);
+        if (!dest) { lower_errf(c, e, "aggregate return slot"); return nullptr; }
+    }
+
+    const cm_value *res = cm_build_call(c->b, fnty, callee_val, args, nargs, nullptr);
+    if (!res && !dest) return res;
+
+    if (dest) {
+        if (res && res->kind == CM_VAL_INST)
+            res->u.inst->x.call.sret = dest;
+        return dest;
+    }
+    return res;
 }
 
 // ===========================================================================
@@ -975,6 +1138,34 @@ static const cm_value *lower_lvalue(cm_lower_ctx *c, cm_ast_node *e,
             }
             lower_errf(c, e, "lvalue (unary)");
             return nullptr;
+        case CM_AST_MEMBER:
+            return lower_member_addr(c, e, out_obj_ty, out_align);
+        case CM_AST_ARRAY_SUB: {
+            // a[i] == *(a + i). sema decays an array base to a pointer rvalue, so
+            // lower_rvalue(base) yields the element-base pointer (for an array
+            // lvalue that is its address; for a pointer it is the loaded value).
+            // The element address is `gep elem, baseptr, [i]` which scales i by
+            // the element size on both backends. e->type is the element type.
+            cm_ast_node *base = kid(e, 0);
+            cm_ast_node *idx  = kid(e, 1);
+            if (!base || !idx) { lower_errf(c, e, "subscript (operands)"); return nullptr; }
+            // Determine which operand is the pointer (commutative in C).
+            cm_fe_type *bt = base->type ? cm_type_canonical(c->types, base->type) : nullptr;
+            cm_ast_node *ptr_n = base, *idx_n = idx;
+            if (!(bt && (bt->kind == CM_TYPE_POINTER || bt->kind == CM_TYPE_ARRAY))) {
+                ptr_n = idx; idx_n = base;        // pointer is the other operand
+            }
+            const cm_value *bp = lower_rvalue(c, ptr_n);
+            const cm_value *iv = lower_rvalue(c, idx_n);
+            if (!bp || !iv) return nullptr;
+            const cm_type *et = e->type ? map_type(c, e->type, e) : nullptr;
+            if (!et) { lower_errf(c, e, "subscript (element type)"); return nullptr; }
+            const cm_value *addr = cm_build_gep(c->b, et, bp, &iv, 1, 0);
+            if (!addr) { lower_errf(c, e, "subscript (gep)"); return nullptr; }
+            if (out_obj_ty) *out_obj_ty = et;
+            if (out_align)  *out_align  = e->type ? fe_align_of(c, e->type) : 1u;
+            return addr;
+        }
         case CM_AST_IMPLICIT_CONV:
             // An lvalue should not normally be conv-wrapped; peel for safety.
             return lower_lvalue(c, kid(e, 0), out_obj_ty, out_align);
@@ -1032,8 +1223,15 @@ static const cm_value *lower_rvalue(cm_lower_ctx *c, cm_ast_node *e) {
                 const cm_value *addr = lower_global_ref(c, e, &obj_ty, &al);
                 if (!addr) return nullptr;
                 if (obj_ty && obj_ty->kind == CM_TY_FUNC) return addr;
+                // An aggregate object as an rvalue: its ADDRESS (it is copied by
+                // the consuming context, e.g. struct assignment), never loaded.
+                if (obj_ty && (obj_ty->kind == CM_TY_ARRAY ||
+                               obj_ty->kind == CM_TY_STRUCT)) return addr;
                 return cm_build_load(c->b, obj_ty, addr, al, 0);
             }
+            if (bd->obj_ty && (bd->obj_ty->kind == CM_TY_ARRAY ||
+                               bd->obj_ty->kind == CM_TY_STRUCT))
+                return bd->slot;   // aggregate rvalue == its address
             return cm_build_load(c->b, bd->obj_ty, bd->slot, bd->align, 0);
         }
         case CM_AST_IMPLICIT_CONV: case CM_AST_CAST: {
@@ -1055,6 +1253,26 @@ static const cm_value *lower_rvalue(cm_lower_ctx *c, cm_ast_node *e) {
             if (!v) return nullptr;
             return lower_conv(c, e, v, sub->type, e->type);
         }
+        case CM_AST_MEMBER: {
+            const cm_type *oty; uint32_t al;
+            const cm_value *addr = lower_member_addr(c, e, &oty, &al);
+            if (!addr || !oty) return nullptr;
+            // Aggregate-typed member as an rvalue: at -O0 within a single
+            // function this only arises when the whole aggregate is copied; the
+            // caller (struct assignment) wants its ADDRESS, not a scalar load.
+            if (oty->kind == CM_TY_ARRAY || oty->kind == CM_TY_STRUCT)
+                return addr;
+            return cm_build_load(c->b, oty, addr, al, 0);
+        }
+        case CM_AST_ARRAY_SUB: {
+            const cm_type *oty; uint32_t al;
+            const cm_value *addr = lower_lvalue(c, e, &oty, &al);
+            if (!addr || !oty) return nullptr;
+            // Aggregate element (array of structs / multidim): yield its address.
+            if (oty->kind == CM_TY_ARRAY || oty->kind == CM_TY_STRUCT)
+                return addr;
+            return cm_build_load(c->b, oty, addr, al, 0);
+        }
         case CM_AST_UNARY:
             return lower_unary(c, e);
         case CM_AST_BINARY:
@@ -1068,6 +1286,22 @@ static const cm_value *lower_rvalue(cm_lower_ctx *c, cm_ast_node *e) {
             if (!addr || !oty) return nullptr;
 
             if (e->u.binop.op == CM_TOK_EQ) {
+                // Aggregate assignment: byte-copy from the rhs object's address
+                // (the rhs is an lvalue: another struct/array variable or member)
+                // rather than scalar load+store.
+                if (oty->kind == CM_TY_ARRAY || oty->kind == CM_TY_STRUCT) {
+                    // The rhs source address: an lvalue (struct/member) or a
+                    // struct-returning call (yields its sret pointer). Use
+                    // lower_rvalue so both spellings produce the source address.
+                    const cm_value *raddr = lower_rvalue(c, rhs);
+                    if (!raddr) return nullptr;
+                    // The lhs frontend type carries the laid-out (padded) size.
+                    uint32_t sz = lhs->type ? fe_size_of(c, lhs->type) : 0u;
+                    if (sz == 0) { lower_errf(c, e, "aggregate assignment (unsized)");
+                                   return nullptr; }
+                    emit_mem_copy(c, addr, raddr, sz, al ? al : 1u);
+                    return raddr;   // value of an aggregate assignment (address)
+                }
                 const cm_value *val = lower_rvalue(c, rhs);
                 if (!val) return nullptr;
                 cm_build_store(c->b, val, addr, al, 0);
@@ -1109,6 +1343,166 @@ static const cm_value *lower_rvalue(cm_lower_ctx *c, cm_ast_node *e) {
 // Statement lowering.
 // ===========================================================================
 static cm_status lower_stmt(cm_lower_ctx *c, cm_ast_node *s);
+
+// Store the scalar value of `expr` (converted to declared scalar type `fe`/CMIR
+// `oty`) at byte offset `off` from base pointer `base`. Helper for aggregate
+// initializer element stores.
+static cm_status store_scalar_at(cm_lower_ctx *c, const cm_value *base,
+                                 uint32_t off, cm_fe_type *fe,
+                                 const cm_type *oty, uint32_t al,
+                                 cm_ast_node *expr) {
+    const cm_type *i8 = cm_ty_int(c->module, 8);
+    const cm_type *i64idx = cm_ty_int(c->module, 64);
+    const cm_value *idx = cm_const_int_u64(c->module, i64idx, off);
+    const cm_value *p = cm_build_gep(c->b, i8, base, &idx, 1, 0);
+    if (!p) return CM_ERR_UNSUPPORTED;
+    if (!expr->type) expr->type = fe;
+    const cm_value *v = lower_rvalue(c, expr);
+    if (!v) return CM_ERR_UNSUPPORTED;
+    if (cm_value_type(v) != oty) {
+        const cm_value *cv = lower_conv(c, expr, v, expr->type ? expr->type : fe, fe);
+        if (!cv) return CM_ERR_UNSUPPORTED;
+        v = cv;
+    }
+    cm_build_store(c->b, v, p, al, 0);
+    return CM_OK;
+}
+
+// Zero-fill `nbytes` at byte offset `off` from `base` (for omitted aggregate
+// elements / trailing members). Straight-line stores in 8/4/2/1 chunks.
+static void zero_fill_at(cm_lower_ctx *c, const cm_value *base, uint32_t off,
+                         uint32_t nbytes, uint32_t align) {
+    const cm_type *i8 = cm_ty_int(c->module, 8);
+    const cm_type *i64idx = cm_ty_int(c->module, 64);
+    uint32_t chunk = (align >= 8) ? 8u : (align >= 4) ? 4u : (align >= 2) ? 2u : 1u;
+    uint32_t p = 0;
+    while (p < nbytes) {
+        uint32_t step = chunk;
+        while (step > (nbytes - p)) step >>= 1;
+        if (step == 0) step = 1;
+        const cm_type *it = cm_ty_int(c->module, step * 8u);
+        const cm_value *idx = cm_const_int_u64(c->module, i64idx, off + p);
+        const cm_value *dp = cm_build_gep(c->b, i8, base, &idx, 1, 0);
+        cm_build_store(c->b, const_zero(c, it), dp, step, 0);
+        p += step;
+    }
+}
+
+// Lower an initializer for an AGGREGATE object held at `base` (a pointer to the
+// alloca), of frontend type `fe` / CMIR type `obj`. Handles: copy-init from
+// another aggregate lvalue (`= other`), and positional brace lists for structs
+// and arrays (recursing into nested aggregate members/elements). Omitted tail
+// elements are zero-filled (C requires zero-init of the remainder). Designated
+// initializers and other shapes outside this slice produce a clean
+// `not yet lowered` error. `base`'s region is `fe`-sized.
+static cm_status lower_aggregate_init(cm_lower_ctx *c, const cm_value *base,
+                                      cm_fe_type *fe, const cm_type *obj,
+                                      uint32_t al, cm_ast_node *init) {
+    (void)obj;
+    uint32_t total = fe_size_of(c, fe);
+    // Copy-init: `struct S a = expr;` where expr is not a brace list. The source
+    // may be an lvalue (another struct/member) OR a struct-returning call; in
+    // both cases lower_rvalue yields the source object's ADDRESS (aggregate
+    // rvalue == address, and a struct-returning call returns its sret pointer).
+    if (init->kind != CM_AST_INIT_LIST) {
+        const cm_value *src = lower_rvalue(c, init);
+        if (!src) return CM_ERR_UNSUPPORTED;
+        if (total == 0) { lower_errf(c, init, "aggregate copy-init (unsized)");
+                          return CM_ERR_UNSUPPORTED; }
+        emit_mem_copy(c, base, src, total, al ? al : 1u);
+        return CM_OK;
+    }
+
+    cm_fe_type *d = cm_type_canonical(c->types, fe);
+    if (!d) { lower_errf(c, init, "aggregate initializer (untyped)"); return CM_ERR_UNSUPPORTED; }
+
+    // Empty braces `{}` / `{0}`-style: zero the whole object first, then fill.
+    // We zero-fill the entire region up front so any omitted element is zero,
+    // then overwrite the provided positional elements. Simple and correct.
+    if (total) zero_fill_at(c, base, 0, total, al ? al : 1u);
+    if (init->kid_count == 0) return CM_OK;
+
+    // Reject designated initializers in this slice (clean error, not wrong code).
+    for (uint32_t i = 0; i < init->kid_count; ++i) {
+        cm_ast_node *el = init->kids[i];
+        if (el && (el->kind == CM_AST_DESIGNATED_INIT ||
+                   el->kind == CM_AST_DESIGNATOR_FIELD ||
+                   el->kind == CM_AST_DESIGNATOR_INDEX)) {
+            lower_errf(c, el, "designated initializer");
+            return CM_ERR_UNSUPPORTED;
+        }
+    }
+
+    if (d->kind == CM_TYPE_ARRAY) {
+        cm_fe_type *et = d->u.array.elem;
+        uint32_t esz = fe_size_of(c, et);
+        if (esz == 0) { lower_errf(c, init, "array initializer (unsized element)");
+                        return CM_ERR_UNSUPPORTED; }
+        const cm_type *eoty = map_type(c, et, init);
+        if (!eoty) return CM_ERR_UNSUPPORTED;
+        uint32_t eal = fe_align_of(c, et);
+        cm_fe_type *ed = cm_type_canonical(c->types, et);
+        bool elem_agg = ed && (ed->kind == CM_TYPE_STRUCT ||
+                               ed->kind == CM_TYPE_UNION ||
+                               ed->kind == CM_TYPE_ARRAY);
+        for (uint32_t i = 0; i < init->kid_count; ++i) {
+            cm_ast_node *el = init->kids[i];
+            uint32_t off = i * esz;
+            if (elem_agg) {
+                const cm_type *i8 = cm_ty_int(c->module, 8);
+                const cm_type *i64idx = cm_ty_int(c->module, 64);
+                const cm_value *idx = cm_const_int_u64(c->module, i64idx, off);
+                const cm_value *p = cm_build_gep(c->b, i8, base, &idx, 1, 0);
+                if (!p) return CM_ERR_UNSUPPORTED;
+                cm_status st = lower_aggregate_init(c, p, et, eoty, eal, el);
+                if (st != CM_OK) return st;
+            } else {
+                cm_ast_node *ve = el;
+                if (ve->kind == CM_AST_INIT_LIST && ve->kid_count == 1)
+                    ve = ve->kids[0];   // { x } around a scalar element
+                cm_status st = store_scalar_at(c, base, off, et, eoty, eal, ve);
+                if (st != CM_OK) return st;
+            }
+        }
+        return CM_OK;
+    }
+
+    if (d->kind == CM_TYPE_STRUCT || d->kind == CM_TYPE_UNION) {
+        uint32_t nm = d->u.record.member_count;
+        for (uint32_t i = 0; i < init->kid_count && i < nm; ++i) {
+            cm_member *m = &d->u.record.members[i];
+            cm_ast_node *el = init->kids[i];
+            uint32_t off = (m->offset != CM_SIZE_UNKNOWN) ? m->offset : 0u;
+            const cm_type *moty = map_type(c, m->type, init);
+            if (!moty) return CM_ERR_UNSUPPORTED;
+            uint32_t mal = fe_align_of(c, m->type);
+            cm_fe_type *md = cm_type_canonical(c->types, m->type);
+            bool m_agg = md && (md->kind == CM_TYPE_STRUCT ||
+                                md->kind == CM_TYPE_UNION ||
+                                md->kind == CM_TYPE_ARRAY);
+            if (m_agg) {
+                const cm_type *i8 = cm_ty_int(c->module, 8);
+                const cm_type *i64idx = cm_ty_int(c->module, 64);
+                const cm_value *idx = cm_const_int_u64(c->module, i64idx, off);
+                const cm_value *p = cm_build_gep(c->b, i8, base, &idx, 1, 0);
+                if (!p) return CM_ERR_UNSUPPORTED;
+                cm_status st = lower_aggregate_init(c, p, m->type, moty, mal, el);
+                if (st != CM_OK) return st;
+            } else {
+                cm_ast_node *ve = el;
+                if (ve->kind == CM_AST_INIT_LIST && ve->kid_count == 1)
+                    ve = ve->kids[0];
+                cm_status st = store_scalar_at(c, base, off, m->type, moty, mal, ve);
+                if (st != CM_OK) return st;
+            }
+            if (d->kind == CM_TYPE_UNION) break;   // union: only first member
+        }
+        return CM_OK;
+    }
+
+    lower_errf(c, init, "aggregate initializer");
+    return CM_ERR_UNSUPPORTED;
+}
 
 // Lower a local variable declaration: alloca + optional initializer store.
 static cm_status lower_var_decl(cm_lower_ctx *c, cm_ast_node *vd) {
@@ -1154,6 +1548,12 @@ static cm_status lower_var_decl(cm_lower_ctx *c, cm_ast_node *vd) {
     // and we convert the lowered value to the object type if they differ.
     cm_ast_node *init = kid(vd, 0);
     if (init) {
+        // Aggregate object: handle copy-init (`= other`) and brace init-lists by
+        // byte-copy / member-wise stores, never a scalar load+store of the blob.
+        if (obj->kind == CM_TY_ARRAY || obj->kind == CM_TY_STRUCT) {
+            cm_status as = lower_aggregate_init(c, slot, fe, obj, al, init);
+            return as;
+        }
         // Unwrap a single-element brace around a scalar: { expr } -> expr.
         if (init->kind == CM_AST_INIT_LIST) {
             if (init->kid_count == 0) {

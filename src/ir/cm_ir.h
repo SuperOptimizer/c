@@ -292,7 +292,13 @@ struct cm_inst {
         struct { cm_icmp_pred pred; } icmp;
         struct { cm_fcmp_pred pred; } fcmp;
         struct { const cm_type *to; } cast;          // cast destination type
-        struct { const cm_type *fnty; cm_block *unwind_to; } call;
+        struct { const cm_type *fnty; cm_block *unwind_to;
+                 // By-value aggregate return: the caller-allocated destination
+                 // object (a pointer value). When non-null the backend deposits
+                 // the returned aggregate here (small: from return regs; large:
+                 // the callee writes it via the sret/x8 register). nullptr for
+                 // scalar/void returns. Set by the lowerer, not cm_build_call.
+                 const cm_value *sret; } call;
         struct { cm_block *dest; } br;               // BR
         struct { cm_block *t, *f; } condbr;          // CONDBR (cond is operand[0])
         struct { cm_block *default_dest;

@@ -99,6 +99,11 @@ typedef struct {
     cm_ast_node   *bitwidth;   // bit-field width expr, or null
     cm_ast_node   *attrs;      // attribute list, or null
     bool           is_anonymous; // anonymous struct/union (C11 flatten target)
+    // Byte offset of this member within its enclosing record (filled by sema's
+    // record layout; CM_SIZE_UNKNOWN until laid out). For union members this is 0.
+    // Bit-fields currently land at their allocation-unit byte offset (the bit
+    // position within the unit is not yet modeled — see record layout notes).
+    uint32_t       offset;
 } cm_member;
 
 // ---------------------------------------------------------------------------

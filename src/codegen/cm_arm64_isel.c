@@ -46,6 +46,19 @@ typedef struct {
     uint32_t  nvals;
     cm_mir_block **blk_map; // [nblocks] CMIR block -> MIR block, by CMIR block id
     bool      failed;
+
+    // AAPCS incoming-aggregate-param register assignment, computed once.
+    // For each function parameter index: the first integer arg reg it occupies
+    // and how many it spans (composites <=16B span 1 or 2 x-regs); by_ref means
+    // the param was passed as a pointer in a single x-reg (large structs >16B).
+    uint8_t  *parm_ireg;    // [nparams] first int arg reg index assigned
+    uint8_t  *parm_nreg;    // [nparams] # int arg regs consumed (>=1)
+    bool     *parm_byref;   // [nparams] true: pointer-to-copy in one x-reg
+    bool     *parm_isagg;   // [nparams] true: aggregate (struct/array) formal
+    uint32_t  nparm;
+
+    uint32_t  sret_slot;    // frame slot holding incoming x8 (large agg return)
+    bool      has_sret;     // function returns a large aggregate via x8
 } a64_ctx;
 
 // ---- small emit helpers ----------------------------------------------------
@@ -121,6 +134,16 @@ static uint8_t ty_bytes(const cm_target_desc *t, const cm_type *ty) {
     }
 }
 
+static bool ty_is_agg(const cm_type *ty) {
+    return ty->kind == CM_TY_STRUCT || ty->kind == CM_TY_ARRAY;
+}
+
+// padded byte size of an aggregate (or scalar) type
+static uint64_t agg_size(const cm_target_desc *t, const cm_type *ty) {
+    uint64_t sz; uint32_t al; cm_target_type_size_align(t, ty, &sz, &al);
+    return sz;
+}
+
 static uint8_t slot_size(const cm_target_desc *t, const cm_type *ty) {
     uint8_t sz = ty_bytes(t, ty);
     return sz == 0 ? 8 : sz < 8 ? 8 : sz;   // round scalars up to 8 for slotting
@@ -181,6 +204,40 @@ static void store_result(a64_ctx *c, cm_mir_block *b, uint32_t src, const cm_val
     uint32_t slot = ensure_slot(c, v);
     if (slot == NO_SLOT) return;
     emit_store_slot(c, b, src, slot, ty_bytes(c->t, v->type));
+}
+
+// store preg `src` (size) into [base_preg + disp]
+static void emit_str_mem(a64_ctx *c, cm_mir_block *b, uint32_t src,
+                         uint32_t base, int32_t disp, uint8_t size) {
+    uint16_t op = size == 1 ? A64_STRB : size == 2 ? A64_STRH : A64_STR;
+    cm_mir_inst *in = cm_mir_emit(c->mf, b, op, 2);
+    in->operands[0] = cm_mop_preg(src, false, true, size < 8 ? (size == 4 ? 4 : 8) : 8);
+    cm_mem mem = { .base = base, .base_is_preg = true, .disp = disp, .scale = 1 };
+    in->operands[1] = (cm_mop){ .kind = CM_MOP_MEM, .is_use = true, .size = size, .u.mem = mem };
+}
+
+// load [base_preg + disp] (size) into preg `dst` (zero-extend sub-word)
+static void emit_ldr_mem(a64_ctx *c, cm_mir_block *b, uint32_t dst,
+                         uint32_t base, int32_t disp, uint8_t size) {
+    uint16_t op = size == 1 ? A64_LDRB : size == 2 ? A64_LDRH : A64_LDR;
+    cm_mir_inst *in = cm_mir_emit(c->mf, b, op, 2);
+    in->operands[0] = cm_mop_preg(dst, true, false, size == 4 ? 4 : 8);
+    cm_mem mem = { .base = base, .base_is_preg = true, .disp = disp, .scale = 1 };
+    in->operands[1] = (cm_mop){ .kind = CM_MOP_MEM, .is_use = true, .size = size, .u.mem = mem };
+}
+
+// byte-faithful copy of `nbytes` from [src_preg] to [dst_preg] using 8/4/2/1
+// chunks through SCRATCH_A. src/dst pregs are not modified.
+static void emit_block_copy(a64_ctx *c, cm_mir_block *b, uint32_t dst, uint32_t src,
+                            uint32_t nbytes) {
+    uint32_t off = 0;
+    while (off < nbytes) {
+        uint32_t step = (nbytes - off) >= 8 ? 8 : (nbytes - off) >= 4 ? 4
+                       : (nbytes - off) >= 2 ? 2 : 1;
+        emit_ldr_mem(c, b, SCRATCH_A, src, (int32_t)off, (uint8_t)step);
+        emit_str_mem(c, b, SCRATCH_A, dst, (int32_t)off, (uint8_t)step);
+        off += step;
+    }
 }
 
 // map icmp predicate -> arm condition code
@@ -291,9 +348,14 @@ static void lower_inst(a64_ctx *c, cm_mir_block *b, cm_inst *ins) {
         // ---- memory --------------------------------------------------------
         case CM_OP_ALLOCA: {
             // Reserve a slot for the pointed-to object; result holds its address.
+            // Aggregates (struct/array) need their full padded size, not the
+            // scalar-rounded slot_size which caps at 8.
             const cm_type *elt = ins->x.alloca_.elt;
-            uint8_t esz = slot_size(t, elt);
-            uint32_t obj = cm_mir_new_slot(c->mf, esz, ins->x.alloca_.align ? ins->x.alloca_.align : 8);
+            uint64_t osz; uint32_t oal;
+            cm_target_type_size_align(t, elt, &osz, &oal);
+            if (osz < 8) osz = 8;            // min frame slot
+            uint32_t obj = cm_mir_new_slot(c->mf, (uint32_t)osz,
+                ins->x.alloca_.align ? ins->x.alloca_.align : (oal ? oal : 8));
             // result = address of frame slot. A64_ADD with a FRAME operand is the
             // frame-LEA form the emitter expands to `add dst, x29, #-off`.
             cm_mir_inst *in = cm_mir_emit(c->mf, b, A64_ADD, 2);
@@ -321,6 +383,39 @@ static void lower_inst(a64_ctx *c, cm_mir_block *b, cm_inst *ins) {
         }
         case CM_OP_STORE: {
             const cm_type *st = ins->x.mem.ty;
+            // Aggregate store: the only producer is the param-prologue copy of an
+            // incoming struct argument (CM_VAL_ARG) into its alloca slot. The
+            // source object lives in the AAPCS argument registers (or, for a
+            // large by-ref struct, behind a pointer in one x-reg); reconstruct it
+            // at [address]. This runs in the entry block before any clobber.
+            if (ty_is_agg(st)) {
+                const cm_value *sv = ins->operands[0];
+                load_value(c, b, SCRATCH_C, ins->operands[1]);  // dest address
+                if (sv->kind == CM_VAL_ARG && sv->u.arg.index < c->nparm) {
+                    uint32_t pi = sv->u.arg.index;
+                    const uint8_t *iregs = t->cc.int_arg_regs;
+                    uint64_t osz = agg_size(t, st);
+                    if (c->parm_byref[pi]) {
+                        // arg reg holds a pointer to the caller's copy; deep-copy.
+                        emit_block_copy(c, b, SCRATCH_C,
+                                        (uint32_t)iregs[c->parm_ireg[pi]], (uint32_t)osz);
+                    } else {
+                        for (uint8_t p = 0; p < c->parm_nreg[pi]; p++) {
+                            uint64_t rem = osz - (uint64_t)p * 8u;
+                            uint8_t step = rem >= 8 ? 8 : (uint8_t)rem;
+                            emit_str_mem(c, b, (uint32_t)iregs[c->parm_ireg[pi] + p],
+                                         SCRATCH_C, (int32_t)(p * 8), step);
+                        }
+                    }
+                } else {
+                    // General aggregate store (struct copy): source value is the
+                    // object ADDRESS; block-copy it. src in SCRATCH_B (block_copy
+                    // uses SCRATCH_A as its temp).
+                    load_value(c, b, SCRATCH_B, sv);   // &src
+                    emit_block_copy(c, b, SCRATCH_C, SCRATCH_B, (uint32_t)agg_size(t, st));
+                }
+                return;
+            }
             uint8_t sz = ty_bytes(t, st);
             load_value(c, b, SCRATCH_A, ins->operands[0]);  // value
             load_value(c, b, SCRATCH_C, ins->operands[1]);  // address
@@ -337,6 +432,9 @@ static void lower_inst(a64_ctx *c, cm_mir_block *b, cm_inst *ins) {
             load_value(c, b, SCRATCH_A, ins->operands[0]);   // base ptr
             const cm_type *elt = ins->x.gep.elt;
             uint64_t esz = ty_bytes(t, elt);
+            if (elt->kind == CM_TY_STRUCT || elt->kind == CM_TY_ARRAY) {
+                uint32_t a2; cm_target_type_size_align(t, elt, &esz, &a2);
+            }
             for (uint32_t i = 1; i < ins->num_operands; i++) {
                 load_value(c, b, SCRATCH_B, ins->operands[i]);
                 if (esz != 1) {
@@ -352,14 +450,69 @@ static void lower_inst(a64_ctx *c, cm_mir_block *b, cm_inst *ins) {
         case CM_OP_CALL: {
             const cm_type *fnty = ins->x.call.fnty;
             uint32_t nargs = ins->num_operands - 1;   // operand[0] is callee
-            // Load up to 8 integer args into x0..x7 (AAPCS integer path).
             const uint8_t *iregs = t->cc.int_arg_regs;
             size_t nireg = t->cc.n_int_arg;
             uint32_t ireg = 0;
-            for (uint32_t i = 0; i < nargs && ireg < nireg; i++) {
-                load_value(c, b, (uint32_t)iregs[ireg], ins->operands[1 + i]);
-                ireg++;
+            const cm_type *ret = fnty->u.fn.ret;
+
+            // sret: a large (>16B / by_ref) aggregate return uses x8 to carry the
+            // caller's destination pointer; the callee writes the object there.
+            const cm_value *sret = ins->x.call.sret;
+            bool ret_byref = false;
+            if (sret && ty_is_agg(ret)) {
+                cm_arg_class rc; t->classify_return(t, ret, &rc);
+                ret_byref = rc.by_ref;
+                if (ret_byref) {
+                    load_value(c, b, R_X8, sret);   // x8 = &dest
+                }
             }
+
+            // Lower each argument per its AAPCS class (integer path + by-ref).
+            for (uint32_t i = 0; i < nargs; i++) {
+                const cm_value *av = ins->operands[1 + i];
+                const cm_type *formal = (i < fnty->u.fn.nparams)
+                    ? fnty->u.fn.params[i] : av->type;   // variadic tail: by value
+                if (formal && ty_is_agg(formal)) {
+                    // av is a POINTER to the source object (aggregate rvalue ==
+                    // address). Classify the formal; either load eightbytes into
+                    // consecutive x-regs or pass a pointer to a fresh stack copy.
+                    cm_arg_class ac; t->classify_arg(t, formal, &ac);
+                    load_value(c, b, SCRATCH_C, av);     // SCRATCH_C = &object
+                    uint64_t osz = agg_size(t, formal);
+                    if (ac.by_ref) {
+                        // Caller copies the object to a fresh slot, passes its addr.
+                        // block_copy uses SCRATCH_A as its temp, so the dest base
+                        // must be a different reg: use SCRATCH_B for &copy.
+                        uint32_t cp = cm_mir_new_slot(c->mf, (uint32_t)(osz < 8 ? 8 : osz), 8);
+                        cm_mir_inst *lea = cm_mir_emit(c->mf, b, A64_ADD, 2);
+                        lea->operands[0] = cm_mop_preg(SCRATCH_B, true, false, 8);
+                        lea->operands[1] = cm_mop_frame(cp);
+                        emit_block_copy(c, b, SCRATCH_B, SCRATCH_C, (uint32_t)osz);
+                        // pass &copy into the arg reg
+                        if (ireg < nireg) {
+                            cm_mir_inst *l2 = cm_mir_emit(c->mf, b, A64_ADD, 2);
+                            l2->operands[0] = cm_mop_preg((uint32_t)iregs[ireg], true, false, 8);
+                            l2->operands[1] = cm_mop_frame(cp);
+                            ireg++;
+                        }
+                    } else {
+                        // Load each eightbyte into a consecutive integer arg reg.
+                        for (uint8_t p = 0; p < ac.n_parts && ireg < nireg; p++) {
+                            uint64_t rem = osz - (uint64_t)p * 8u;
+                            uint8_t step = rem >= 8 ? 8 : (uint8_t)rem;
+                            emit_ldr_mem(c, b, (uint32_t)iregs[ireg], SCRATCH_C,
+                                         (int32_t)(p * 8), step);
+                            ireg++;
+                        }
+                    }
+                } else {
+                    if (ireg < nireg) {
+                        load_value(c, b, (uint32_t)iregs[ireg], av);
+                        ireg++;
+                    }
+                }
+            }
+
             const cm_value *callee = ins->operands[0];
             if (callee->kind == CM_VAL_GLOBAL) {
                 cm_mir_inst *in = cm_mir_emit(c->mf, b, A64_BL, 1);
@@ -373,15 +526,54 @@ static void lower_inst(a64_ctx *c, cm_mir_block *b, cm_inst *ins) {
                 in->is_call = true;
                 in->implicit_defs = t->cc.caller_saved;
             }
-            // result in x0
-            if (ins->result && fnty->u.fn.ret->kind != CM_TY_VOID)
-                store_result(c, b, R_X0, ins->result);
+
+            if (sret && ty_is_agg(ret)) {
+                if (!ret_byref) {
+                    // Small aggregate returned in x0:x1 — store into the dest.
+                    cm_arg_class rc; t->classify_return(t, ret, &rc);
+                    uint64_t osz = agg_size(t, ret);
+                    load_value(c, b, SCRATCH_C, sret);   // &dest
+                    for (uint8_t p = 0; p < rc.n_parts; p++) {
+                        uint64_t rem = osz - (uint64_t)p * 8u;
+                        uint8_t step = rem >= 8 ? 8 : (uint8_t)rem;
+                        uint32_t rr = p == 0 ? R_X0 : R_X1;
+                        emit_str_mem(c, b, rr, SCRATCH_C, (int32_t)(p * 8), step);
+                    }
+                }
+                // by_ref: callee already wrote [x8]; nothing to do.
+            } else if (ins->result && ret->kind != CM_TY_VOID) {
+                store_result(c, b, R_X0, ins->result);   // scalar result in x0
+            }
             return;
         }
         // ---- terminators ---------------------------------------------------
         case CM_OP_RET: {
-            if (ins->num_operands == 1)
-                load_value(c, b, R_X0, ins->operands[0]);
+            const cm_type *frt = c->fn->type->u.fn.ret;
+            if (ins->num_operands == 1) {
+                if (ty_is_agg(frt)) {
+                    // operand is the ADDRESS of the returned object.
+                    cm_arg_class rc; t->classify_return(t, frt, &rc);
+                    load_value(c, b, SCRATCH_C, ins->operands[0]);  // &obj
+                    uint64_t osz = agg_size(t, frt);
+                    if (rc.by_ref) {
+                        // Large: copy the object to [x8] (the incoming sret ptr,
+                        // saved into a slot in the prologue and reloaded here).
+                        // dest base in SCRATCH_B (block_copy uses SCRATCH_A temp).
+                        emit_load_slot(c, b, SCRATCH_B, c->sret_slot, 8, false);
+                        emit_block_copy(c, b, SCRATCH_B, SCRATCH_C, (uint32_t)osz);
+                    } else {
+                        // Small: load eightbytes into x0:x1.
+                        for (uint8_t p = 0; p < rc.n_parts; p++) {
+                            uint64_t rem = osz - (uint64_t)p * 8u;
+                            uint8_t step = rem >= 8 ? 8 : (uint8_t)rem;
+                            uint32_t rr = p == 0 ? R_X0 : R_X1;
+                            emit_ldr_mem(c, b, rr, SCRATCH_C, (int32_t)(p * 8), step);
+                        }
+                    }
+                } else {
+                    load_value(c, b, R_X0, ins->operands[0]);
+                }
+            }
             // branch to function epilogue: emit RET pseudo (PEI prepends epilogue)
             cm_mir_inst *in = emit0(c, b, A64_RET);
             in->is_terminator = true;
@@ -495,17 +687,64 @@ static void lower_inst(a64_ctx *c, cm_mir_block *b, cm_inst *ins) {
         c.blk_map[bb->id] = mb;
     }
 
-    // Prologue: store incoming AAPCS argument registers into their param slots.
-    cm_mir_block *entry = c.blk_map[fn->blocks[0]->id];
+    // ---- AAPCS incoming-argument register assignment -----------------------
+    // Walk the formal parameters in order, classifying each, and record which
+    // integer arg registers each consumes. Aggregates: HFA path is not modeled
+    // (FP regs are out of this -O0 integer slice — see header); composites <=16B
+    // take 1-2 x-regs, larger take one x-reg holding a pointer (by_ref).
+    c.nparm = fn->nparams;
+    c.parm_ireg  = CM_ARENA_NEW_N(a, uint8_t, c.nparm ? c.nparm : 1);
+    c.parm_nreg  = CM_ARENA_NEW_N(a, uint8_t, c.nparm ? c.nparm : 1);
+    c.parm_byref = CM_ARENA_NEW_N(a, bool,    c.nparm ? c.nparm : 1);
+    c.parm_isagg = CM_ARENA_NEW_N(a, bool,    c.nparm ? c.nparm : 1);
+
+    const cm_type *fnty = fn->type;
     const uint8_t *iregs = t->cc.int_arg_regs;
     size_t nireg = t->cc.n_int_arg;
     uint32_t ireg = 0;
+
+    // Large aggregate return reserves x8 (sret pointer): save it for RET.
+    const cm_type *frt = fnty->u.fn.ret;
+    c.has_sret = false;
+    if (ty_is_agg(frt)) {
+        cm_arg_class rc; t->classify_return(t, frt, &rc);
+        c.has_sret = rc.by_ref;
+    }
+
+    cm_mir_block *entry = c.blk_map[fn->blocks[0]->id];
+
+    if (c.has_sret) {
+        c.sret_slot = cm_mir_new_slot(mf, 8, 8);
+        emit_store_slot(&c, entry, R_X8, c.sret_slot, 8);
+    }
+
+    for (uint32_t i = 0; i < fn->nparams; i++) {
+        cm_value *p = fn->params[i];
+        const cm_type *pty = (i < fnty->u.fn.nparams) ? fnty->u.fn.params[i] : p->type;
+        c.parm_isagg[i] = ty_is_agg(pty);
+        c.parm_ireg[i] = (uint8_t)ireg;
+        if (ty_is_agg(pty)) {
+            cm_arg_class ac; t->classify_arg(t, pty, &ac);
+            if (ac.by_ref) { c.parm_byref[i] = true; c.parm_nreg[i] = 1; }
+            else           { c.parm_byref[i] = false; c.parm_nreg[i] = ac.n_parts; }
+        } else {
+            c.parm_byref[i] = false; c.parm_nreg[i] = 1;
+        }
+        ireg += c.parm_nreg[i];
+    }
+
+    // Prologue: store incoming scalar argument registers into their value slots
+    // so the body's first STORE (param -> alloca) can load them. Aggregate params
+    // are reconstructed by the STORE handler directly from their argument regs.
+    ireg = 0;
     for (uint32_t i = 0; i < fn->nparams && ireg < nireg; i++) {
         cm_value *p = fn->params[i];
-        uint32_t slot = ensure_slot(&c, p);
-        if (slot != NO_SLOT)
-            emit_store_slot(&c, entry, (uint32_t)iregs[ireg], slot, ty_bytes(t, p->type));
-        ireg++;
+        if (!c.parm_isagg[i]) {
+            uint32_t slot = ensure_slot(&c, p);
+            if (slot != NO_SLOT)
+                emit_store_slot(&c, entry, (uint32_t)iregs[ireg], slot, ty_bytes(t, p->type));
+        }
+        ireg += c.parm_nreg[i];
     }
 
     // Lower each block's instructions in order.

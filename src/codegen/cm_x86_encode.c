@@ -63,6 +63,17 @@ static void rex(x86_buf *b, bool w, uint32_t reg, uint32_t idx, uint32_t rm) {
     uint8_t v = 0x40u | (w ? 8u : 0u) | ((reg >> 3) << 2) | ((idx >> 3) << 1) | (rm >> 3);
     if (v != 0x40u || w) emit8(b, v);
 }
+// True if `r` is one of SPL/BPL/SIL/DIL (legacy regs 4..7): when used as an
+// 8-bit register, the *presence* of any REX prefix (even empty 0x40) is what
+// selects the byte form; without REX, ModRM.reg/rm 4..7 mean AH/CH/DH/BH. So
+// any 8-bit access of these registers must force a REX prefix.
+static bool byte_needs_rex(uint32_t r) { return r >= 4 && r <= 7; }
+// REX that is forced (always emitted) when a byte-register operand requires it.
+static void rex_byte(x86_buf *b, bool w, uint32_t reg, uint32_t idx, uint32_t rm,
+                     bool force) {
+    uint8_t v = 0x40u | (w ? 8u : 0u) | ((reg >> 3) << 2) | ((idx >> 3) << 1) | (rm >> 3);
+    if (v != 0x40u || w || force) emit8(b, v);
+}
 static void modrm(x86_buf *b, uint8_t mod, uint32_t reg, uint32_t rm) {
     emit8(b, (uint8_t)((mod << 6) | ((reg & 7) << 3) | (rm & 7)));
 }
@@ -231,7 +242,7 @@ static cm_status enc_mov(x86_enc *e, const cm_mir_inst *in) {
         uint8_t  msz = dst->size ? dst->size : (src->size ? src->size : 8);
         bool w2 = msz == 8;
         if (msz == 2) emit8(&e->buf, 0x66);
-        rex(&e->buf, w2, rs, 0, base);
+        rex_byte(&e->buf, w2, rs, 0, base, msz == 1 && byte_needs_rex(rs));
         emit8(&e->buf, msz == 1 ? 0x88 : 0x89);
         encode_mem_base(&e->buf, rs, base, dst->u.mem.disp);
         return CM_OK;
@@ -345,7 +356,9 @@ static cm_status enc_movzx(x86_enc *e, const cm_mir_inst *in, bool sx) {
         modrm(&e->buf, 3, rd, rs);
         return CM_OK;
     }
-    rex(&e->buf, w, rd, 0, rs);
+    // An 8-bit SOURCE register in 4..7 (SPL/BPL/SIL/DIL) needs a forced REX, or
+    // the byte operand decodes as AH/CH/DH/BH and reads the wrong (garbage) bits.
+    rex_byte(&e->buf, w, rd, 0, rs, ss == 1 && byte_needs_rex(rs));
     emit8(&e->buf, 0x0F);
     uint8_t op2 = (ss == 2) ? (sx ? 0xBF : 0xB7) : (sx ? 0xBE : 0xB6);
     emit8(&e->buf, op2);

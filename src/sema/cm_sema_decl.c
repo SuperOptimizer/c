@@ -713,6 +713,123 @@ static cm_status check_tag(cm_sema *s, cm_ast_node *decl) {
     return complete_record(s, ty, decl->range);
 }
 
+// Round `v` up to a multiple of `a` (a is a power of two >= 1).
+static uint32_t align_up(uint32_t v, uint32_t a) {
+    if (a <= 1) return v;
+    return (v + (a - 1u)) & ~(a - 1u);
+}
+
+// Compute the byte size and alignment of an arbitrary (already type-resolved)
+// type `t`, folding constant array lengths via the sema constant evaluator and
+// reading already-laid-out record/enum types. Returns true and writes *out_size
+// / *out_align on success; returns false for types whose size is not statically
+// known here (VLA, incomplete tag, function, error). On success the size/align
+// are also cached into the (canonical) type node so sizeof/_Alignof can answer.
+//
+// Standard C layout only: explicit alignas/aligned overrides on members and
+// real bit-field bit-packing are not yet modeled (see complete_record notes).
+static bool type_size_align(cm_sema *s, cm_type *t, uint32_t *out_size,
+                            uint32_t *out_align) {
+    if (!t) return false;
+    cm_type *d = desugar(s, t);
+    if (!d) return false;
+    const cm_target_layout *tl = cm_sema_target(s);
+
+    switch (d->kind) {
+        case CM_TYPE_POINTER:
+        case CM_TYPE_NULLPTR_T:
+            *out_size = tl->pointer_size;
+            *out_align = tl->pointer_align;
+            break;
+
+        case CM_TYPE_BITINT: {
+            // _BitInt(N) is laid out in a container sized/aligned like the
+            // smallest standard unsigned integer that holds N bits (psABI/AAPCS
+            // both: 1/2/4/8/16-byte buckets up to __int128). Conservative.
+            uint32_t w = d->u.bitint.width;
+            uint32_t by = (w + 7u) / 8u;
+            uint32_t bucket = 1u;
+            while (bucket < by) bucket <<= 1;
+            if (bucket > 16u) bucket = 16u;
+            *out_size = bucket;
+            *out_align = bucket;
+            break;
+        }
+
+        case CM_TYPE_ENUM: {
+            if (d->size == CM_SIZE_UNKNOWN) {
+                (void)check_enum_constants(s, d);
+            }
+            uint32_t sz = (d->size != CM_SIZE_UNKNOWN) ? d->size : 4u;
+            *out_size = sz;
+            *out_align = sz ? sz : 1u;
+            break;
+        }
+
+        case CM_TYPE_STRUCT:
+        case CM_TYPE_UNION: {
+            if (!d->u.record.is_complete) return false;
+            if (d->size == CM_SIZE_UNKNOWN) {
+                if (complete_record(s, d, (cm_range){ 0 }) != CM_OK)
+                    return false;
+            }
+            if (d->size == CM_SIZE_UNKNOWN) return false;
+            *out_size = d->size;
+            *out_align = d->align ? d->align : 1u;
+            break;
+        }
+
+        case CM_TYPE_ARRAY: {
+            // Unsized ([]) arrays have no size; flexible array members are
+            // handled by the caller. Fold the length and multiply by elem size.
+            if (!d->u.array.length) return false;
+            cm_apint v;
+            if (!sema_eval_iconst(s, d->u.array.length, &v)) return false;
+            if (!cm_apint_fits_u64(v)) return false;
+            uint64_t n = cm_apint_to_u64(v);
+            uint32_t esz, eal;
+            if (!type_size_align(s, d->u.array.elem, &esz, &eal)) return false;
+            uint64_t total = (uint64_t)esz * n;
+            if (total > CM_SIZE_UNKNOWN) return false;   // overflow guard
+            *out_size = (uint32_t)total;
+            *out_align = eal;
+            break;
+        }
+
+        case CM_TYPE_COMPLEX:
+        case CM_TYPE_IMAGINARY: {
+            // _Complex/_Imaginary T: 2x the real type's size, real type's align.
+            uint32_t esz, eal;
+            if (!type_size_align(s, d->u.ptr.pointee, &esz, &eal)) return false;
+            *out_size = esz * 2u;
+            *out_align = eal;
+            break;
+        }
+
+        case CM_TYPE_VLA:
+        case CM_TYPE_FUNCTION:
+        case CM_TYPE_VOID:
+        case CM_TYPE_NONE:
+            return false;
+
+        default: {
+            // Builtin scalar: read the target size/align table.
+            if ((uint32_t)d->kind >= CM_TYPE__BUILTIN_COUNT) return false;
+            uint16_t sz = cm_target_size_of(tl, d->kind);
+            if (sz == 0) return false;
+            *out_size = sz;
+            *out_align = cm_target_align_of(tl, d->kind);
+            break;
+        }
+    }
+
+    // Cache onto the canonical node (idempotent; cheap).
+    if (*out_align == 0) *out_align = 1u;
+    d->size = *out_size;
+    d->align = *out_align;
+    return true;
+}
+
 // Complete a struct/union: check member names (duplicates), recurse into nested
 // tag/member types, then call the target's record-layout chokepoint.
 static cm_status complete_record(cm_sema *s, cm_type *rec, cm_range r) {
@@ -767,9 +884,62 @@ static cm_status complete_record(cm_sema *s, cm_type *rec, cm_range r) {
             (void)check_enum_constants(s, mc);
     }
 
-    // Layout chokepoint (record-layout area fills this; no-op here is fine).
-    const cm_target_layout *tl = cm_sema_target(s);
-    if (tl->layout_record) tl->layout_record(tl, rec);
+    // Standard C record layout (docs/04 §7.5). Members are placed in source
+    // order; each at the next offset rounded up to the member's alignment. The
+    // record's alignment is the max of its members' alignments (>=1); its size
+    // is the running offset rounded up to that alignment. For a union every
+    // member starts at offset 0 and the size is the max member size (rounded to
+    // align). A trailing flexible array member ([] with no length) contributes
+    // alignment but zero size. Empty struct -> size 0 (gnu), align 1.
+    //
+    // Bit-fields: not yet bit-packed. Each named bit-field currently occupies a
+    // full member of its declared (allocation-unit) type at a fresh aligned
+    // offset. This over-allocates for packed bit-fields and is INTENTIONALLY
+    // conservative; no toolchain source relies on bit-field bit positions for
+    // by-value passing. Documented deferral (Phase 1).
+    bool is_union = (rec->kind == CM_TYPE_UNION);
+    uint32_t offset = 0;       // running offset (struct) / unused (union)
+    uint32_t max_size = 0;     // union: largest member
+    uint32_t rec_align = 1;
+
+    for (uint32_t i = 0; i < n; ++i) {
+        cm_member *m = &members[i];
+        m->offset = CM_SIZE_UNKNOWN;
+
+        // Flexible array member: trailing unsized array contributes 0 size but
+        // its element alignment still constrains the record.
+        cm_type *md = desugar(s, m->type);
+        bool is_flex = md && md->kind == CM_TYPE_ARRAY && !md->u.array.length;
+
+        uint32_t msz = 0, mal = 1;
+        if (is_flex) {
+            uint32_t esz, eal;
+            if (type_size_align(s, md->u.array.elem, &esz, &eal)) mal = eal;
+            msz = 0;
+        } else if (!type_size_align(s, m->type, &msz, &mal)) {
+            // Size not statically known (e.g. incomplete/VLA member): we cannot
+            // lay this record out. Leave it UNKNOWN; downstream sizeof reports
+            // non-constant. Already diagnosed elsewhere for true errors.
+            return worst;
+        }
+        if (mal == 0) mal = 1;
+        if (mal > rec_align) rec_align = mal;
+
+        if (is_union) {
+            m->offset = 0;
+            if (msz > max_size) max_size = msz;
+        } else {
+            offset = align_up(offset, mal);
+            m->offset = offset;
+            offset += msz;
+        }
+    }
+
+    uint32_t total = is_union ? max_size : offset;
+    total = align_up(total, rec_align);
+
+    rec->align = rec_align;
+    rec->size = total;   // set LAST: doubles as the "already laid out" guard.
     return worst;
 }
 

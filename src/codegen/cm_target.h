@@ -120,4 +120,15 @@ struct cm_target_desc {
 [[nodiscard]] const cm_target_desc *cm_target_x86_64_linux(void);
 [[nodiscard]] const cm_target_desc *cm_target_arm64_linux(void);
 
+// Compute the in-memory size and alignment of a CMIR type using standard C
+// layout (members in order, each at the next offset rounded up to its own
+// alignment; the aggregate's size is rounded up to its alignment). This is the
+// padded, allocation-correct size used for sizing alloca frame slots and
+// struct-copy lengths, distinct from the unpadded eightbyte-classification
+// approximation used inside the ABI classifiers. Arrays/vectors recurse on the
+// element; scalars/ptr/func use the target data model. Matches the frontend
+// record layout for the same shape.
+void cm_target_type_size_align(const cm_target_desc *t, const cm_type *ty,
+                               uint64_t *out_size, uint32_t *out_align);
+
 #endif // CM_CODEGEN_CM_TARGET_H
