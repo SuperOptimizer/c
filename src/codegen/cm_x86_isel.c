@@ -45,7 +45,13 @@ typedef struct {
     uint8_t  *parm_sse;
     bool     *parm_isagg;
     bool     *parm_byref;
+    bool     *parm_onstk;     // scalar param passed on the stack (reg overflow)
     int32_t  *parm_stkoff;
+    int32_t  *parm_aggslot;   // frame slot holding the in-register aggregate
+                              // param's bytes (the arg regs are caller-saved and
+                              // die at the first call; we spill them at entry so
+                              // a CM_VAL_ARG aggregate is addressable thereafter).
+                              // -1 if not an in-register aggregate.
     cm_arg_loc *parm_loc;     // [nparm*2] per-eightbyte class, indexed [i*2+q]
     uint32_t  nparm;
     int32_t   incoming_stk;   // running rbp+ offset for the next byval stack param
@@ -268,7 +274,10 @@ static cm_mop mem_base_disp(cm_vreg base, int32_t disp, uint8_t sz) {
 }
 
 // store integer preg `src` (size) into [base_vreg + disp].
-static void st_int_mem(isel_ctx *c, cm_mir_block *b, uint32_t src,
+// store integer preg `src` to [base_vreg + disp] (size). Currently unused after
+// in-register aggregate params moved to a FRAME-destination spill, but kept as a
+// symmetric counterpart to ld_int_mem for future store paths.
+[[maybe_unused]] static void st_int_mem(isel_ctx *c, cm_mir_block *b, uint32_t src,
                        cm_vreg base, int32_t disp, uint8_t sz) {
     cm_mir_inst *m = cm_mir_emit(c->mf, b, X86_MOV, 2);
     cm_mop d = mem_base_disp(base, disp, sz); d.is_def = true; d.is_use = false;
@@ -331,6 +340,18 @@ static cm_vreg addr_of(isel_ctx *c, cm_mir_block *b, const cm_value *ptr) {
         in->operands[1] = fm;
         return r;
     }
+    // An in-register AGGREGATE parameter spilled to its entry frame slot: its
+    // address is the LEA of that slot (the arg regs holding it are long gone).
+    if (ptr->kind == CM_VAL_ARG && ptr->u.arg.index < c->nparm &&
+        c->parm_aggslot[ptr->u.arg.index] >= 0) {
+        cm_vreg r = cm_mir_new_vreg(c->mf, CLS_GR);
+        cm_mir_inst *in = cm_mir_emit(c->mf, b, X86_LEA, 2);
+        in->operands[0] = cm_mop_vreg(r, true, false, 8);
+        cm_mop fm = { .kind = CM_MOP_FRAME, .is_use = true, .size = 8 };
+        fm.u.frame_slot = (uint32_t)c->parm_aggslot[ptr->u.arg.index];
+        in->operands[1] = fm;
+        return r;
+    }
     return materialize(c, b, ptr);
 }
 
@@ -348,8 +369,25 @@ static void isel_inst(isel_ctx *c, cm_mir_block *b, const cm_inst *in) {
             uint8_t sz = ty_size(c->t, in->result->type);
             cm_vreg dst = vreg_of(c, in->result);
             cm_mop mem = ptr_mem(c, b, in->operands[0], sz);
-            cm_mir_inst *m = cm_mir_emit(c->mf, b,
-                ty_is_fp(in->result->type) ? X86_MOVF_LOAD : X86_MOV, 2);
+            bool fp = ty_is_fp(in->result->type);
+            // A narrow (1/2-byte) INTEGER load via a plain `movb/movw` leaves the
+            // upper bits of the destination register UNDEFINED. Any later use at a
+            // wider width — a 32-bit switch/compare, or passing the value as a
+            // sub-int argument the callee compares at 32 bits — then sees garbage
+            // in those bits (a real miscompile: a u16 `cm_tokkind` arg failed every
+            // `case` and fell through to the default). Zero-extend the loaded
+            // value to a clean 4-byte register: load the narrow bytes, then MOVZX
+            // the low ss bytes up to 32 bits (which also clears bits 32-63).
+            if (!fp && (sz == 1 || sz == 2)) {
+                cm_mir_inst *ld = cm_mir_emit(c->mf, b, X86_MOV, 2);
+                ld->operands[0] = cm_mop_vreg(dst, true, false, sz);
+                ld->operands[1] = mem;
+                cm_mir_inst *zx = cm_mir_emit(c->mf, b, X86_MOVZX, 2);
+                zx->operands[0] = cm_mop_vreg(dst, true, false, 4);
+                zx->operands[1] = cm_mop_vreg(dst, false, true, sz);
+                return;
+            }
+            cm_mir_inst *m = cm_mir_emit(c->mf, b, fp ? X86_MOVF_LOAD : X86_MOV, 2);
             m->operands[0] = cm_mop_vreg(dst, true, false, sz);
             m->operands[1] = mem;
             return;
@@ -378,19 +416,18 @@ static void isel_inst(isel_ctx *c, cm_mir_block *b, const cm_inst *in) {
                                                      .size = 8, .u.mem = sm };
                         block_copy(c, b, dst, 0, srcb, 0, osz);
                     } else {
-                        // In-register: store each eightbyte from its INTEGER/SSE
-                        // arg reg into the destination object.
-                        const uint8_t *iargs = c->t->cc.int_arg_regs;
-                        uint8_t ni = c->parm_ireg[pi], ns = c->parm_sse[pi];
-                        uint8_t nparts = (uint8_t)((osz + 7) / 8); if (!nparts) nparts = 1;
-                        for (uint8_t p = 0; p < nparts; p++) {
-                            uint64_t rem = osz - (uint64_t)p * 8u;
-                            uint8_t step = rem >= 8 ? 8 : (uint8_t)rem;
-                            if (c->parm_loc[pi*2+p] == CM_ARG_SSE)
-                                st_xmm_mem(c, b, X64_XMM0 + (ns++), dst, (int32_t)(p * 8));
-                            else
-                                st_int_mem(c, b, iargs[ni++], dst, (int32_t)(p * 8), step);
-                        }
+                        // In-register aggregate param: its bytes were spilled to a
+                        // dedicated entry frame slot (parm_aggslot) because the arg
+                        // registers are caller-saved and die at the first call.
+                        // Copy from that slot — NOT from the (possibly clobbered)
+                        // arg registers — into the destination object.
+                        cm_vreg srcb = cm_mir_new_vreg(c->mf, CLS_GR);
+                        cm_mir_inst *lea = cm_mir_emit(c->mf, b, X86_LEA, 2);
+                        lea->operands[0] = cm_mop_vreg(srcb, true, false, 8);
+                        cm_mop fm = { .kind = CM_MOP_FRAME, .is_use = true, .size = 8 };
+                        fm.u.frame_slot = (uint32_t)c->parm_aggslot[pi];
+                        lea->operands[1] = fm;
+                        block_copy(c, b, dst, 0, srcb, 0, osz);
                     }
                 } else {
                     cm_vreg srcb = addr_of(c, b, sv);
@@ -740,12 +777,42 @@ static void isel_inst(isel_ctx *c, cm_mir_block *b, const cm_inst *in) {
             // tail arg (i >= nparams) is by value of its own type.
             uint32_t nformal = fnty ? fnty->u.fn.nparams : 0;
             // First pass over args to size the outgoing MEMORY (byval) stack area.
+            // SysV all-or-nothing: an INTEGER/SSE-class aggregate is passed in
+            // registers ONLY if ALL of its eightbytes fit in the remaining int/sse
+            // arg registers; otherwise the WHOLE aggregate is passed in memory on
+            // the stack (it does NOT split reg+stack). We simulate the register
+            // cursor in argument order so the sizing here matches the emit pass
+            // exactly. (Scalar args also consume registers, advancing the cursor.)
+            uint32_t n_int_max = (uint32_t)cc->t->cc.n_int_arg;
+            uint32_t n_sse_max = (uint32_t)cc->t->cc.n_sse_arg;
+            uint32_t sim_int = (uint32_t)nint;   // sret may already have taken one
+            uint32_t sim_sse = 0;
             uint32_t stk = 0;
             for (uint32_t i = 0; i < nargs; i++) {
-                const cm_type *ft = (i < nformal) ? fnty->u.fn.params[i] : nullptr;
-                if (!ft || !ty_is_aggregate(ft)) continue;
-                cm_arg_class ac; cc->t->classify_arg(cc->t, ft, &ac);
-                if (ac.by_ref) stk += (uint32_t)((agg_size(cc->t, ft) + 7u) & ~7u);
+                const cm_value *av = in->operands[1 + i];
+                const cm_type *ft = (i < nformal) ? fnty->u.fn.params[i] : av->type;
+                if (ft && ty_is_aggregate(ft)) {
+                    cm_arg_class ac; cc->t->classify_arg(cc->t, ft, &ac);
+                    if (ac.by_ref) {
+                        stk += (uint32_t)((agg_size(cc->t, ft) + 7u) & ~7u);
+                        continue;
+                    }
+                    uint32_t need_int = 0, need_sse = 0;
+                    for (uint8_t p = 0; p < ac.n_parts; p++)
+                        if (ac.loc[p] == CM_ARG_SSE) need_sse++; else need_int++;
+                    if (sim_int + need_int <= n_int_max &&
+                        sim_sse + need_sse <= n_sse_max) {
+                        sim_int += need_int; sim_sse += need_sse;
+                    } else {
+                        stk += (uint32_t)((agg_size(cc->t, ft) + 7u) & ~7u);
+                    }
+                } else if (av->type && ty_is_fp(av->type)) {
+                    if (sim_sse < n_sse_max) sim_sse++;
+                    else stk += 8u;     // overflow scalar FP -> 8-byte stack slot
+                } else {
+                    if (sim_int < n_int_max) sim_int++;
+                    else stk += 8u;     // overflow scalar INT -> 8-byte stack slot
+                }
             }
             if (stk > cc->mf->outgoing_args) cc->mf->outgoing_args = stk;
             uint32_t stkoff = 0;
@@ -757,6 +824,25 @@ static void isel_inst(isel_ctx *c, cm_mir_block *b, const cm_inst *in) {
             bool    *scalar_fp   = CM_ARENA_NEW_N(cc->arena, bool,    nargs ? nargs : 1);
             uint32_t nscalar = 0;
 
+            // Deferred in-register AGGREGATE eightbyte-load bookkeeping. Like the
+            // scalar moves, the loads into argument pregs (rcx, r8, xmmN, ...)
+            // MUST be emitted AFTER the arg-clobber barrier below: the barrier's
+            // implicit_defs covers every argument preg, so loading an eightbyte
+            // into an arg preg BEFORE the barrier would have that value killed by
+            // the barrier (the allocator treats the preg as redefined there),
+            // silently dropping the argument. We capture the source ADDRESS vreg
+            // in this first loop (so its live range spans the barrier and the
+            // allocator keeps it off the arg pregs) and replay the actual
+            // preg-targeted loads after the barrier. Upper bound: at most one
+            // eightbyte per integer/SSE arg reg.
+            uint32_t max_eb = (uint32_t)(cc->t->cc.n_int_arg + cc->t->cc.n_sse_arg) + 1u;
+            cm_vreg *agg_base = CM_ARENA_NEW_N(cc->arena, cm_vreg, max_eb);
+            int32_t *agg_off  = CM_ARENA_NEW_N(cc->arena, int32_t, max_eb);
+            uint8_t *agg_preg = CM_ARENA_NEW_N(cc->arena, uint8_t, max_eb);
+            uint8_t *agg_step = CM_ARENA_NEW_N(cc->arena, uint8_t, max_eb);
+            bool    *agg_sse  = CM_ARENA_NEW_N(cc->arena, bool,    max_eb);
+            uint32_t nagg = 0;
+
             for (uint32_t i = 0; i < nargs; i++) {
                 const cm_value *av = in->operands[1 + i];
                 const cm_type *ft = (i < nformal) ? fnty->u.fn.params[i] : av->type;
@@ -764,7 +850,20 @@ static void isel_inst(isel_ctx *c, cm_mir_block *b, const cm_inst *in) {
                     cm_arg_class ac; cc->t->classify_arg(cc->t, ft, &ac);
                     cm_vreg srcb = addr_of(cc, b, av);   // av is &object
                     uint64_t osz = agg_size(cc->t, ft);
-                    if (ac.by_ref) {
+                    // SysV all-or-nothing: an INTEGER/SSE aggregate that does not
+                    // fit entirely in the remaining int/sse arg registers is passed
+                    // wholly in memory (NOT split). Decide here exactly as the
+                    // sizing pass did.
+                    bool to_stack = ac.by_ref;
+                    if (!ac.by_ref) {
+                        uint32_t need_int = 0, need_sse = 0;
+                        for (uint8_t p = 0; p < ac.n_parts; p++)
+                            if (ac.loc[p] == CM_ARG_SSE) need_sse++; else need_int++;
+                        if (nint + need_int > (uint32_t)cc->t->cc.n_int_arg ||
+                            nsse + need_sse > (uint32_t)cc->t->cc.n_sse_arg)
+                            to_stack = true;
+                    }
+                    if (to_stack) {
                         // MEMORY-class: copy the object onto the outgoing stack
                         // area at [%rsp + stkoff]; the callee reads it there.
                         cm_vreg rspv = cm_mir_new_vreg(cc->mf, CLS_GR);
@@ -779,31 +878,80 @@ static void isel_inst(isel_ctx *c, cm_mir_block *b, const cm_inst *in) {
                         for (uint8_t p = 0; p < nparts; p++) {
                             uint64_t rem = osz - (uint64_t)p * 8u;
                             uint8_t step = rem >= 8 ? 8 : (uint8_t)rem;
-                            if (ac.loc[p] == CM_ARG_SSE)
-                                ld_xmm_mem(cc, b, X64_XMM0 + (nsse++), srcb, (int32_t)(p * 8));
-                            else
-                                ld_int_mem(cc, b, iargs[nint++], srcb, (int32_t)(p * 8), step);
+                            // Record (don't emit yet): the actual load into the
+                            // arg preg is deferred past the clobber barrier. srcb
+                            // is defined here so its live range spans the barrier.
+                            agg_base[nagg] = srcb;
+                            agg_off[nagg]  = (int32_t)(p * 8);
+                            if (ac.loc[p] == CM_ARG_SSE) {
+                                agg_sse[nagg]  = true;
+                                agg_preg[nagg] = (uint8_t)(X64_XMM0 + (nsse++));
+                                agg_step[nagg] = 8;
+                            } else {
+                                agg_sse[nagg]  = false;
+                                agg_preg[nagg] = iargs[nint++];
+                                agg_step[nagg] = step;
+                            }
+                            nagg++;
                         }
                     }
                 } else if (ty_is_fp(av->type)) {
-                    // Scalar FP argument: record source vreg + target xmm; the
-                    // actual preg move is deferred (see below) so that a later
-                    // argument's constant materialization cannot be allocated to
-                    // an arg xmm already loaded (regalloc only sees vregs, not the
-                    // arg pregs, so eager moves clobber).
                     uint8_t sz = ty_size(cc->t, av->type);
-                    scalar_src[nscalar]  = materialize(cc, b, av);
-                    scalar_sz[nscalar]   = sz;
-                    scalar_preg[nscalar] = X64_XMM0 + nsse;
-                    scalar_fp[nscalar]   = true;
-                    nscalar++; nsse++;
+                    if (nsse >= (uint32_t)cc->t->cc.n_sse_arg) {
+                        // Overflow scalar FP: store onto the outgoing stack area
+                        // at [%rsp + stkoff]. Memory store, so no clobber-barrier
+                        // interaction (it does not write an arg preg).
+                        cm_vreg sv = materialize(cc, b, av);
+                        cm_vreg rspv = cm_mir_new_vreg(cc->mf, CLS_GR);
+                        cm_mir_inst *mv = cm_mir_emit(cc->mf, b, X86_MOV, 2);
+                        mv->is_move = true;
+                        mv->operands[0] = cm_mop_vreg(rspv, true, false, 8);
+                        mv->operands[1] = cm_mop_preg(X64_RSP, false, true, 8);
+                        cm_mir_inst *st = cm_mir_emit(cc->mf, b, X86_MOVF_STORE, 2);
+                        cm_mop d = mem_base_disp(rspv, (int32_t)stkoff, sz);
+                        d.is_def = true; d.is_use = false;
+                        st->operands[0] = d;
+                        st->operands[1] = cm_mop_vreg(sv, false, true, sz);
+                        stkoff += 8u;
+                    } else {
+                        // Scalar FP argument: record source vreg + target xmm; the
+                        // actual preg move is deferred (see below) so that a later
+                        // argument's constant materialization cannot be allocated
+                        // to an arg xmm already loaded (regalloc only sees vregs,
+                        // not the arg pregs, so eager moves clobber).
+                        scalar_src[nscalar]  = materialize(cc, b, av);
+                        scalar_sz[nscalar]   = sz;
+                        scalar_preg[nscalar] = X64_XMM0 + nsse;
+                        scalar_fp[nscalar]   = true;
+                        nscalar++; nsse++;
+                    }
                 } else {
                     uint8_t sz = ty_size(cc->t, av->type);
-                    scalar_src[nscalar]  = materialize(cc, b, av);
-                    scalar_sz[nscalar]   = sz < 4 ? 4 : sz;
-                    scalar_preg[nscalar] = iargs[nint];
-                    scalar_fp[nscalar]   = false;
-                    nscalar++; nint++;
+                    if (nint >= (uint32_t)cc->t->cc.n_int_arg) {
+                        // Overflow scalar INT: store onto the outgoing stack area
+                        // at [%rsp + stkoff]. A SysV stack arg occupies a full
+                        // eightbyte; we store the natural width (zero/garbage in
+                        // the upper bytes is irrelevant — the callee reads sz).
+                        cm_vreg sv = materialize(cc, b, av);
+                        cm_vreg rspv = cm_mir_new_vreg(cc->mf, CLS_GR);
+                        cm_mir_inst *mv = cm_mir_emit(cc->mf, b, X86_MOV, 2);
+                        mv->is_move = true;
+                        mv->operands[0] = cm_mop_vreg(rspv, true, false, 8);
+                        mv->operands[1] = cm_mop_preg(X64_RSP, false, true, 8);
+                        cm_mir_inst *st = cm_mir_emit(cc->mf, b, X86_MOV, 2);
+                        uint8_t ssz = sz < 4 ? 4 : sz;
+                        cm_mop d = mem_base_disp(rspv, (int32_t)stkoff, ssz);
+                        d.is_def = true; d.is_use = false;
+                        st->operands[0] = d;
+                        st->operands[1] = cm_mop_vreg(sv, false, true, ssz);
+                        stkoff += 8u;
+                    } else {
+                        scalar_src[nscalar]  = materialize(cc, b, av);
+                        scalar_sz[nscalar]   = sz < 4 ? 4 : sz;
+                        scalar_preg[nscalar] = iargs[nint];
+                        scalar_fp[nscalar]   = false;
+                        nscalar++; nint++;
+                    }
                 }
             }
             // Deferred pass: every scalar source is now materialized into a
@@ -824,7 +972,7 @@ static void isel_inst(isel_ctx *c, cm_mir_block *b, const cm_inst *in) {
             // (after it), so their live ranges SPAN the barrier and the
             // allocator (cm_regalloc.c §forbidden) keeps them off the arg regs.
             // With no source in an arg preg, the sequential writes are safe.
-            if (nscalar > 0) {
+            if (nscalar > 0 || nagg > 0) {
                 uint64_t argmask = 0;
                 const cm_target_desc *tt = cc->t;
                 for (size_t r = 0; r < tt->cc.n_int_arg; r++)
@@ -833,6 +981,14 @@ static void isel_inst(isel_ctx *c, cm_mir_block *b, const cm_inst *in) {
                     argmask |= (1ull << tt->cc.sse_arg_regs[r]);
                 cm_mir_inst *pin = cm_mir_emit(cc->mf, b, X86_NOP, 0);
                 pin->implicit_defs = argmask;
+            }
+            // Deferred aggregate eightbyte loads (after the barrier): load each
+            // in-register aggregate eightbyte from [base + off] into its arg preg.
+            for (uint32_t k = 0; k < nagg; k++) {
+                if (agg_sse[k])
+                    ld_xmm_mem(cc, b, agg_preg[k], agg_base[k], agg_off[k]);
+                else
+                    ld_int_mem(cc, b, agg_preg[k], agg_base[k], agg_off[k], agg_step[k]);
             }
             for (uint32_t k = 0; k < nscalar; k++) {
                 cm_mir_inst *mv = cm_mir_emit(cc->mf, b,
@@ -1097,7 +1253,10 @@ static void isel_inst(isel_ctx *c, cm_mir_block *b, const cm_inst *in) {
     c.parm_sse    = CM_ARENA_NEW_N(a, uint8_t, c.nparm ? c.nparm : 1);
     c.parm_isagg  = CM_ARENA_NEW_N(a, bool,    c.nparm ? c.nparm : 1);
     c.parm_byref  = CM_ARENA_NEW_N(a, bool,    c.nparm ? c.nparm : 1);
+    c.parm_onstk  = CM_ARENA_NEW_N(a, bool,    c.nparm ? c.nparm : 1);
     c.parm_stkoff = CM_ARENA_NEW_N(a, int32_t, c.nparm ? c.nparm : 1);
+    c.parm_aggslot = CM_ARENA_NEW_N(a, int32_t, c.nparm ? c.nparm : 1);
+    for (uint32_t i = 0; i < c.nparm; i++) c.parm_aggslot[i] = -1;
     c.parm_loc    = CM_ARENA_NEW_N(a, cm_arg_loc, (c.nparm ? c.nparm : 1) * 2);
 
     const cm_type *frt = fn->type->u.fn.ret;
@@ -1126,11 +1285,24 @@ static void isel_inst(isel_ctx *c, cm_mir_block *b, const cm_inst *in) {
         const cm_value *p = fn->params[i];
         c.parm_isagg[i] = ty_is_aggregate(p->type);
         c.parm_byref[i] = false;
+        c.parm_onstk[i] = false;
         c.parm_ireg[i] = nint; c.parm_sse[i] = nsse;
         c.parm_loc[i*2+0] = CM_ARG_INTEGER; c.parm_loc[i*2+1] = CM_ARG_INTEGER;
         if (c.parm_isagg[i]) {
             cm_arg_class ac; t->classify_arg(t, p->type, &ac);
-            if (ac.by_ref) {
+            // SysV all-or-nothing (mirrors the call site): an INTEGER/SSE
+            // aggregate that does not fit in the remaining int/sse arg registers
+            // is passed wholly on the stack (above the return address), not split.
+            bool agg_stack = ac.by_ref;
+            if (!ac.by_ref) {
+                uint8_t need_int = 0, need_sse = 0;
+                for (uint8_t q = 0; q < ac.n_parts && q < 2; q++)
+                    if (ac.loc[q] == CM_ARG_SSE) need_sse++; else need_int++;
+                if (nint + need_int > (uint8_t)t->cc.n_int_arg ||
+                    nsse + need_sse > (uint8_t)t->cc.n_sse_arg)
+                    agg_stack = true;
+            }
+            if (agg_stack) {
                 c.parm_byref[i] = true;
                 c.parm_stkoff[i] = in_stk;
                 in_stk += (int32_t)((agg_size(t, p->type) + 7u) & ~7u);
@@ -1141,10 +1313,26 @@ static void isel_inst(isel_ctx *c, cm_mir_block *b, const cm_inst *in) {
                 }
             }
         } else if (ty_is_fp(p->type)) {
-            c.parm_sse[i] = nsse;     // scalar FP param: next SSE arg reg
-            nsse++;
+            if (nsse >= (uint8_t)t->cc.n_sse_arg) {
+                // Overflow scalar FP param: arrives on the stack above the return
+                // address (8-byte slot, in parameter order).
+                c.parm_onstk[i] = true;
+                c.parm_stkoff[i] = in_stk;
+                in_stk += 8;
+            } else {
+                c.parm_sse[i] = nsse;     // scalar FP param: next SSE arg reg
+                nsse++;
+            }
         } else {
-            nint++;   // one integer reg per scalar
+            if (nint >= (uint8_t)t->cc.n_int_arg) {
+                // Overflow scalar INT param: arrives on the stack (8-byte slot).
+                c.parm_onstk[i] = true;
+                c.parm_stkoff[i] = in_stk;
+                in_stk += 8;
+            } else {
+                c.parm_ireg[i] = nint;
+                nint++;   // one integer reg per scalar
+            }
         }
     }
 
@@ -1157,6 +1345,25 @@ static void isel_inst(isel_ctx *c, cm_mir_block *b, const cm_inst *in) {
             if (c.parm_isagg[i]) continue;
             uint8_t sz = ty_size(t, p->type);
             cm_vreg dst = vreg_of(&c, p);
+            if (c.parm_onstk[i]) {
+                // Overflow scalar passed on the stack: load from [rbp + stkoff].
+                cm_mem sm = { .base = X64_RBP, .base_is_preg = true,
+                              .index = CM_VREG_NONE, .disp = c.parm_stkoff[i],
+                              .scale = 1 };
+                if (ty_is_fp(p->type)) {
+                    cm_mir_inst *mv = cm_mir_emit(mf, entry, X86_MOVF_LOAD, 2);
+                    mv->operands[0] = cm_mop_vreg(dst, true, false, sz);
+                    mv->operands[1] = (cm_mop){ .kind = CM_MOP_MEM, .is_use = true,
+                                                .size = sz, .u.mem = sm };
+                } else {
+                    uint8_t ssz = sz < 4 ? 4 : sz;
+                    cm_mir_inst *mv = cm_mir_emit(mf, entry, X86_MOV, 2);
+                    mv->operands[0] = cm_mop_vreg(dst, true, false, ssz);
+                    mv->operands[1] = (cm_mop){ .kind = CM_MOP_MEM, .is_use = true,
+                                                .size = ssz, .u.mem = sm };
+                }
+                continue;
+            }
             if (ty_is_fp(p->type)) {
                 cm_mir_inst *mv = cm_mir_emit(mf, entry, X86_MOVF_RR, 2);
                 mv->is_move = true;
@@ -1168,6 +1375,77 @@ static void isel_inst(isel_ctx *c, cm_mir_block *b, const cm_inst *in) {
             mv->is_move = true;
             mv->operands[0] = cm_mop_vreg(dst, true, false, sz < 4 ? 4 : sz);
             mv->operands[1] = cm_mop_preg(iargs[c.parm_ireg[i]], false, true, sz < 4 ? 4 : sz);
+        }
+        // In-register AGGREGATE params: spill their eightbytes from the argument
+        // registers into a dedicated frame slot AT ENTRY. The arg registers are
+        // caller-saved and are destroyed by the first call the function makes; a
+        // CM_VAL_ARG aggregate used after such a call (e.g. passed straight to
+        // another function, like a 4-byte cm_loc handed to a hook) would then read
+        // garbage. Spilling here makes the param addressable for its whole life.
+        // These stores READ arg pregs, so they sit before the clobber barrier.
+        for (uint32_t i = 0; i < fn->nparams; i++) {
+            if (!c.parm_isagg[i] || c.parm_byref[i]) continue;  // byref already in memory
+            const cm_value *p = fn->params[i];
+            uint64_t osz = agg_size(t, p->type);
+            // Spill each eightbyte from its arg preg DIRECTLY to a frame slot via a
+            // FRAME-destination store. We must NOT compute the slot address into a
+            // scratch GP vreg first: the allocator can place that vreg into the
+            // very arg register that still holds the param's bytes, and the LEA
+            // would clobber the value before the store reads it. A FRAME store
+            // resolves to [rbp+off] in the encoder with no GP scratch.
+            //
+            // PEI lays slots out at DECREASING rbp offsets in allocation order, so
+            // a later-allocated slot has a LOWER address. block_copy reads the
+            // aggregate as [base+0], [base+8], ... (ASCENDING), so we want eightbyte
+            // 0 at the LOWEST address. We therefore allocate the high parts FIRST
+            // and part 0 LAST, and record part 0's slot as the aggregate base; the
+            // parts are then contiguous and ascending from that base.
+            uint8_t nparts = (uint8_t)((osz + 7) / 8); if (!nparts) nparts = 1;
+            if (nparts > 2) nparts = 2;
+            int32_t pslot[2] = { -1, -1 };
+            for (int q = nparts - 1; q >= 0; q--)
+                pslot[q] = (int32_t)cm_mir_new_slot(mf, 8, 8);
+            c.parm_aggslot[i] = pslot[0];
+            uint8_t ni = c.parm_ireg[i], ns = c.parm_sse[i];
+            for (uint8_t q = 0; q < nparts; q++) {
+                uint64_t rem = osz - (uint64_t)q * 8u;
+                uint8_t step = rem >= 8 ? 8 : (uint8_t)rem;
+                if (c.parm_loc[i*2+q] == CM_ARG_SSE) {
+                    cm_mir_inst *st = cm_mir_emit(mf, entry, X86_MOVSD_STORE, 2);
+                    cm_mop d = { .kind = CM_MOP_FRAME, .is_def = true, .size = 8 };
+                    d.u.frame_slot = (uint32_t)pslot[q];
+                    st->operands[0] = d;
+                    st->operands[1] = cm_mop_preg(X64_XMM0 + (ns++), false, true, 8);
+                } else {
+                    uint8_t ssz = (uint8_t)(step < 4 ? 4 : step);
+                    cm_mir_inst *st = cm_mir_emit(mf, entry, X86_MOV, 2);
+                    cm_mop d = { .kind = CM_MOP_FRAME, .is_def = true, .size = ssz };
+                    d.u.frame_slot = (uint32_t)pslot[q];
+                    st->operands[0] = d;
+                    st->operands[1] = cm_mop_preg(iargs[ni++], false, true, ssz);
+                }
+            }
+        }
+        // SOUNDNESS (incoming arg-reg clobber): these moves READ the argument
+        // pregs (rdi/rsi/rdx/rcx/...) and write per-parameter vregs. If the
+        // register allocator placed an EARLIER parameter's destination vreg into
+        // an argument preg that a LATER parameter still needs to read, that later
+        // read sees clobbered data — e.g. with an sret hidden pointer the params
+        // shift up by one, and `p` arriving in %rcx is destroyed by the move that
+        // copies the previous param into a vreg the allocator put in %rcx. Mirror
+        // the call-site fix: a barrier whose implicit_defs cover every argument
+        // preg. Each param-dest vreg is defined above (before the barrier) and
+        // used later in the body (after it), so its live range spans the barrier
+        // and the allocator keeps it off all argument registers — making the
+        // sequential reads above safe regardless of parameter count or sret.
+        if (fn->nparams > 0) {
+            uint64_t argmask = 0;
+            for (size_t r = 0; r < t->cc.n_int_arg; r++)
+                argmask |= (1ull << t->cc.int_arg_regs[r]);
+            for (size_t r = 0; r < t->cc.n_sse_arg; r++)
+                argmask |= (1ull << t->cc.sse_arg_regs[r]);
+            cm_mir_inst *pin = cm_mir_emit(mf, entry, X86_NOP, 0);
+            pin->implicit_defs = argmask;
         }
     }
 
@@ -1283,6 +1561,18 @@ static void isel_inst(isel_ctx *c, cm_mir_block *b, const cm_inst *in) {
                 if (split->last) { split->last->next = jmp; jmp->prev = split->last; }
                 else split->first = jmp;
                 split->last = jmp;
+                // CFG MAINTENANCE (soundness): the JCC edge pred -> bb now goes
+                // pred -> split -> bb. The regalloc's liveness dataflow walks
+                // succs[]; without these links the split block has NO successor
+                // (so values live across the edge, e.g. a loop-carried pointer,
+                // look dead inside it and the allocator reuses their registers —
+                // a real miscompile: a long-lived param in %rax clobbered by a
+                // constant materialized into %rax inside a loop). Record both new
+                // edges. (The stale pred -> bb succ is a harmless liveness
+                // over-approximation if it remains; pred may still reach bb via
+                // its fall-through edge anyway.)
+                cm_mir_add_succ(mf, pmb, split->index);
+                cm_mir_add_succ(mf, split, bbmir);
             } else {
                 // Edge is the final unconditional JMP (fall-through): inline the
                 // copies before the terminator, preserving their order.

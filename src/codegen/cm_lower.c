@@ -2311,6 +2311,114 @@ static const cm_value *lower_compound_lit(cm_lower_ctx *c, cm_ast_node *e,
     return slot;
 }
 
+// Accumulator for the relocations of one aggregate global's byte blob (also used
+// by static-local lowering below; the producers are defined further down).
+typedef struct {
+    cm_global_reloc *relocs;
+    uint32_t         n, cap;
+} reloc_acc;
+static const cm_value *fold_global_scalar(cm_lower_ctx *c, cm_ast_node *e,
+                                          const cm_type *obj);
+static bool serialize_global_init(cm_lower_ctx *c, cm_ast_node *init,
+                                  cm_fe_type *fe, uint8_t *buf, uint32_t off,
+                                  reloc_acc *ra);
+
+// Lower a block-scope `static` (or `extern`) variable as a module global.
+// Such an object has STATIC storage duration: it lives once for the whole
+// program, not on the stack, and its initializer must be a translation-time
+// constant serialized into the data image (C23 6.7.1, 6.2.4). Lowering it as an
+// alloca + runtime stores is wrong for two reasons: the storage would not
+// persist across calls, and — fatally — a pointer-to-string-literal or
+// pointer-to-object member cannot be materialized by a runtime store path that
+// has no relocation, leaving NULL slots and a crash on first use. We route it
+// through the same constant-serializer as file-scope globals, giving it an
+// internal-linkage global with a unique name and binding the local identifier to
+// that global's address so references resolve to it.
+static cm_status lower_static_local(cm_lower_ctx *c, cm_ast_node *vd,
+                                    cm_fe_type *fe, const cm_type *obj,
+                                    uint32_t al, bool is_extern) {
+    size_t nl = 0;
+    const char *nm = cm_lower_strid(c, vd->u.decl.name, &nl);
+    if (!nm) { lower_errf(c, vd, "static local (unnamed)"); return CM_ERR_UNSUPPORTED; }
+    cm_ast_node *init = kid(vd, 0);
+
+    // `extern T x;` inside a block with no initializer references a global with
+    // external linkage defined elsewhere; bind the name to an external global.
+    cm_linkage link = is_extern ? CM_LINK_EXTERNAL : CM_LINK_INTERNAL;
+
+    // Unique mangled name. External-linkage names must stay un-mangled so they
+    // resolve across TUs; internal statics get a per-function suffix to avoid
+    // collisions between same-named statics in different functions.
+    const char *gname = nm;
+    if (!is_extern) {
+        const char *fn = (c->func && c->func->name) ? c->func->name : "fn";
+        // Build "<fn>.<name>.<seq>" without stdio (this TU is freestanding).
+        char buf[512];
+        size_t bl = 0;
+        for (const char *p = fn; *p && bl < sizeof buf - 40; p++) buf[bl++] = *p;
+        buf[bl++] = '.';
+        for (const char *p = nm; *p && bl < sizeof buf - 16; p++) buf[bl++] = *p;
+        buf[bl++] = '.';
+        uint32_t seq = c->block_seq++;
+        char tmp[12]; size_t tn = 0;
+        if (seq == 0) tmp[tn++] = '0';
+        while (seq) { tmp[tn++] = (char)('0' + seq % 10u); seq /= 10u; }
+        while (tn) buf[bl++] = tmp[--tn];
+        buf[bl] = '\0';
+        gname = cm_arena_strdup(c->arena, buf);
+    }
+
+    // Reuse an existing global of this name (a prior reference/decl), else make
+    // one. For external statics the name is shared, so look it up.
+    cm_global *g = nullptr;
+    if (is_extern) {
+        for (cm_global *it = c->module->globals; it; it = it->next)
+            if (it->name && strcmp(it->name, gname) == 0) { g = it; break; }
+    }
+    if (!g) {
+        g = cm_global_create(c->module, gname, obj, link, false);
+        if (!g) { lower_errf(c, vd, "static local (global)"); return CM_ERR_UNSUPPORTED; }
+    } else {
+        g->type = obj; g->linkage = link;
+    }
+    g->align = al;
+
+    if (is_extern && !init) {
+        g->is_declaration = true;
+    } else {
+        g->is_declaration = false;
+        bool is_agg = obj->kind == CM_TY_STRUCT || obj->kind == CM_TY_ARRAY;
+        if (init && is_agg) {
+            uint32_t sz = fe_size_of(c, fe);
+            if (sz == 0) { lower_errf(c, vd, "static local (unsized)"); return CM_ERR_UNSUPPORTED; }
+            uint8_t *bbuf = cm_arena_alloc(c->arena, sz, 16);
+            memset(bbuf, 0, sz);
+            reloc_acc ra = { 0 };
+            if (init->kind == CM_AST_INIT_LIST && init->kid_count == 0) {
+                // empty braces -> all zero -> BSS (leave init null)
+            } else if (serialize_global_init(c, init, fe, bbuf, 0, &ra)) {
+                g->init_bytes    = bbuf;
+                g->init_len      = sz;
+                g->init_relocs   = ra.relocs;
+                g->n_init_relocs = ra.n;
+            } else {
+                lower_errf(c, vd, "static local aggregate initializer");
+                return CM_ERR_UNSUPPORTED;
+            }
+        } else if (init && !is_agg) {
+            const cm_value *cv = fold_global_scalar(c, init, obj);
+            if (cv) g->init = cv;
+            else { lower_errf(c, vd, "static local (non-constant initializer)");
+                   return CM_ERR_UNSUPPORTED; }
+        }
+        // No initializer: zero/BSS storage (leave init null), which is correct.
+    }
+
+    // Bind the local name to the global's address so declrefs resolve to it.
+    binds_push(c, vd->u.decl.name, cm_global_ref(c->module, g), obj, al);
+    return CM_OK;
+}
+
 // Lower a local variable declaration: alloca + optional initializer store.
 static cm_status lower_var_decl(cm_lower_ctx *c, cm_ast_node *vd) {
     cm_fe_type *fe = vd->u.decl.decl_type ? vd->u.decl.decl_type : vd->type;
@@ -2318,6 +2426,12 @@ static cm_status lower_var_decl(cm_lower_ctx *c, cm_ast_node *vd) {
     const cm_type *obj = map_type(c, fe, vd);
     if (!obj) return CM_ERR_UNSUPPORTED;
     uint32_t al = fe_align_of(c, fe);
+
+    // Block-scope statics/externs have static storage duration: lower them as
+    // module globals with constant-serialized initializers, not stack allocas.
+    if (vd->u.decl.flags & (CM_DECLF_STATIC | CM_DECLF_EXTERN))
+        return lower_static_local(c, vd, fe, obj, al,
+                                  (vd->u.decl.flags & CM_DECLF_EXTERN) != 0);
 
     const cm_value *slot = alloca_in_entry(c, obj, al);
     if (!slot) { lower_errf(c, vd, "alloca"); return CM_ERR_UNSUPPORTED; }
@@ -2982,11 +3096,6 @@ static const cm_value *fold_global_scalar(cm_lower_ctx *c, cm_ast_node *e,
 // (frontend type `fe`, byte size `esz`) into buf[off..off+esz). Returns false if
 // the initializer is not a pure-data constant we can serialize here — notably a
 // pointer to another object/string (which would need a relocation, not bytes).
-// Accumulator for the relocations of one aggregate global's byte blob.
-typedef struct {
-    cm_global_reloc *relocs;
-    uint32_t         n, cap;
-} reloc_acc;
 
 static void reloc_acc_add(cm_lower_ctx *c, reloc_acc *ra, uint64_t off,
                           const char *target, int64_t addend) {
@@ -3233,7 +3342,31 @@ static void lower_global_var(cm_lower_ctx *c, cm_ast_node *vd) {
             }
         } else {
             const cm_value *cv = fold_global_scalar(c, init, obj);
-            if (cv) g->init = cv;   // else: zero/BSS storage (deterministic)
+            if (cv) {
+                g->init = cv;
+            } else {
+                // A scalar initializer that is not a plain foldable constant —
+                // notably a pointer to a named object/function or string literal
+                // (`int *gp = &gb;`, `const char *gs = "...";`). These need a
+                // RELOCATION, not data bytes: route through the byte-serializer,
+                // which lays a zero slot plus a data reloc the object emitter
+                // turns into an ABS64 against the target symbol. Falling through
+                // to BSS here (the old bug) left the pointer NULL at runtime.
+                uint32_t sz = fe_size_of(c, fe);
+                if (sz != 0) {
+                    uint8_t *buf = cm_arena_alloc(c->arena, sz, 16);
+                    memset(buf, 0, sz);
+                    reloc_acc ra = { 0 };
+                    if (serialize_global_init(c, init, fe, buf, 0, &ra)) {
+                        g->init_bytes   = buf;
+                        g->init_len     = sz;
+                        g->init_relocs  = ra.relocs;
+                        g->n_init_relocs = ra.n;
+                    } else {
+                        lower_errf(c, vd, "scalar global (non-constant initializer)");
+                    }
+                }
+            }
         }
     }
 }

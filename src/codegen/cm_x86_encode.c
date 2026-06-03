@@ -364,6 +364,17 @@ static cm_status enc_movzx(x86_enc *e, const cm_mir_inst *in, bool sx) {
         modrm(&e->buf, 3, rd, rs);
         return CM_OK;
     }
+    // Zero-extend a 32-bit source to 64 bits: there is no MOVZX form for a 32-bit
+    // source (0F B6/B7 only take 8/16-bit sources). The canonical encoding is a
+    // plain 32-bit MOV (8B /r with NO REX.W), which implicitly zeroes the upper
+    // 32 bits of the destination. Emitting 0F B6 here would zero-extend only the
+    // low BYTE — silently truncating the value (e.g. divisor 86400 -> 128).
+    if (!sx && ss == 4) {
+        rex(&e->buf, false, rd, 0, rs);   // 32-bit op; REX.B/R only if rd/rs>=8
+        emit8(&e->buf, 0x8B);
+        modrm(&e->buf, 3, rd, rs);
+        return CM_OK;
+    }
     // An 8-bit SOURCE register in 4..7 (SPL/BPL/SIL/DIL) needs a forced REX, or
     // the byte operand decodes as AH/CH/DH/BH and reads the wrong (garbage) bits.
     rex_byte(&e->buf, w, rd, 0, rs, ss == 1 && byte_needs_rex(rs));
@@ -398,7 +409,12 @@ static cm_status enc_unary_f7(x86_enc *e, const cm_mir_inst *in, uint8_t ext) {
 static cm_status enc_setcc(x86_enc *e, const cm_mir_inst *in) {
     uint8_t cc = (uint8_t)in->operands[1].u.imm;
     uint32_t r = op_reg(e->f, &in->operands[0]);
-    if (r >= 4) rex(&e->buf, false, 0, 0, r);   // REX so spl/bpl/sil/dil/r8b.. are byte-addressable
+    // Byte destination. For SPL/BPL/SIL/DIL (legacy regs 4..7) the *presence* of
+    // any REX prefix is what selects the low-byte form; a plain rex() would
+    // suppress the empty 0x40 and silently encode AH/CH/DH/BH instead, clobbering
+    // the wrong (high-byte) register. Force REX for 4..7; regs 8..15 need REX.B.
+    if (byte_needs_rex(r) || r >= 8)
+        rex_byte(&e->buf, false, 0, 0, r, true);
     emit8(&e->buf, 0x0F);
     emit8(&e->buf, (uint8_t)(X86_CC2OP[cc] + 0x10));   // jcc 0x8x -> setcc 0x9x
     modrm(&e->buf, 3, 0, r);
@@ -668,8 +684,11 @@ cm_status cm_x86_encode_func(const cm_mir_func *cf, const cm_mc_sink *sink,
                     uint32_t rd = op_reg(f, &in->operands[0]);
                     uint32_t rs = op_reg(f, &in->operands[1]);
                     if (osz == 1) {
-                        if (rd >= 4 || rs >= 4)
-                            rex(&e.buf, false, rs, 0, rd);
+                        // SPL/BPL/SIL/DIL (regs 4..7) as a byte operand need a
+                        // forced REX (the empty 0x40) to select the low-byte form;
+                        // a plain rex() would drop it and encode AH/CH/DH/BH.
+                        bool force = byte_needs_rex(rd) || byte_needs_rex(rs);
+                        rex_byte(&e.buf, false, rs, 0, rd, force);
                         emit8(&e.buf, 0x84);
                         modrm(&e.buf, 3, rs, rd);
                     } else {

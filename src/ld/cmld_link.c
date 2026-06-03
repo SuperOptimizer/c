@@ -49,13 +49,54 @@ typedef struct {
     bool        defined;    // has a real definition (not just a reference/common)
 } ld_gsym;
 
+// A GOT slot: holds the final absolute address S of a target symbol. Interned
+// per (input, symbol-index) so all GOTPCREL[X] references to the same symbol
+// share one slot — matching what lld emits. `value` is filled in once layout
+// has assigned every symbol's address; `vaddr` is the slot's own address.
+typedef struct {
+    size_t   input;   // which input's symbol table this slot's symbol lives in
+    size_t   sym;     // symbol index within that input
+    uint64_t value;   // S: the symbol's final absolute address (slot contents)
+    uint64_t vaddr;   // address of the slot itself in the final image
+} ld_got_slot;
+
 typedef struct {
     cm_arena *arena;
     cm_arch   arch;
     cm_vec    inputs;       // ld_input
     cm_vec    gsyms;        // ld_gsym (the global symbol table)
     cm_vec    undef;        // const char* — names referenced but unresolved
+    cm_vec    got;          // ld_got_slot — synthesized GOT entries
+    uint64_t  got_base;     // vaddr of the GOT region (0 if no GOT)
+    uint64_t  tls_size;     // total size of the TLS block (0 if no TLS)
+    uint64_t  tls_align;    // alignment of the TLS block
+    uint64_t  tls_vaddr;    // vaddr of the TLS template image (.tdata) in file
+    uint64_t  tls_filesz;   // file-backed (.tdata) portion of the TLS block
 } ld_ctx;
+
+// Intern a GOT slot for the symbol identified by (input, sym). Dedups by that
+// identity so all GOTPCREL[X] references to the same symbol share one 8-byte
+// slot (as lld does). The slot's contents `value`=S and its own `vaddr` are
+// filled in once layout has assigned final addresses. Returns the slot index.
+static size_t got_intern(ld_ctx *c, size_t input, size_t sym) {
+    for (size_t i = 0; i < c->got.len; i++) {
+        ld_got_slot *s = &CM_VEC_AT(&c->got, ld_got_slot, i);
+        if (s->input == input && s->sym == sym) return i;
+    }
+    ld_got_slot ns = { .input = input, .sym = sym, .value = 0, .vaddr = 0 };
+    cm_vec_push_value(&c->got, &ns);
+    return c->got.len - 1;
+}
+
+// Find the GOT slot already interned for (input, sym). Must exist (interned in
+// the GOT pre-pass). Returns the slot index, or SIZE_MAX if absent.
+static size_t got_find(ld_ctx *c, size_t input, size_t sym) {
+    for (size_t i = 0; i < c->got.len; i++) {
+        ld_got_slot *s = &CM_VEC_AT(&c->got, ld_got_slot, i);
+        if (s->input == input && s->sym == sym) return i;
+    }
+    return SIZE_MAX;
+}
 
 static void ld_err(const char *fmt, const char *a) {
     fprintf(stderr, "cmld: ");
@@ -171,10 +212,14 @@ static cm_status ingest_object(ld_ctx *c, cm_obj *o, const char *path,
 // then BSS (NOBITS). (docs/09 §5.3 default layout.)
 // ---------------------------------------------------------------------------
 typedef enum { LD_CLASS_TEXT = 0, LD_CLASS_RODATA, LD_CLASS_DATA,
-               LD_CLASS_BSS, LD_CLASS_NONALLOC } ld_class;
+               LD_CLASS_BSS, LD_CLASS_TLS, LD_CLASS_NONALLOC } ld_class;
 
 static ld_class section_class(const cm_section *s) {
     if (!(s->flags & CM_SEC_F_ALLOC)) return LD_CLASS_NONALLOC;
+    // TLS sections (.tdata/.tbss) form a separate TLS block, not part of the
+    // process-wide data/bss segments. They are laid out at block-relative
+    // offsets and referenced only by TLS relocations (local-exec TPOFF here).
+    if (s->flags & CM_SEC_F_TLS) return LD_CLASS_TLS;
     if (s->kind == CM_SEC_NOBITS) return LD_CLASS_BSS;
     if (s->flags & CM_SEC_F_EXEC) return LD_CLASS_TEXT;
     if (s->flags & CM_SEC_F_WRITE) return LD_CLASS_DATA;
@@ -321,41 +366,38 @@ static cm_status apply_reloc(ld_ctx *c, ld_input *inputs, size_t input_idx,
         // fall through to the generic byte-write path for PREL32/ABS* etc.
     }
 
-    // x86-64 static-exe GOT/PLT relaxation (psABI §B.2). In a fully-static link
-    // every symbol's final address is known, so the GOT is unnecessary: the
-    // relaxable GOTPCREL[X] forms that load a symbol's *address* from a GOT slot
-    // (MOV foo@GOTPCREL(%rip),%reg) are rewritten in place to compute it
-    // directly (LEA foo(%rip),%reg), and the displacement becomes S+A-P.  PLT32
-    // resolves to a direct PC-relative branch (handled by CM_RF_L_A_P below).
-    // This is the standard linker relaxation, not a workaround: it produces the
-    // exact image GNU ld emits for these forms in -static.
+    // x86-64 GOTPCREL[X]: resolve via a real GOT slot (psABI §B.2). cmld builds
+    // a .got region whose slots hold each referenced symbol's final absolute
+    // address S; the reference (MOV/CMP/ADD/TEST/CALL/JMP ... foo@GOTPCREL(%rip))
+    // is left byte-for-byte unchanged and the disp32 is patched to the
+    // PC-relative distance to the slot: GOT_slot - P + A. This is correct for
+    // EVERY opcode the assembler may decorate with GOTPCREL[X] (the old code
+    // only relaxed MOV 0x8B and corrupted every other form — cmp 0x3B, add 0x03,
+    // test, and the indirect CALL/JMP FF /2,/4 — by writing S+A-P while leaving a
+    // GOT-load instruction in place). It matches exactly what lld emits.
     if (c->arch == CM_ARCH_X86_64 &&
         (r->kind == CM_REL_X86_64_REX_GOTPCRELX ||
          r->kind == CM_REL_X86_64_GOTPCRELX ||
          r->kind == CM_REL_GOTPCREL)) {
-        // The disp32 sits at r->offset; the ModRM byte is at offset-1 and the
-        // opcode at offset-2 (REX_GOTPCRELX additionally has a REX byte at -3).
-        if (r->offset < 2 || r->offset + 4 > o->secs[sec_idx].size)
-            return CM_ERR_VERIFY;
-        uint8_t *op = secbuf + r->offset - 2;   // [opcode][modrm][disp32...]
-        uint8_t  opcode = op[0];
-        uint8_t  modrm  = op[1];
-        // MOV r64, m64 (opcode 0x8B): relax to LEA r64, m (opcode 0x8D). The
-        // ModRM reg field and rip-relative mode (mod=00,rm=101) are unchanged.
-        if (opcode == 0x8B) {
-            op[0] = 0x8D;                      // MOV -> LEA
-        } else if (opcode == 0xFF && ((modrm >> 3) & 7) == 2) {
-            // CALL *foo@GOTPCREL(%rip)  ->  direct CALL rel32 (E8) + nop pad.
-            // (Rare for our inputs; supported for completeness.)
-            // Rewrite: REX(if any) + FF /2 (6 bytes incl modrm+disp) becomes
-            // E8 rel32; pad the leading byte with 0x67 addr-size nop-equivalent
-            // is unsafe, so fall through to GOT-less direct only for MOV/LEA.
-            ld_err("unsupported GOTPCREL call relaxation in '%s'", in->path);
-            return CM_ERR_UNSUPPORTED;
-        }
-        // After relaxation the form is plain PC-relative: disp = S + A - P.
-        uint64_t v = S + (uint64_t)A - P;
+        if (r->offset + 4 > o->secs[sec_idx].size) return CM_ERR_VERIFY;
+        size_t slot = got_find(c, input_idx, r->sym);
+        if (slot == SIZE_MAX) { ld_err("internal: missing GOT slot in '%s'", in->path);
+                                return CM_ERR_VERIFY; }
+        uint64_t slot_va = CM_VEC_AT(&c->got, ld_got_slot, slot).vaddr;
+        uint64_t v = slot_va + (uint64_t)A - P;   // GOT - P + A
         put_bytes_le(secbuf + r->offset, v, 4);
+        return CM_OK;
+    }
+
+    // TLS local-exec: R_X86_64_TPOFF32. S is the symbol's offset within the TLS
+    // block (TLS sections were laid out at block-relative offsets). On x86-64
+    // (variant II) the thread pointer points at the END of the TLS block, so a
+    // variable at block offset n lives at %fs:(n - tls_size). The reloc writes
+    // that signed 32-bit thread-pointer offset directly (no instruction rewrite).
+    if (c->arch == CM_ARCH_X86_64 && r->kind == CM_REL_TPOFF) {
+        if (r->offset + 4 > o->secs[sec_idx].size) return CM_ERR_VERIFY;
+        int64_t tpoff = (int64_t)(S + (uint64_t)A) - (int64_t)c->tls_size;
+        put_bytes_le(secbuf + r->offset, (uint64_t)tpoff, 4);
         return CM_OK;
     }
 
@@ -412,6 +454,21 @@ typedef struct {
     uint64_t mem_size;  // bytes in memory (>= file_size for bss)
 } ld_segment;
 
+// A section-header descriptor for the emitted executable. cmld writes a proper
+// section table (NULL + one section per loaded class + .got + .shstrtab) so that
+// readers which key off section headers (e.g. cmreadelf) parse the image exactly
+// as they parse a linker like lld's output. Purely descriptive: the program
+// headers remain the load-bearing structure for execution.
+typedef struct {
+    const char *name;
+    uint32_t    type;     // SHT_*
+    uint64_t    flags;    // SHF_*
+    uint64_t    addr;     // vaddr
+    uint64_t    offset;   // file offset (0 for NOBITS at its notional position)
+    uint64_t    size;
+    uint64_t    align;
+} ld_shdr;
+
 static void put_u16(cm_vec *v, uint16_t x) {
     CM_VEC_PUSH(v, uint8_t, (uint8_t)x); CM_VEC_PUSH(v, uint8_t, (uint8_t)(x >> 8));
 }
@@ -434,6 +491,8 @@ cm_status cm_ld_link(const cm_ld_options *opts) {
     cm_vec_init(&c.inputs, sizeof(ld_input), arena);
     cm_vec_init(&c.gsyms, sizeof(ld_gsym), arena);
     cm_vec_init(&c.undef, sizeof(const char *), arena);
+    cm_vec_init(&c.got, sizeof(ld_got_slot), arena);
+    c.got_base = 0;
     bool arch_known = opts->arch_set;
 
     // ---- (1) input resolution + archive selection ------------------------
@@ -583,6 +642,39 @@ cm_status cm_ld_link(const cm_ld_options *opts) {
         }
     }
 
+    // ---- (4.5) TLS block layout (local-exec model) -----------------------
+    // Collect TLS sections (.tdata then .tbss) into one block. Each TLS section
+    // gets a block-relative offset stored in sec_vaddr (interpreted as a TLS
+    // offset for TLS sections). The thread pointer points at the END of the
+    // block (x86-64 variant II); a local-exec TPOFF32 to a symbol at block
+    // offset n resolves to n - tls_size. .tdata bytes are file-backed in the
+    // image as the TLS init template; .tbss contributes zero bytes.
+    c.tls_size = 0; c.tls_align = 1; c.tls_filesz = 0; c.tls_vaddr = 0;
+    {
+        uint64_t toff = 0;
+        // .tdata (file-backed TLS) first, then .tbss (zero TLS).
+        for (int pass = 0; pass < 2; pass++) {
+            for (size_t ii = 0; ii < ninput; ii++) {
+                cm_obj *o = inputs[ii].obj;
+                for (size_t s = 0; s < o->nsec; s++) {
+                    cm_section *sec = &o->secs[s];
+                    if (!(sec->flags & CM_SEC_F_TLS)) continue;
+                    bool nobits = (sec->kind == CM_SEC_NOBITS);
+                    if ((pass == 0) == nobits) continue;  // pass0=.tdata, pass1=.tbss
+                    uint64_t al = sec->align ? sec->align : 1;
+                    if (al > c.tls_align) c.tls_align = al;
+                    toff = (toff + al - 1) & ~(al - 1);
+                    inputs[ii].sec_vaddr[s] = toff;       // TLS block-relative
+                    inputs[ii].sec_placed[s] = true;
+                    if (!nobits && toff + sec->size > c.tls_filesz)
+                        c.tls_filesz = toff + sec->size;
+                    toff += sec->size;
+                }
+            }
+        }
+        c.tls_size = toff;
+    }
+
     // ---- (3.5) unresolved-symbol check (executables) ---------------------
     for (size_t ii = 0; ii < ninput; ii++) {
         cm_obj *o = inputs[ii].obj;
@@ -597,6 +689,55 @@ cm_status cm_ld_link(const cm_ld_options *opts) {
                 cm_arena_destroy(arena); return CM_ERR_VERIFY;
             }
         }
+    }
+
+    // ---- (6.5) GOT construction ------------------------------------------
+    // Pre-pass: walk every relocation and intern an 8-byte GOT slot for each
+    // distinct symbol referenced by a GOTPCREL[X] reloc. This runs AFTER layout
+    // (so each symbol's final address S is known) and BEFORE relocation
+    // application (which reads each slot's vaddr). The slots form a file-backed
+    // RW region; its address comes after the data sections and before the BSS
+    // tail so no NOBITS gap bloats the file. Each slot's contents = S.
+    for (size_t i = 0; i < np; i++) {
+        ld_input *in = &inputs[parr[i].input];
+        cm_section *sec = &in->obj->secs[parr[i].sec];
+        if (c.arch != CM_ARCH_X86_64) break;
+        for (size_t r = 0; r < sec->nreloc; r++) {
+            const cm_reloc *rr = &sec->relocs[r];
+            if (rr->kind != CM_REL_X86_64_REX_GOTPCRELX &&
+                rr->kind != CM_REL_X86_64_GOTPCRELX &&
+                rr->kind != CM_REL_GOTPCREL) continue;
+            if (rr->sym >= in->obj->nsym) { cm_arena_destroy(arena); return CM_ERR_VERIFY; }
+            (void)got_intern(&c, parr[i].input, rr->sym);
+        }
+    }
+    // Fill each slot's contents (S) now that all addresses are assigned.
+    for (size_t i = 0; i < c.got.len; i++) {
+        ld_got_slot *s = &CM_VEC_AT(&c.got, ld_got_slot, i);
+        uint64_t S = 0;
+        if (!resolve_symbol_value(&c, inputs, s->input,
+                                  &inputs[s->input].obj->syms[s->sym], &S)) {
+            const cm_symbol *bs = &inputs[s->input].obj->syms[s->sym];
+            if (bs->bind != CM_BIND_WEAK) {  // weak-undef → 0 is legal
+                ld_err("undefined symbol '%s'",
+                       (bs->name && bs->name[0]) ? bs->name : "<anon>");
+                cm_arena_destroy(arena); return CM_ERR_VERIFY;
+            }
+            S = 0;
+        }
+        s->value = S;
+    }
+    // Assign the GOT region a page-aligned vaddr after the BSS/common tail. The
+    // GOT is file-backed (it holds addresses), so it gets its own PT_LOAD with a
+    // compact file offset chosen at emit time (it cannot follow the global
+    // file_off==vaddr-base invariant without zero-padding across the NOBITS gap).
+    uint64_t got_size = (uint64_t)c.got.len * 8;
+    if (c.got.len) {
+        va = (va + CM_LD_PAGE - 1) & ~(CM_LD_PAGE - 1);
+        c.got_base = va;
+        for (size_t i = 0; i < c.got.len; i++)
+            CM_VEC_AT(&c.got, ld_got_slot, i).vaddr = va + (uint64_t)i * 8;
+        va += got_size;
     }
 
     // ---- (7) relocation: copy each placed section's bytes, patch in place -
@@ -636,6 +777,13 @@ cm_status cm_ld_link(const cm_ld_options *opts) {
     // mem_size spans to the segment's high water mark.
     ld_segment segs[LD_CLASS_BSS + 2];
     size_t nseg = 0;
+    // Section descriptors mirror the loaded class regions; NULL + up to 4 class
+    // sections + .got + .shstrtab.
+    ld_shdr shd[LD_CLASS_BSS + 3];
+    size_t nshd = 0;
+    static const char *cls_name[LD_CLASS_BSS + 1] = {
+        ".text", ".rodata", ".data", ".bss"
+    };
     for (int cls = LD_CLASS_TEXT; cls <= LD_CLASS_BSS; cls++) {
         uint64_t lo = 0, hi = 0, file_hi = 0; bool any = false;
         for (size_t i = 0; i < np; i++) {
@@ -662,6 +810,51 @@ cm_status cm_ld_link(const cm_ld_options *opts) {
         segs[nseg].file_size = file_hi - lo;       // trailing NOBITS excluded
         segs[nseg].mem_size = hi - lo;
         nseg++;
+
+        // Mirror this class region as a section header.
+        uint64_t shf = SHF_ALLOC;
+        if (cls == LD_CLASS_TEXT) shf |= SHF_EXECINSTR;
+        if (cls == LD_CLASS_DATA || cls == LD_CLASS_BSS) shf |= SHF_WRITE;
+        shd[nshd].name   = cls_name[cls];
+        shd[nshd].type   = (cls == LD_CLASS_BSS) ? SHT_NOBITS : SHT_PROGBITS;
+        shd[nshd].flags  = shf;
+        shd[nshd].addr   = lo;
+        shd[nshd].offset = lo - base;
+        shd[nshd].size   = hi - lo;     // memory extent (NOBITS spans full bss)
+        shd[nshd].align  = CM_LD_PAGE;
+        nshd++;
+    }
+    // The GOT is its own RW PT_LOAD. Its file offset is the page-aligned end of
+    // the section payloads (which the payload writer ends at file_hi-base for the
+    // highest loaded section). got_base is page-aligned, so this keeps p_offset
+    // and p_vaddr page-congruent without padding across the preceding NOBITS gap.
+    uint64_t got_file_off = 0;
+    if (c.got.len) {
+        // Highest loaded-section file end: largest (vaddr+size - base) over
+        // non-NOBITS placed sections.
+        uint64_t payload_end = 0;
+        for (size_t i = 0; i < np; i++) {
+            cm_section *sec = &inputs[parr[i].input].obj->secs[parr[i].sec];
+            if (sec->kind == CM_SEC_NOBITS || sec->size == 0) continue;
+            uint64_t e = parr[i].vaddr + parr[i].size - base;
+            if (e > payload_end) payload_end = e;
+        }
+        got_file_off = (payload_end + CM_LD_PAGE - 1) & ~(CM_LD_PAGE - 1);
+        segs[nseg].flags = PF_R | PF_W;
+        segs[nseg].vaddr = c.got_base;
+        segs[nseg].file_off = got_file_off;
+        segs[nseg].file_size = got_size;
+        segs[nseg].mem_size = got_size;
+        nseg++;
+
+        shd[nshd].name   = ".got";
+        shd[nshd].type   = SHT_PROGBITS;
+        shd[nshd].flags  = SHF_ALLOC | SHF_WRITE;
+        shd[nshd].addr   = c.got_base;
+        shd[nshd].offset = got_file_off;
+        shd[nshd].size   = got_size;
+        shd[nshd].align  = 8;
+        nshd++;
     }
     if (nseg > CM_LD_MAXPHDR) {
         ld_err("too many segments%s", "");
@@ -714,6 +907,79 @@ cm_status cm_ld_link(const cm_ld_options *opts) {
         while (out.len < file_pos) CM_VEC_PUSH(&out, uint8_t, 0);
         for (uint64_t b = 0; b < sec->size; b++)
             CM_VEC_PUSH(&out, uint8_t, sec->data[b]);
+    }
+
+    // ---- write GOT payload at its compact (page-aligned) file offset ----
+    // Each slot is an 8-byte little-endian absolute address (the symbol's S).
+    if (c.got.len) {
+        while (out.len < got_file_off) CM_VEC_PUSH(&out, uint8_t, 0);
+        for (size_t i = 0; i < c.got.len; i++) {
+            uint64_t sv = CM_VEC_AT(&c.got, ld_got_slot, i).value;
+            put_u64(&out, sv);
+        }
+    }
+
+    // ---- write the section header table + .shstrtab ----------------------
+    // A descriptive section table (NULL + class sections + .got + .shstrtab) so
+    // that section-header-based readers parse the image like lld's output. The
+    // program headers above remain the load-bearing structure for execution.
+    {
+        // Build .shstrtab: leading NUL, then each section name, then ".shstrtab".
+        cm_vec shstr; cm_vec_init(&shstr, sizeof(uint8_t), arena);
+        CM_VEC_PUSH(&shstr, uint8_t, 0);
+        uint32_t name_off[LD_CLASS_BSS + 3];
+        for (size_t i = 0; i < nshd; i++) {
+            name_off[i] = (uint32_t)shstr.len;
+            for (const char *p = shd[i].name; *p; p++) CM_VEC_PUSH(&shstr, uint8_t, (uint8_t)*p);
+            CM_VEC_PUSH(&shstr, uint8_t, 0);
+        }
+        uint32_t shstr_name = (uint32_t)shstr.len;
+        for (const char *p = ".shstrtab"; *p; p++) CM_VEC_PUSH(&shstr, uint8_t, (uint8_t)*p);
+        CM_VEC_PUSH(&shstr, uint8_t, 0);
+
+        // Emit .shstrtab payload; record its file offset.
+        uint64_t shstrtab_off = out.len;
+        for (size_t i = 0; i < shstr.len; i++)
+            CM_VEC_PUSH(&out, uint8_t, CM_VEC_AT(&shstr, uint8_t, i));
+
+        // Section header table must be 8-byte aligned.
+        while (out.len % 8) CM_VEC_PUSH(&out, uint8_t, 0);
+        uint64_t shoff = out.len;
+        uint16_t shnum = (uint16_t)(nshd + 2);          // +NULL +.shstrtab
+        uint16_t shstrndx = (uint16_t)(nshd + 1);
+
+        // [0] NULL section header.
+        for (int i = 0; i < (int)sizeof(Elf64_Shdr); i++) CM_VEC_PUSH(&out, uint8_t, 0);
+        // [1..nshd] the loaded sections.
+        for (size_t i = 0; i < nshd; i++) {
+            put_u32(&out, name_off[i]);
+            put_u32(&out, shd[i].type);
+            put_u64(&out, shd[i].flags);
+            put_u64(&out, shd[i].addr);
+            put_u64(&out, shd[i].offset);
+            put_u64(&out, shd[i].size);
+            put_u32(&out, 0);                 // sh_link
+            put_u32(&out, 0);                 // sh_info
+            put_u64(&out, shd[i].align);
+            put_u64(&out, 0);                 // sh_entsize
+        }
+        // [shstrndx] the .shstrtab section header.
+        put_u32(&out, shstr_name);
+        put_u32(&out, SHT_STRTAB);
+        put_u64(&out, 0);                     // flags
+        put_u64(&out, 0);                     // addr (non-alloc)
+        put_u64(&out, shstrtab_off);
+        put_u64(&out, (uint64_t)shstr.len);
+        put_u32(&out, 0);
+        put_u32(&out, 0);
+        put_u64(&out, 1);                     // align
+        put_u64(&out, 0);
+
+        // Backpatch e_shoff / e_shnum / e_shstrndx in the ehdr.
+        uint8_t *od = (uint8_t *)out.data;
+        for (int i = 0; i < 8; i++) od[40 + i] = (uint8_t)(shoff >> (8 * i));  // e_shoff
+        od[60] = (uint8_t)shnum; od[61] = (uint8_t)(shnum >> 8);               // e_shnum
+        od[62] = (uint8_t)shstrndx; od[63] = (uint8_t)(shstrndx >> 8);         // e_shstrndx
     }
 
     // A linked image is an executable: write it 0755 so the VM/loader can run

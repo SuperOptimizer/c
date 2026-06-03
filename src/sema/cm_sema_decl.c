@@ -1051,11 +1051,24 @@ static cm_status check_enum_constants(cm_sema *s, cm_type *en) {
 
     if (tl->layout_enum) tl->layout_enum(tl, en);
     // Mark processed (idempotency). If the layout backend did not assign a size
-    // (the sema-default enum layout is a no-op), fall back to the underlying or
-    // int width so the marker is non-UNKNOWN and the enum is not re-checked.
+    // (the sema-default enum layout is a no-op), fall back to the underlying
+    // type's size/align (C23 fixed underlying type, e.g. `enum : unsigned char`)
+    // or to int — so the marker is non-UNKNOWN and the enum is not re-checked.
+    // Compute the underlying size via the target layout table (type_size_align),
+    // NOT the raw type-node `->size` field, which is left UNKNOWN for freshly
+    // created builtin underlying-type nodes (the layout table is the source of
+    // truth). Set `align` too: without it the enum would carry align 0 and
+    // mis-pad any aggregate that embeds it.
     if (en->size == CM_SIZE_UNKNOWN) {
         cm_type *u = en->u.enum_.underlying;
-        en->size = (u && u->size != CM_SIZE_UNKNOWN) ? u->size : 4u;
+        uint32_t usz = 0, ual = 0;
+        if (u && type_size_align(s, u, &usz, &ual) && usz != 0) {
+            en->size  = usz;
+            en->align = (ual != 0) ? ual : usz;
+        } else {
+            en->size  = 4u;
+            en->align = 4u;
+        }
     }
     return worst;
 }
@@ -1422,6 +1435,26 @@ static cm_status check_object_or_func(cm_sema *s, cm_ast_node *decl) {
         if (ft && ft->kind == CM_TYPE_FUNCTION) {
             for (uint32_t i = 0; i < ft->u.func.param_count; ++i) {
                 cm_param *pp = &ft->u.func.params[i];
+                // Parameter type adjustment (C23 6.7.6.3p7-8): a parameter
+                // declared as "array of T" is adjusted to "pointer to T", and
+                // "function returning T" to "pointer to function". Without this,
+                // the parameter keeps its array type and codegen gives it a LOCAL
+                // array object — so `void f(int a[N])`'s writes through `a` hit a
+                // stack copy, not the caller's array (the incoming pointer is
+                // silently ignored). Adjust the FUNCTION TYPE's param entry in
+                // place so EVERY consumer (the param symbol below AND the backend,
+                // which reads param types from fn->type->u.fn.params) sees a
+                // pointer.
+                if (pp->type) {
+                    cm_type *pd = desugar(s, pp->type);
+                    cm_type_ctx *ptc = cm_sema_types(s);
+                    if (pd && pd->kind == CM_TYPE_ARRAY)
+                        pp->type = cm_type_pointer(ptc, pd->u.array.elem, 0);
+                    else if (pd && pd->kind == CM_TYPE_VLA)
+                        pp->type = cm_type_pointer(ptc, pd->u.vla.elem, 0);
+                    else if (pd && pd->kind == CM_TYPE_FUNCTION)
+                        pp->type = cm_type_pointer(ptc, pp->type, 0);
+                }
                 if (pp->name != CM_STRID_NONE) {
                     cm_sema_sym *psym = cm_sema_declare(s, CM_NS_ORDINARY,
                                                         pp->name, decl);

@@ -104,6 +104,46 @@ EOF
                        || { echo "A3 FAIL (got $got want 42)"; fail=1; }
     else echo "A3 LINK-OK (cmld consumed system .a; VM unavailable)"; fi
   else echo "A3 FAIL (cmld could not use system .a)"; sed 's/^/    /' "$W/a3.err"; fail=1; fi
+
+  # A4: GOTPCREL[X] regression. Several globals accessed through the GOT (clang
+  # -fPIC emits R_X86_64_REX_GOTPCRELX for each). cmld must build a real .got
+  # section holding each symbol's final address and patch the disp32 to reach
+  # the slot — WITHOUT rewriting the load instruction — so the program reads the
+  # correct global values. Guards the self-host linker bug where only MOV 0x8B
+  # was relaxed and every other GOTPCRELX form (cmp/add/test/call) was corrupted.
+  cat > "$W/greg.c" <<'EOF'
+extern int helper(void);
+int g_a = 5, g_b = 7, g_c = 11, g_d = 13;
+int *g_p = &g_b;
+int g_arr[3] = {1,2,3};
+int main(void){ return (g_a+g_b+g_c+g_d+*g_p+g_arr[0]+g_arr[2]+helper()) & 0x7f; }
+EOF
+  cat > "$W/ghelp.c" <<'EOF'
+int helper(void){ return 1; }
+EOF
+  cat > "$W/gstart.s" <<'EOF'
+.text
+.globl _start
+_start:
+  call main
+  mov %eax, %edi
+  mov $60, %eax
+  syscall
+EOF
+  "$CLANG" --target=x86_64-linux-gnu -c -O1 -fPIC -o "$W/greg.o"  "$W/greg.c"  2>/dev/null
+  "$CLANG" --target=x86_64-linux-gnu -c -O1 -fPIC -o "$W/ghelp.o" "$W/ghelp.c" 2>/dev/null
+  "$CLANG" --target=x86_64-linux-gnu -c -o "$W/gstart.o" "$W/gstart.s" 2>/dev/null
+  ngot=$("$READELF" -r "$W/greg.o" 2>/dev/null | grep -c GOTPCREL)
+  if "$CMLD" -static -e _start -o "$W/a4" "$W/gstart.o" "$W/greg.o" "$W/ghelp.o" 2>"$W/a4.err"; then
+    has_got=$("$READELF" -S "$W/a4" 2>/dev/null | grep -c '\.got')
+    if [ "$ngot" -gt 0 ] && [ "$has_got" -lt 1 ]; then
+      echo "A4 FAIL (had $ngot GOTPCRELX relocs but cmld emitted no .got)"; fail=1
+    elif [ "$can_x86" = 1 ]; then
+      got=$("$RUNELF" x86_64 "$W/a4" </dev/null >/dev/null 2>&1; echo $?)
+      [ "$got" = 48 ] && echo "A4 PASS (cmld GOTPCRELX via real .got: $ngot relocs -> exe -> $got)" \
+                       || { echo "A4 FAIL (got $got want 48)"; fail=1; }
+    else echo "A4 LINK-OK (cmld built .got for $ngot GOTPCRELX relocs; VM unavailable)"; fi
+  else echo "A4 FAIL (cmld link error)"; sed 's/^/    /' "$W/a4.err"; fail=1; fi
 else
   echo "A* SKIP (clang not available as foreign producer)"
 fi
