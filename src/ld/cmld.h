@@ -30,6 +30,16 @@ typedef struct cm_ld_options {
     bool         whole_archive;        // initial --whole-archive state
     bool         gc_sections;          // --gc-sections (recognized; no-op stub)
     uint64_t     image_base;   // default load base (0 ⇒ target default)
+
+    // ---- M8a dynamic output ----
+    bool         shared;       // -shared ⇒ ET_DYN shared object
+    bool         pie;          // -pie ⇒ ET_DYN executable with PT_INTERP
+    bool         no_pie;       // -no-pie ⇒ force static/ET_EXEC
+    bool         bind_now;     // -z now ⇒ DF_BIND_NOW
+    const char  *soname;       // -soname / -h (for -shared)
+    const char  *dynamic_linker; // --dynamic-linker; default /lib/cmld.so.1
+    const char **needed;       // explicit DT_NEEDED names (from shared inputs)
+    size_t       n_needed;
 } cm_ld_options;
 
 // Link per `opts`. Emits a static ELF executable to opts->output_path via

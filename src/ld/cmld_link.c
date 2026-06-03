@@ -7,6 +7,7 @@
 // (ehdr + program headers + segment payloads), entry = _start.
 
 #include "cmld.h"
+#include "cmld_int.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -25,60 +26,14 @@
 #define CM_LD_PAGE          UINT64_C(0x1000)
 #define CM_LD_MAXPHDR       8
 
-// ---------------------------------------------------------------------------
-// An input object that survived loading, with a base for each of its sections
-// assigned during layout (vaddr of section data in the final image).
-// ---------------------------------------------------------------------------
-typedef struct {
-    cm_obj    *obj;
-    const char *path;
-    uint64_t  *sec_vaddr;   // [obj->nsec] final vaddr of each section, or 0
-    bool      *sec_placed;  // [obj->nsec] section was placed into a segment
-} ld_input;
-
-// Resolved global symbol: which input/symbol defines it.
-typedef struct {
-    const char *name;
-    size_t      input;      // index into inputs
-    size_t      sym;        // symbol index within that input's obj
-    cm_bind     bind;       // GLOBAL or WEAK (strength)
-    bool        is_common;  // tentative (largest size wins)
-    uint64_t    common_size;
-    uint64_t    common_align;
-    uint64_t    common_addr; // final absolute address of the common slot
-    bool        defined;    // has a real definition (not just a reference/common)
-} ld_gsym;
-
-// A GOT slot: holds the final absolute address S of a target symbol. Interned
-// per (input, symbol-index) so all GOTPCREL[X] references to the same symbol
-// share one slot — matching what lld emits. `value` is filled in once layout
-// has assigned every symbol's address; `vaddr` is the slot's own address.
-typedef struct {
-    size_t   input;   // which input's symbol table this slot's symbol lives in
-    size_t   sym;     // symbol index within that input
-    uint64_t value;   // S: the symbol's final absolute address (slot contents)
-    uint64_t vaddr;   // address of the slot itself in the final image
-} ld_got_slot;
-
-typedef struct {
-    cm_arena *arena;
-    cm_arch   arch;
-    cm_vec    inputs;       // ld_input
-    cm_vec    gsyms;        // ld_gsym (the global symbol table)
-    cm_vec    undef;        // const char* — names referenced but unresolved
-    cm_vec    got;          // ld_got_slot — synthesized GOT entries
-    uint64_t  got_base;     // vaddr of the GOT region (0 if no GOT)
-    uint64_t  tls_size;     // total size of the TLS block (0 if no TLS)
-    uint64_t  tls_align;    // alignment of the TLS block
-    uint64_t  tls_vaddr;    // vaddr of the TLS template image (.tdata) in file
-    uint64_t  tls_filesz;   // file-backed (.tdata) portion of the TLS block
-} ld_ctx;
+// (ld_input / ld_gsym / ld_got_slot / ld_ctx / ld_class / placed_sec now live in
+// cmld_int.h, shared with the dynamic-output emitter cmld_dynamic.c.)
 
 // Intern a GOT slot for the symbol identified by (input, sym). Dedups by that
 // identity so all GOTPCREL[X] references to the same symbol share one 8-byte
 // slot (as lld does). The slot's contents `value`=S and its own `vaddr` are
 // filled in once layout has assigned final addresses. Returns the slot index.
-static size_t got_intern(ld_ctx *c, size_t input, size_t sym) {
+size_t cm_ld_got_intern(ld_ctx *c, size_t input, size_t sym) {
     for (size_t i = 0; i < c->got.len; i++) {
         ld_got_slot *s = &CM_VEC_AT(&c->got, ld_got_slot, i);
         if (s->input == input && s->sym == sym) return i;
@@ -87,32 +42,36 @@ static size_t got_intern(ld_ctx *c, size_t input, size_t sym) {
     cm_vec_push_value(&c->got, &ns);
     return c->got.len - 1;
 }
+#define got_intern cm_ld_got_intern
 
 // Find the GOT slot already interned for (input, sym). Must exist (interned in
 // the GOT pre-pass). Returns the slot index, or SIZE_MAX if absent.
-static size_t got_find(ld_ctx *c, size_t input, size_t sym) {
+size_t cm_ld_got_find(ld_ctx *c, size_t input, size_t sym) {
     for (size_t i = 0; i < c->got.len; i++) {
         ld_got_slot *s = &CM_VEC_AT(&c->got, ld_got_slot, i);
         if (s->input == input && s->sym == sym) return i;
     }
     return SIZE_MAX;
 }
+#define got_find cm_ld_got_find
 
-static void ld_err(const char *fmt, const char *a) {
+void cm_ld_err(const char *fmt, const char *a) {
     fprintf(stderr, "cmld: ");
     fprintf(stderr, fmt, a);
     fputc('\n', stderr);
 }
+#define ld_err cm_ld_err
 
 // ---------------------------------------------------------------------------
 // Global symbol table (a sorted vector keyed by name; linear find is fine for
 // the slice — determinism over speed; cmld keeps stable input order on ties).
 // ---------------------------------------------------------------------------
-static ld_gsym *gsym_find(ld_ctx *c, const char *name) {
+ld_gsym *cm_ld_gsym_find(ld_ctx *c, const char *name) {
     CM_VEC_FOREACH(&c->gsyms, ld_gsym, g)
         if (strcmp(g->name, name) == 0) return g;
     return nullptr;
 }
+#define gsym_find cm_ld_gsym_find
 
 // Add or update a definition for `name` from (input, sym). Implements the
 // resolution precedence of docs/09 §5.2.
@@ -211,10 +170,7 @@ static cm_status ingest_object(ld_ctx *c, cm_obj *o, const char *path,
 // Section class for layout. Order matters: RX text, then RO data, then RW data,
 // then BSS (NOBITS). (docs/09 §5.3 default layout.)
 // ---------------------------------------------------------------------------
-typedef enum { LD_CLASS_TEXT = 0, LD_CLASS_RODATA, LD_CLASS_DATA,
-               LD_CLASS_BSS, LD_CLASS_TLS, LD_CLASS_NONALLOC } ld_class;
-
-static ld_class section_class(const cm_section *s) {
+ld_class cm_ld_section_class(const cm_section *s) {
     if (!(s->flags & CM_SEC_F_ALLOC)) return LD_CLASS_NONALLOC;
     // TLS sections (.tdata/.tbss) form a separate TLS block, not part of the
     // process-wide data/bss segments. They are laid out at block-relative
@@ -225,17 +181,7 @@ static ld_class section_class(const cm_section *s) {
     if (s->flags & CM_SEC_F_WRITE) return LD_CLASS_DATA;
     return LD_CLASS_RODATA;
 }
-
-// A placed section: a reference back to its (input, section) plus its class and
-// assigned vaddr/offset in the image.
-typedef struct {
-    size_t   input;
-    size_t   sec;
-    ld_class cls;
-    uint64_t vaddr;
-    uint64_t size;
-    uint32_t align;
-} placed_sec;
+#define section_class cm_ld_section_class
 
 // ---------------------------------------------------------------------------
 // Symbol value resolution: final absolute address of a symbol reference.
@@ -257,7 +203,7 @@ static bool resolve_global(ld_ctx *c, ld_input *inputs, const char *name,
     return false;
 }
 
-static bool resolve_symbol_value(ld_ctx *c, ld_input *inputs, size_t self_input,
+bool cm_ld_resolve_symbol_value(ld_ctx *c, ld_input *inputs, size_t self_input,
                                  const cm_symbol *sy, uint64_t *out_val) {
     if (sy->section == CM_SHN_ABS) { *out_val = sy->value; return true; }
     // Local definition in this input (a section-relative local symbol).
@@ -275,16 +221,21 @@ static bool resolve_symbol_value(ld_ctx *c, ld_input *inputs, size_t self_input,
     }
     return false;
 }
+#define resolve_symbol_value cm_ld_resolve_symbol_value
 
 // ---------------------------------------------------------------------------
 // Relocation application (docs/08 §4.2 formula/width/overflow). Patches the
 // section bytes in place to final values. Static slice handles ABS/PC forms;
 // GOT/PLT/TLS are reported as unsupported for the static-exe slice.
 // ---------------------------------------------------------------------------
-static void put_bytes_le(uint8_t *p, uint64_t v, uint8_t width) {
+void cm_ld_put_bytes_le(uint8_t *p, uint64_t v, uint8_t width) {
     for (uint8_t i = 0; i < width; i++) p[i] = (uint8_t)(v >> (8 * i));
 }
+#define put_bytes_le cm_ld_put_bytes_le
 
+cm_status cm_ld_apply_reloc_dyn(ld_ctx *c, ld_input *inputs, size_t input_idx,
+                                size_t sec_idx, uint8_t *secbuf,
+                                const cm_reloc *r);
 static cm_status apply_reloc(ld_ctx *c, ld_input *inputs, size_t input_idx,
                              size_t sec_idx, uint8_t *secbuf,
                              const cm_reloc *r) {
@@ -441,6 +392,14 @@ static cm_status apply_reloc(ld_ctx *c, ld_input *inputs, size_t input_idx,
     return CM_OK;
 }
 
+// Exported wrapper so the dynamic emitter can reuse the static reloc engine for
+// the relocs it does not divert to dynamic relocs (PC-relative, GOTPCREL, etc.).
+cm_status cm_ld_apply_reloc_dyn(ld_ctx *c, ld_input *inputs, size_t input_idx,
+                                size_t sec_idx, uint8_t *secbuf,
+                                const cm_reloc *r) {
+    return apply_reloc(c, inputs, input_idx, sec_idx, secbuf, r);
+}
+
 // ---------------------------------------------------------------------------
 // The image emitter: ehdr | phdrs | segment payloads. One PT_LOAD per class
 // group that has content (text RX, rodata R, data RW incl. bss memsz). Static
@@ -558,6 +517,38 @@ cm_status cm_ld_link(const cm_ld_options *opts) {
                     progress = true;
                 }
             }
+        } else if (sp.len >= 20 && sp.data[0] == 0x7f && sp.data[1] == 'E' &&
+                   sp.data[2] == 'L' && sp.data[3] == 'F' &&
+                   sp.data[16] == (uint8_t)ET_DYN && sp.data[17] == 0) {
+            // A shared object (.so) input: a symbol provider. Read its exported
+            // dynsyms; record DT_NEEDED; do NOT pull its sections.
+            cm_obj *so = nullptr; const char *soname = nullptr;
+            if (cm_ld_read_shared(sp.data, sp.len, path, arena, &so, &soname) != CM_OK) {
+                ld_err("malformed shared object '%s'", path);
+                cm_arena_destroy(arena); return CM_ERR_PARSE;
+            }
+            if (!arch_known) { c.arch = so->arch; arch_known = true; }
+            ld_input in = { .obj = so, .path = path, .is_shared = true,
+                            .soname = soname };
+            in.sec_vaddr = CM_ARENA_NEW_N(arena, uint64_t, 1);
+            in.sec_placed = CM_ARENA_NEW_N(arena, bool, 1);
+            size_t sidx = c.inputs.len;
+            cm_vec_push_value(&c.inputs, &in);
+            for (size_t s = 0; s < so->nsym; s++) {
+                const cm_symbol *sy = &so->syms[s];
+                if (!sy->name || !sy->name[0]) continue;
+                ld_gsym *g = gsym_find(&c, sy->name);
+                if (g && g->defined) continue;     // local def wins over the .so
+                if (!g) {
+                    ld_gsym ng = { .name = sy->name, .input = sidx, .sym = s,
+                                   .bind = sy->bind, .defined = true,
+                                   .from_shared = true };
+                    cm_vec_push_value(&c.gsyms, &ng);
+                } else {  // an undef ref now satisfied by the shared def
+                    g->input = sidx; g->sym = s; g->bind = sy->bind;
+                    g->defined = true; g->from_shared = true;
+                }
+            }
         } else {
             cm_obj *o = nullptr;
             if (cm_obj_read(sp.data, sp.len, arena, nullptr, &o) != CM_OK || !o) {
@@ -574,6 +565,18 @@ cm_status cm_ld_link(const cm_ld_options *opts) {
 
     ld_input *inputs = (ld_input *)c.inputs.data;
     size_t ninput = c.inputs.len;
+
+    // ---- dynamic dispatch (M8a) ------------------------------------------
+    // -shared, -pie, or any shared (.so) input ⇒ dynamic output. The static
+    // path below is left byte-for-byte unchanged when none of these apply.
+    bool any_shared = false;
+    for (size_t ii = 0; ii < ninput; ii++) if (inputs[ii].is_shared) any_shared = true;
+    if (opts->shared || opts->pie || any_shared) {
+        const char *entry = opts->entry ? opts->entry : "_start";
+        cm_status dst = cm_ld_emit_dynamic(&c, opts, entry);
+        cm_arena_destroy(arena);
+        return dst;
+    }
 
     // ---- (2) finalize symbol resolution: drop satisfied undefs -----------
     // (Common symbols get a synthesized .bss slot during layout below.)

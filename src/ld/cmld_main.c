@@ -38,10 +38,19 @@ static void usage(FILE *f) {
 
 // Resolve a -lNAME into a path: search each -L dir for libNAME.a (then .so,
 // which this static slice will still read as an archive only).
-static const char *find_lib(cm_arena *a, const char *name, const cm_vec *paths) {
+static const char *find_lib(cm_arena *a, const char *name, const cm_vec *paths,
+                            bool allow_shared) {
+    // Search each -L dir: prefer lib<name>.so (when dynamic linking is allowed),
+    // else lib<name>.a (GNU ld default search order is .so then .a per -L dir).
     for (size_t i = 0; i < paths->len; i++) {
         const char *dir = CM_VEC_AT(paths, const char *, i);
-        size_t need = strlen(dir) + 5 + strlen(name) + 3 + 1;
+        size_t need = strlen(dir) + 5 + strlen(name) + 4 + 1;
+        if (allow_shared) {
+            char *p = cm_arena_alloc(a, need, 1);
+            snprintf(p, need, "%s/lib%s.so", dir, name);
+            FILE *f = fopen(p, "rb");
+            if (f) { fclose(f); return p; }
+        }
         char *p = cm_arena_alloc(a, need, 1);
         snprintf(p, need, "%s/lib%s.a", dir, name);
         FILE *f = fopen(p, "rb");
@@ -63,6 +72,7 @@ int main(int argc, char **argv) {
 
     cm_ld_options opts = { .entry = nullptr };
     bool whole = false;
+    bool static_link = false;
 
     // Inputs are order-significant (archive semantics, §5.1). We append archives
     // and objects to `inputs` in argv order; -l libraries resolve immediately so
@@ -83,11 +93,11 @@ int main(int argc, char **argv) {
         } else if (strcmp(a, "-l") == 0 && i + 1 < argc) {
             // Resolve at this argv position so the link order is preserved.
             const char *name = argv[++i];
-            const char *p = find_lib(arena, name, &libpaths);
+            const char *p = find_lib(arena, name, &libpaths, !static_link);
             if (!p) { fprintf(stderr, "cmld: cannot find -l%s\n", name); return 1; }
             pending_input pi = { p, whole }; cm_vec_push_value(&pend, &pi);
         } else if (strncmp(a, "-l", 2) == 0 && a[2]) {
-            const char *p = find_lib(arena, a + 2, &libpaths);
+            const char *p = find_lib(arena, a + 2, &libpaths, !static_link);
             if (!p) { fprintf(stderr, "cmld: cannot find -l%s\n", a + 2); return 1; }
             pending_input pi = { p, whole }; cm_vec_push_value(&pend, &pi);
         } else if (strcmp(a, "-m") == 0 && i + 1 < argc) {
@@ -96,7 +106,22 @@ int main(int argc, char **argv) {
             else if (strstr(m, "x86_64") || strstr(m, "elf_x86_64")) { opts.arch = CM_ARCH_X86_64; opts.arch_set = true; }
             else { fprintf(stderr, "cmld: unknown -m '%s'\n", m); return 2; }
         } else if (strcmp(a, "-static") == 0 || strcmp(a, "-Bstatic") == 0) {
-            /* default; accepted */
+            static_link = true;
+        } else if (strcmp(a, "-shared") == 0) {
+            opts.shared = true;
+        } else if (strcmp(a, "-pie") == 0 || strcmp(a, "--pie") == 0) {
+            opts.pie = true;
+        } else if (strcmp(a, "-no-pie") == 0 || strcmp(a, "--no-pie") == 0 ||
+                   strcmp(a, "-nopie") == 0) {
+            opts.no_pie = true;
+        } else if ((strcmp(a, "-soname") == 0 || strcmp(a, "-h") == 0) && i + 1 < argc) {
+            opts.soname = argv[++i];
+        } else if (strncmp(a, "-soname=", 8) == 0) {
+            opts.soname = a + 8;
+        } else if (strcmp(a, "--dynamic-linker") == 0 && i + 1 < argc) {
+            opts.dynamic_linker = argv[++i];
+        } else if (strncmp(a, "--dynamic-linker=", 17) == 0) {
+            opts.dynamic_linker = a + 17;
         } else if (strcmp(a, "--whole-archive") == 0) {
             whole = true;
         } else if (strcmp(a, "--no-whole-archive") == 0) {
@@ -106,6 +131,7 @@ int main(int argc, char **argv) {
         } else if (strcmp(a, "-z") == 0 && i + 1 < argc) {
             const char *z = argv[++i];
             if (strcmp(z, "muldefs") == 0) opts.allow_multiple_def = true;
+            else if (strcmp(z, "now") == 0) opts.bind_now = true;
             /* other -z keywords accepted as no-ops in this slice */
         } else if (strcmp(a, "--gc-sections") == 0) {
             opts.gc_sections = true;

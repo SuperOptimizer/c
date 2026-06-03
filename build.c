@@ -332,6 +332,8 @@ static const char *const LD_archive_in[]  = { "src/ld/cm_archive.c", nullptr };
 static const char *const LD_archive_out[] = { "out/cm_archive.o", nullptr };
 static const char *const LD_link_in[]     = { "src/ld/cmld_link.c", nullptr };
 static const char *const LD_link_out[]    = { "out/cmld_link.o", nullptr };
+static const char *const LD_dynamic_in[]  = { "src/ld/cmld_dynamic.c", nullptr };
+static const char *const LD_dynamic_out[] = { "out/cmld_dynamic.o", nullptr };
 static const char *const LD_main_in[]     = { "src/ld/cmld_main.c", nullptr };
 static const char *const LD_main_out[]    = { "out/cmld_main.o", nullptr };
 static const char *const AR_main_in[]     = { "src/ar/cmar_main.c", nullptr };
@@ -526,13 +528,13 @@ static const char *const CMAS_argv[] = {
 
 // cmld — the static linker (M6). archive reader + linker core + driver.
 static const char *const CMLD_in[] = {
-    "out/cmld_main.o", "out/cmld_link.o", "out/cm_archive.o",
+    "out/cmld_main.o", "out/cmld_link.o", "out/cmld_dynamic.o", "out/cm_archive.o",
     M6_OBJ_LIB, "out/libcm_support.a", nullptr,
 };
 static const char *const CMLD_out[] = { "out/cmld", nullptr };
 static const char *const CMLD_argv[] = {
     CM_CC, CM_CSTD, CM_CWARN_0, CM_CWARN_1, CM_CWARN_2,
-    "out/cmld_main.o", "out/cmld_link.o", "out/cm_archive.o",
+    "out/cmld_main.o", "out/cmld_link.o", "out/cmld_dynamic.o", "out/cm_archive.o",
     M6_OBJ_LIB, "out/libcm_support.a", "-o", "out/cmld", nullptr,
 };
 
@@ -941,6 +943,7 @@ static const char *const AV_as_main[] = {
     }
 CM_COMPILE_LD_ARGV(AV_ld_archive, "src/ld/cm_archive.c", "out/cm_archive.o");
 CM_COMPILE_LD_ARGV(AV_ld_link,    "src/ld/cmld_link.c",  "out/cmld_link.o");
+CM_COMPILE_LD_ARGV(AV_ld_dynamic, "src/ld/cmld_dynamic.c", "out/cmld_dynamic.o");
 CM_COMPILE_LD_ARGV(AV_ld_main,    "src/ld/cmld_main.c",  "out/cmld_main.o");
 CM_COMPILE_LD_ARGV(AV_ar_main,    "src/ar/cmar_main.c",  "out/cmar_main.o");
 
@@ -1116,6 +1119,7 @@ static const cm_step cm_graph[] = {
     // --- M6: cmld linker + cmar archiver ---
     { "ld/cm_archive",       LD_archive_in,   LD_archive_out,   AV_ld_archive, 0 },
     { "ld/cmld_link",        LD_link_in,      LD_link_out,      AV_ld_link,    0 },
+    { "ld/cmld_dynamic",     LD_dynamic_in,   LD_dynamic_out,   AV_ld_dynamic, 0 },
     { "ld/cmld_main",        LD_main_in,      LD_main_out,      AV_ld_main,    0 },
     { "ar/cmar_main",        AR_main_in,      AR_main_out,      AV_ar_main,    0 },
     // --- M6: binutils suite ---

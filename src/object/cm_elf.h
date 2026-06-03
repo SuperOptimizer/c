@@ -76,6 +76,11 @@ typedef struct {
     uint64_t r_info;
 } Elf64_Rel;
 
+typedef struct {
+    int64_t  d_tag;
+    uint64_t d_val;   // union: d_val / d_ptr
+} Elf64_Dyn;
+
 // ---- Selected ELF constants (only those we emit/parse). ----------------------
 enum {
     ELFCLASS64 = 2, ELFDATA2LSB = 1, EV_CURRENT = 1, ELFOSABI_SYSV = 0,
@@ -83,7 +88,9 @@ enum {
     EM_X86_64 = 62, EM_AARCH64 = 183,
 
     SHT_NULL = 0, SHT_PROGBITS = 1, SHT_SYMTAB = 2, SHT_STRTAB = 3,
-    SHT_RELA = 4, SHT_NOTE = 7, SHT_NOBITS = 8, SHT_REL = 9, SHT_GROUP = 17,
+    SHT_RELA = 4, SHT_HASH = 5, SHT_DYNAMIC = 6, SHT_NOTE = 7, SHT_NOBITS = 8,
+    SHT_REL = 9, SHT_DYNSYM = 11, SHT_INIT_ARRAY = 14, SHT_FINI_ARRAY = 15,
+    SHT_GROUP = 17, SHT_GNU_HASH = 0x6ffffff6,
 
     SHF_WRITE = 0x1, SHF_ALLOC = 0x2, SHF_EXECINSTR = 0x4, SHF_MERGE = 0x10,
     SHF_STRINGS = 0x20, SHF_INFO_LINK = 0x40, SHF_LINK_ORDER = 0x80,
@@ -96,8 +103,33 @@ enum {
 
     SHN_UNDEF = 0, SHN_ABS = 0xFFF1, SHN_COMMON = 0xFFF2,
 
-    PT_NULL = 0, PT_LOAD = 1, PT_NOTE = 4, PT_PHDR = 6,
+    PT_NULL = 0, PT_LOAD = 1, PT_DYNAMIC = 2, PT_INTERP = 3, PT_NOTE = 4,
+    PT_PHDR = 6, PT_TLS = 7, PT_GNU_RELRO = 0x6474e552,
     PF_X = 0x1, PF_W = 0x2, PF_R = 0x4,
+
+    // Dynamic section tags (.dynamic).
+    DT_NULL = 0, DT_NEEDED = 1, DT_PLTRELSZ = 2, DT_PLTGOT = 3, DT_HASH = 4,
+    DT_STRTAB = 5, DT_SYMTAB = 6, DT_RELA = 7, DT_RELASZ = 8, DT_RELAENT = 9,
+    DT_STRSZ = 10, DT_SYMENT = 11, DT_INIT = 12, DT_FINI = 13, DT_SONAME = 14,
+    DT_RPATH = 15, DT_SYMBOLIC = 16, DT_REL = 17, DT_RELSZ = 18, DT_RELENT = 19,
+    DT_PLTREL = 20, DT_DEBUG = 21, DT_TEXTREL = 22, DT_JMPREL = 23,
+    DT_BIND_NOW = 24, DT_INIT_ARRAY = 25, DT_FINI_ARRAY = 26,
+    DT_INIT_ARRAYSZ = 27, DT_FINI_ARRAYSZ = 28, DT_RUNPATH = 29, DT_FLAGS = 30,
+    DT_GNU_HASH = 0x6ffffef5, DT_RELACOUNT = 0x6ffffff9,
+    DT_FLAGS_1 = 0x6ffffffb,
+
+    DF_BIND_NOW = 0x8, DF_STATIC_TLS = 0x10,
+    DF_1_NOW = 0x1, DF_1_PIE = 0x08000000,
+
+    STN_UNDEF = 0,
+
+    // x86-64 dynamic relocation types.
+    R_X86_64_NONE = 0, R_X86_64_64 = 1, R_X86_64_COPY = 5,
+    R_X86_64_GLOB_DAT = 6, R_X86_64_JUMP_SLOT = 7, R_X86_64_RELATIVE = 8,
+
+    // aarch64 dynamic relocation types.
+    R_AARCH64_GLOB_DAT = 1025, R_AARCH64_JUMP_SLOT = 1026,
+    R_AARCH64_RELATIVE = 1027,
 };
 
 #define ELF64_ST_INFO(b, t)  (uint8_t)(((b) << 4) | ((t) & 0xF))

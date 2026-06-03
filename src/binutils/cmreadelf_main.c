@@ -14,6 +14,7 @@
 #endif
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "cm_arena.h"
@@ -25,7 +26,7 @@
 #include "cm_reloc.h"
 
 typedef struct {
-    bool hdr, secs, syms, relocs, phdrs;
+    bool hdr, secs, syms, relocs, phdrs, dynamic;
 } re_opts;
 
 // ---- small textout helpers (readelf-style fixed columns) -------------------
@@ -269,8 +270,88 @@ static void dump_phdrs(cm_bytes *b, const cm_obj *o) {
 static void usage(FILE *f) {
     fputs("cmreadelf — ELF structural dump (docs/08 §8.4)\n"
           "usage: cmreadelf [options] file...\n"
-          "  -h header  -S sections  -s symbols  -r relocs  -l program headers\n"
+          "  -h header  -S sections  -s symbols  -r relocs  -d dynamic  -l program headers\n"
           "  -e (-hlS)  -a (all)  --format=cmo|elf|auto  --help\n", f);
+}
+
+// Raw dynamic-section dumper (-d). Reads PT_DYNAMIC straight from the file so it
+// works on ET_DYN/dynamic-exe images whose .dynamic the model reader dissolves.
+static const char *dt_name(int64_t tag) {
+    switch (tag) {
+        case DT_NEEDED: return "NEEDED"; case DT_PLTRELSZ: return "PLTRELSZ";
+        case DT_PLTGOT: return "PLTGOT"; case DT_HASH: return "HASH";
+        case DT_STRTAB: return "STRTAB"; case DT_SYMTAB: return "SYMTAB";
+        case DT_RELA: return "RELA"; case DT_RELASZ: return "RELASZ";
+        case DT_RELAENT: return "RELAENT"; case DT_STRSZ: return "STRSZ";
+        case DT_SYMENT: return "SYMENT"; case DT_INIT: return "INIT";
+        case DT_FINI: return "FINI"; case DT_SONAME: return "SONAME";
+        case DT_RPATH: return "RPATH"; case DT_RUNPATH: return "RUNPATH";
+        case DT_PLTREL: return "PLTREL"; case DT_DEBUG: return "DEBUG";
+        case DT_JMPREL: return "JMPREL"; case DT_INIT_ARRAY: return "INIT_ARRAY";
+        case DT_FINI_ARRAY: return "FINI_ARRAY";
+        case DT_INIT_ARRAYSZ: return "INIT_ARRAYSZ";
+        case DT_FINI_ARRAYSZ: return "FINI_ARRAYSZ"; case DT_FLAGS: return "FLAGS";
+        case (int64_t)DT_GNU_HASH: return "GNU_HASH";
+        case (int64_t)DT_RELACOUNT: return "RELACOUNT";
+        case (int64_t)DT_FLAGS_1: return "FLAGS_1";
+        case DT_NULL: return "NULL"; default: return "?";
+    }
+}
+
+static uint64_t cmrd_r64(const uint8_t *p) {
+    uint64_t v = 0; for (int i = 0; i < 8; i++) v |= (uint64_t)p[i] << (8 * i); return v;
+}
+
+static int dump_dynamic_raw(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) { fprintf(stderr, "cmreadelf: cannot open '%s'\n", path); return 1; }
+    fseek(f, 0, SEEK_END); long ln = ftell(f); fseek(f, 0, SEEK_SET);
+    if (ln < (long)sizeof(Elf64_Ehdr)) { fclose(f); return 1; }
+    uint8_t *buf = malloc((size_t)ln);
+    if (!buf || fread(buf, 1, (size_t)ln, f) != (size_t)ln) { free(buf); fclose(f); return 1; }
+    fclose(f);
+    #define R16(p) ((uint16_t)((p)[0]|((p)[1]<<8)))
+    #define R32(p) ((uint32_t)((p)[0]|((p)[1]<<8)|((p)[2]<<16)|((uint32_t)(p)[3]<<24)))
+    #define R64(p) cmrd_r64(p)
+    uint64_t phoff = R64(buf + 32);
+    uint16_t phnum = R16(buf + 56);
+    uint64_t doff = 0, dsz = 0, strtab = 0, strsz = 0;
+    for (uint16_t i = 0; i < phnum; i++) {
+        const uint8_t *p = buf + phoff + (uint64_t)i * sizeof(Elf64_Phdr);
+        if (R32(p) != (uint32_t)PT_DYNAMIC) continue;
+        doff = R64(p + 8); dsz = R64(p + 32);
+        break;
+    }
+    if (!doff) { printf("There is no dynamic section in this file.\n"); free(buf); return 0; }
+    // first pass: find STRTAB/STRSZ for name resolution
+    for (uint64_t k = 0; k + 16 <= dsz; k += 16) {
+        int64_t tag = (int64_t)R64(buf + doff + k);
+        uint64_t val = R64(buf + doff + k + 8);
+        if (tag == DT_STRTAB) strtab = val;
+        if (tag == DT_STRSZ)  strsz = val;
+        if (tag == DT_NULL) break;
+    }
+    // STRTAB is a vaddr; for our file_off==vaddr images it equals the file off.
+    size_t nent = 0;
+    for (uint64_t k = 0; k + 16 <= dsz; k += 16) { nent++; if ((int64_t)R64(buf+doff+k)==DT_NULL) break; }
+    printf("Dynamic section at offset 0x%llx contains %zu entries:\n",
+           (unsigned long long)doff, nent);
+    printf("  Tag                Type        Name/Value\n");
+    for (uint64_t k = 0; k + 16 <= dsz; k += 16) {
+        int64_t tag = (int64_t)R64(buf + doff + k);
+        uint64_t val = R64(buf + doff + k + 8);
+        printf("  0x%016llx (%-10s) ", (unsigned long long)tag, dt_name(tag));
+        if ((tag == DT_NEEDED || tag == DT_SONAME || tag == DT_RPATH ||
+             tag == DT_RUNPATH) && strtab && val < strsz &&
+            strtab + val < (uint64_t)ln) {
+            printf("%s\n", (const char *)(buf + strtab + val));
+        } else {
+            printf("0x%llx\n", (unsigned long long)val);
+        }
+        if (tag == DT_NULL) break;
+    }
+    free(buf);
+    return 0;
 }
 
 int main(int argc, char **argv) {
@@ -287,6 +368,7 @@ int main(int argc, char **argv) {
         else if (strcmp(a, "-S") == 0) opt.secs = true;
         else if (strcmp(a, "-s") == 0) opt.syms = true;
         else if (strcmp(a, "-r") == 0) opt.relocs = true;
+        else if (strcmp(a, "-d") == 0) opt.dynamic = true;
         else if (strcmp(a, "-l") == 0) opt.phdrs = true;
         else if (strcmp(a, "-e") == 0) { opt.hdr = opt.phdrs = opt.secs = true; }
         else if (strcmp(a, "-a") == 0) { opt.hdr = opt.secs = opt.syms = opt.relocs = opt.phdrs = true; }
@@ -299,7 +381,7 @@ int main(int argc, char **argv) {
         } else if (nfiles < 256) files[nfiles++] = a;
     }
     if (nfiles == 0) { fprintf(stderr, "cmreadelf: no input file\n"); usage(stderr); return 2; }
-    if (!(opt.hdr || opt.secs || opt.syms || opt.relocs || opt.phdrs)) opt.hdr = true;
+    if (!(opt.hdr || opt.secs || opt.syms || opt.relocs || opt.phdrs || opt.dynamic)) opt.hdr = true;
 
     int rc = 0;
     for (int fi = 0; fi < nfiles; fi++) {
@@ -314,6 +396,7 @@ int main(int argc, char **argv) {
         if (opt.syms)   dump_symbols(&out, o);
         if (opt.relocs) dump_relocs(&out, o);
         if (cm_bin_emit_stdout(&out) != CM_OK) rc = 1;
+        if (opt.dynamic) { if (dump_dynamic_raw(files[fi]) != 0) rc = 1; }
     }
     return rc;
 }

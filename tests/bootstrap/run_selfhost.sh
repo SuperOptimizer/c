@@ -23,7 +23,7 @@ GCC_INC="/usr/lib/gcc/x86_64-alpine-linux-musl/14.2.0/include"
 rm -rf "$OD"; mkdir -p "$OD"
 
 # Source list (excludes cmlibc — built by host clang).
-TUS=$(find src -name '*.c' -not -path 'src/rt/cmlibc/*' | sort)
+TUS=$(find src -name '*.c' -not -path 'src/rt/cmlibc/*' -not -path 'src/rt/cmldso/*' | sort)
 
 incs() {
   set -- -Isrc/support -Isrc/diag -Isrc/cpp -Isrc/parse -Isrc/sema -Isrc/ir \
@@ -76,7 +76,7 @@ CC="$1"; OUT="$2"; LD="$3"     # compiler, objdir, linker to use
 GCC_INC=/usr/lib/gcc/x86_64-alpine-linux-musl/14.2.0/include
 INC="-Isrc/support -Isrc/diag -Isrc/cpp -Isrc/parse -Isrc/sema -Isrc/ir -Isrc/codegen -Isrc/object -Isrc/as -Isrc/ld -Isrc/ar -Isrc/binutils -Isrc/opt"
 mkdir -p "$OUT"
-for f in $(find src -name '*.c' -not -name '._*' -not -path 'src/rt/cmlibc/*' | sort); do
+for f in $(find src -name '*.c' -not -name '._*' -not -path 'src/rt/cmlibc/*' -not -path 'src/rt/cmldso/*' | sort); do
   b=$(basename "$f" .c)
   XD=""
   [ "$b" = cm_sema ] && XD="-DCM_SEMA_HAVE_CHECK_DECL=1 -DCM_SEMA_HAVE_TYPE_EXPR=1 -DCM_SEMA_HAVE_CHECK_STMT=1 -DCM_SEMA_HAVE_EVAL=1 -DCM_SEMA_HAVE_CHECK_INIT=1"
