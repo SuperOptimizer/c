@@ -395,7 +395,17 @@ static void ra_touch(ra_interval *iv, cm_vreg v, int32_t p, bool def, uint8_t cl
                             si = nseen; seen[si] = target; seen_cls[si] = c; nseen++;
                         }
                         uint32_t scr = scratch[c][si];
-                        f->used_callee_saved &= ~(1ull << scr);  // scratch is volatile usage
+                        // A scratch preg used for reload/spill traffic is clobbered
+                        // by this function. If that preg is callee-saved (the scratch
+                        // pool is carved from the TOP of each class, which on x86-64
+                        // includes r15/r14/rbx), the prologue MUST still save and
+                        // restore it — the caller relies on it being preserved.
+                        // Clearing the bit here (the old "scratch is volatile usage")
+                        // produced a function that clobbered a callee-saved register
+                        // without saving it: a real ABI-violating miscompile.
+                        if (!(caller_saved & (1ull << scr)) &&
+                            scr != ri->sp_reg && scr != ri->fp_reg)
+                            f->used_callee_saved |= (1ull << scr);
                         uint32_t slot = (uint32_t)f->vreg_spill[target];
                         if (tu[k]) {
                             cm_mir_inst *ld = cm_mir_inst_alloc(f, CM_MIR_OP_RELOAD, 2);

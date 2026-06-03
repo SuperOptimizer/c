@@ -12,3 +12,4 @@ cast 42
 shift 42
 cmp 42
 booltest 42
+anonptr 42

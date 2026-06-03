@@ -580,6 +580,16 @@ static void isel_inst(isel_ctx *c, cm_mir_block *b, const cm_inst *in) {
             cm_mir_inst *sc = cm_mir_emit(c->mf, b, X86_SETCC, 2);
             sc->operands[0] = cm_mop_vreg(dst, true, false, 1);
             sc->operands[1] = cm_mop_imm((int64_t)icmp_cc(in->x.icmp.pred));
+            // SETCC writes ONLY the low byte of `dst`; bits 8-63 keep whatever
+            // junk the register/spill-slot held. If this i1 result is later
+            // spilled (stored as a qword) and reloaded/compared at a wider width
+            // — e.g. a `bool` promoted to int for `!x`, or a 32-bit `cmp $0` —
+            // the stale high bits make a false value read as true (a real
+            // miscompile). Zero-extend the byte up to 32 bits (clearing 32-63)
+            // so the result is a clean 0/1 at every later width.
+            cm_mir_inst *zx = cm_mir_emit(c->mf, b, X86_MOVZX, 2);
+            zx->operands[0] = cm_mop_vreg(dst, true, false, 4);
+            zx->operands[1] = cm_mop_vreg(dst, false, true, 1);
             return;
         }
         case CM_OP_TRUNC: case CM_OP_BITCAST: case CM_OP_PTRTOINT:
@@ -692,6 +702,12 @@ static void isel_inst(isel_ctx *c, cm_mir_block *b, const cm_inst *in) {
             cm_mir_inst *sc = cm_mir_emit(c->mf, b, X86_SETCC, 2);
             sc->operands[0] = cm_mop_vreg(dst, true, false, 1);
             sc->operands[1] = cm_mop_imm((int64_t)cc2);
+            // Zero-extend the 1-byte SETCC result to a clean 32-bit 0/1 (see the
+            // ICMP case): a later wider spill/reload/compare must not see junk
+            // in bits 8-63.
+            cm_mir_inst *zx = cm_mir_emit(c->mf, b, X86_MOVZX, 2);
+            zx->operands[0] = cm_mop_vreg(dst, true, false, 4);
+            zx->operands[1] = cm_mop_vreg(dst, false, true, 1);
             return;
         }
         case CM_OP_SITOFP: case CM_OP_UITOFP: {

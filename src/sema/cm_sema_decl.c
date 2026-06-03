@@ -541,6 +541,14 @@ static cm_status check_static_assert(cm_sema *s, cm_ast_node *decl) {
     return CM_OK;
 }
 
+static void complete_through_indirection(cm_sema *s, cm_type *t, cm_range r);
+
+// In-progress sentinel for the record-layout re-entrancy guard (see
+// complete_record). Distinct from CM_SIZE_UNKNOWN (=UINT32_MAX) and from any
+// real record size; only ever transiently present on a STRUCT/UNION node while
+// its layout is being computed, and cleared before complete_record returns.
+#define CM_SIZE_INPROGRESS (CM_SIZE_UNKNOWN - 1u)
+
 // ---------------------------------------------------------------------------
 // typedef (docs/04 §8.1). C11+ allows redefinition to an *identical* type.
 // ---------------------------------------------------------------------------
@@ -557,6 +565,7 @@ static cm_status check_typedef(cm_sema *s, cm_ast_node *decl) {
             (void)complete_record(s, c, decl->range);
         if (c && c->kind == CM_TYPE_ENUM && c->u.enum_.is_complete)
             (void)check_enum_constants(s, c);
+        complete_through_indirection(s, ty, decl->range);
     }
 
     if (name == CM_STRID_NONE) return CM_OK;
@@ -838,13 +847,53 @@ static bool type_size_align(cm_sema *s, cm_type *t, uint32_t *out_size,
     return true;
 }
 
+static cm_status complete_record(cm_sema *s, cm_type *rec, cm_range r);
+
+// Peel pointer/array layers off a member type and, if the innermost desugared
+// type is a complete record/union that is not yet laid out (commonly an
+// anonymous tagless struct reachable only through a pointer or array, which has
+// no standalone definition site), lay it out here. Without this, such a record
+// keeps its members at offset CM_SIZE_UNKNOWN and downstream offset arithmetic
+// silently resolves members to offset 0 (a miscompile). Also handles a reached
+// complete enum so its constants are processed.
+static void complete_through_indirection(cm_sema *s, cm_type *t, cm_range r) {
+    for (int guard = 0; guard < 64; ++guard) {
+        cm_type *d = desugar(s, t);
+        if (!d) return;
+        if (d->kind == CM_TYPE_POINTER || d->kind == CM_TYPE_ATOMIC ||
+            d->kind == CM_TYPE_COMPLEX || d->kind == CM_TYPE_IMAGINARY) {
+            t = d->u.ptr.pointee;
+            continue;
+        }
+        if (d->kind == CM_TYPE_ARRAY) { t = d->u.array.elem; continue; }
+        if (d->kind == CM_TYPE_VLA)   { t = d->u.vla.elem;   continue; }
+        if ((d->kind == CM_TYPE_STRUCT || d->kind == CM_TYPE_UNION) &&
+            d->u.record.is_complete && d->size == CM_SIZE_UNKNOWN)
+            (void)complete_record(s, d, r);
+        else if (d->kind == CM_TYPE_ENUM && d->u.enum_.is_complete)
+            (void)check_enum_constants(s, d);
+        return;
+    }
+}
+
 // Complete a struct/union: check member names (duplicates), recurse into nested
 // tag/member types, then call the target's record-layout chokepoint.
 static cm_status complete_record(cm_sema *s, cm_type *rec, cm_range r) {
     if (!rec || (rec->kind != CM_TYPE_STRUCT && rec->kind != CM_TYPE_UNION))
         return CM_OK;
     if (!rec->u.record.is_complete) return CM_OK;
-    if (rec->size != CM_SIZE_UNKNOWN) return CM_OK;   // already laid out
+    if (rec->size != CM_SIZE_UNKNOWN) return CM_OK;   // already laid out / in progress
+
+    // Re-entrancy guard. complete_through_indirection() peels pointer/array
+    // layers to lay out anonymous records reachable only through indirection;
+    // a self- or mutually-referential record (e.g. `struct{ self *p; }`) would
+    // otherwise recurse forever, since rec->size is not finalized until the end
+    // of this function. Mark layout as "in progress" with a sentinel that is
+    // distinct from CM_SIZE_UNKNOWN so a re-entrant call returns early above.
+    // A pointer's size never depends on its pointee's layout, so returning
+    // early on the indirection path is correct; the outer call finalizes size.
+    // Restored to UNKNOWN on every early-out so a later retry can complete it.
+    rec->size = CM_SIZE_INPROGRESS;
 
     cm_status worst = CM_OK;
     uint32_t n = rec->u.record.member_count;
@@ -890,6 +939,10 @@ static cm_status complete_record(cm_sema *s, cm_type *rec, cm_range r) {
             (void)complete_record(s, mc, r);
         else if (mc && mc->kind == CM_TYPE_ENUM && mc->u.enum_.is_complete)
             (void)check_enum_constants(s, mc);
+        else
+            // Anonymous/incomplete-layout record reachable through a pointer or
+            // array layer: lay it out so its members get real offsets.
+            complete_through_indirection(s, m->type, r);
     }
 
     // Standard C record layout (docs/04 §7.5). Members are placed in source
@@ -928,6 +981,7 @@ static cm_status complete_record(cm_sema *s, cm_type *rec, cm_range r) {
             // Size not statically known (e.g. incomplete/VLA member): we cannot
             // lay this record out. Leave it UNKNOWN; downstream sizeof reports
             // non-constant. Already diagnosed elsewhere for true errors.
+            rec->size = CM_SIZE_UNKNOWN;   // undo the in-progress sentinel
             return worst;
         }
         if (mal == 0) mal = 1;
