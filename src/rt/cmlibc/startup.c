@@ -19,5 +19,6 @@ void __stack_chk_fail(void){
     extern _Noreturn void abort(void);
     abort();
 }
-void longjmp(void *env, int val){ (void)env; (void)val; extern _Noreturn void abort(void); abort(); }
+// setjmp/longjmp/sigsetjmp are real now (per-arch asm in crt_*.s); siglongjmp
+// is in signal.c. No stub here.
 int __libc_start_main(void){ return 0; }

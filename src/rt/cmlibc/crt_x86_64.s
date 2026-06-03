@@ -42,4 +42,135 @@ __cm_syscall6:
 	ret
 	.size __cm_syscall6, .-__cm_syscall6
 
+# ---------------------------------------------------------------------------
+# setjmp / longjmp  (ISO C <setjmp.h>) — REAL register save/restore.
+#
+# musl-compatible jmp_buf layout (x86_64): unsigned long __jb[8] =
+#   [0]=rbx [1]=rbp [2]=r12 [3]=r13 [4]=r14 [5]=r15 [6]=rsp [7]=rip
+# (saved rsp is the caller's stack after the setjmp call returns; rip is the
+# return address, so longjmp resumes as if setjmp returned a second time.)
+#
+# int setjmp(jmp_buf env);          rdi = env
+	.globl setjmp
+	.type setjmp, @function
+	.globl __setjmp
+	.globl _setjmp
+__setjmp:
+_setjmp:
+setjmp:
+	movq	%rbx,   0(%rdi)
+	movq	%rbp,   8(%rdi)
+	movq	%r12,  16(%rdi)
+	movq	%r13,  24(%rdi)
+	movq	%r14,  32(%rdi)
+	movq	%r15,  40(%rdi)
+	leaq	8(%rsp), %rdx           # rsp as seen by the caller after ret
+	movq	%rdx,  48(%rdi)
+	movq	(%rsp), %rdx            # return address
+	movq	%rdx,  56(%rdi)
+	xorl	%eax, %eax              # setjmp returns 0
+	ret
+	.size setjmp, .-setjmp
+
+# void longjmp(jmp_buf env, int val);   rdi = env, rsi = val
+	.globl longjmp
+	.type longjmp, @function
+	.globl _longjmp
+_longjmp:
+longjmp:
+	movl	%esi, %eax              # return value
+	testl	%eax, %eax
+	jnz	1f
+	incl	%eax                    # longjmp(.,0) must appear as 1
+1:
+	movq	 0(%rdi), %rbx
+	movq	 8(%rdi), %rbp
+	movq	16(%rdi), %r12
+	movq	24(%rdi), %r13
+	movq	32(%rdi), %r14
+	movq	40(%rdi), %r15
+	movq	48(%rdi), %rsp
+	movq	56(%rdi), %rdx          # saved rip
+	jmp	*%rdx
+	.size longjmp, .-longjmp
+
+# int sigsetjmp(sigjmp_buf env, int savemask);   rdi=env rsi=savemask
+# jmp_buf trailer (musl): offset 64 = savemask flag (unsigned long),
+#                         offset 72 = saved sigset (128 bytes).
+	.globl sigsetjmp
+	.type sigsetjmp, @function
+	.globl __sigsetjmp
+__sigsetjmp:
+sigsetjmp:
+	# Save callee regs / rsp / rip exactly as setjmp would, in this frame.
+	movq	%rbx,   0(%rdi)
+	movq	%rbp,   8(%rdi)
+	movq	%r12,  16(%rdi)
+	movq	%r13,  24(%rdi)
+	movq	%r14,  32(%rdi)
+	movq	%r15,  40(%rdi)
+	leaq	8(%rsp), %rdx
+	movq	%rdx,  48(%rdi)
+	movq	(%rsp), %rdx
+	movq	%rdx,  56(%rdi)
+	movq	%rsi,  64(%rdi)         # store savemask flag
+	testq	%rsi, %rsi
+	jz	2f
+	# savemask: capture current blocked set into env+72 via C helper.
+	pushq	%rdi
+	leaq	72(%rdi), %rsi         # &env->__ss
+	xorl	%edi, %edi             # how = SIG_BLOCK (ignored, oldset only)
+	call	__cm_sigjmp_save
+	popq	%rdi
+2:
+	xorl	%eax, %eax
+	ret
+	.size sigsetjmp, .-sigsetjmp
+
+# ---------------------------------------------------------------------------
+# __cm_clone — thread creation trampoline (x86_64).
+#   int __cm_clone(int(*fn)(void*), void *stack_top, int flags, void *arg,
+#                  void *ptid, void *tls, void *ctid)
+# SysV args: rdi=fn rsi=stack rdx=flags rcx=arg r8=ptid r9=tls [rsp+8]=ctid
+# Linux clone(flags, stack, ptid, ctid, tls): rax=56 rdi=flags rsi=stack
+#                                             rdx=ptid r10=ctid r8=tls
+	.globl __cm_clone
+	.type __cm_clone, @function
+__cm_clone:
+	# Push fn and arg onto the CHILD stack so the child can retrieve them.
+	andq	$-16, %rsi              # align child stack
+	subq	$16, %rsi
+	movq	%rdi, 0(%rsi)           # [child_sp+0] = fn
+	movq	%rcx, 8(%rsi)           # [child_sp+8] = arg
+	# Marshal clone args.
+	movq	%rdx, %rdi              # flags
+	# rsi already = stack
+	movq	%r8,  %rdx              # ptid
+	movq	8(%rsp), %r10           # ctid  (7th arg, at [rsp+8])
+	movq	%r9,  %r8               # tls
+	movl	$56, %eax               # SYS_clone
+	syscall
+	testq	%rax, %rax
+	jz	1f                      # child: rax==0
+	ret                             # parent: rax = child tid (or -errno)
+1:
+	# Child: clear frame pointer, pop fn/arg, call fn(arg), then exit.
+	xorl	%ebp, %ebp
+	popq	%rax                    # fn
+	popq	%rdi                    # arg
+	call	*%rax                   # fn(arg) -> eax = return code (ignored)
+	movl	%eax, %edi              # exit code
+	movl	$60, %eax               # SYS_exit (this thread only)
+	syscall
+	hlt
+	.size __cm_clone, .-__cm_clone
+
+# Signal trampoline for SA_RESTORER (x86_64): rt_sigreturn = 15.
+	.globl __cm_restore_rt
+	.type __cm_restore_rt, @function
+__cm_restore_rt:
+	movq	$15, %rax
+	syscall
+	.size __cm_restore_rt, .-__cm_restore_rt
+
 	.section .note.GNU-stack,"",@progbits

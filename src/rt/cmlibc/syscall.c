@@ -62,12 +62,6 @@ int isatty(int fd){
     return r==0 ? 1 : 0;
 }
 
-int sigaction(int sig, const void *act, void *old){
-    return (int)set_errno(sc4(SYS_rt_sigaction,sig,(long)act,(long)old,8));
-}
-int sigemptyset(void *set){ if(set){ unsigned long *p=set; p[0]=0; } return 0; }
-int raise(int sig){ int pid=getpid(); return (int)set_errno(sc2(SYS_tgkill,pid,sig)?sc2(SYS_kill,pid,sig):0); }
-
 char **environ;
 
 // system/execve — fork/execve("/bin/sh","-c",cmd)/wait4.

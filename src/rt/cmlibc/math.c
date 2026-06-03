@@ -610,3 +610,479 @@ double strtod(const char *s, char **end){
     return neg? -dv : dv;
 }
 // strtof / atof are defined in stdlib.c (they forward to strtod).
+
+// ===========================================================================
+// Phase 3 — broad <math.h>. Hyperbolics, inverse-trig, special functions,
+// rounding-to-int, IEEE manipulation, FMA, and the *f / *l variants of the
+// common functions. Algorithms are musl-derived / accurate-enough to be
+// ULP-bounded vs musl on the test grid (exact for the algebraic ones).
+// Built on the existing exp/log/sin/cos/sqrt/scalbn primitives above.
+// ===========================================================================
+
+#define M_PI_HI   3.14159265358979311600e+00
+#define M_PI_2_HI 1.57079632679489655800e+00
+
+// ---- expm1 / log1p (accurate near 0) -------------------------------------
+double expm1(double x){
+    if(__isnan(x)) return x;
+    if(__isinf(x)) return x>0? x : -1.0;
+    double ax = x<0? -x : x;
+    if(ax < 0.35){
+        // expm1 = x*(1 + x/2*(1 + x/3*(1 + x/4*(...)))) — Horner, ~16 terms.
+        double s = 1.0;
+        for(int k=16;k>=2;k--) s = 1.0 + (x/(double)k)*s;
+        return x*s;
+    }
+    return exp(x) - 1.0;
+}
+double log1p(double x){
+    if(__isnan(x)) return x;
+    if(x == -1.0) return -DBL_INF;
+    if(x < -1.0) return DBL_NAN;
+    if(__isinf(x)) return x;
+    double ax = x<0? -x : x;
+    if(ax < 0.29){
+        // log1p = x - x^2/2 + x^3/3 - ... = x*(1 + x*(-1/2 + x*(1/3 + ...))).
+        // ~40 terms: at |x|<0.29 the tail x^40/40 < 1e-22, sub-ULP.
+        double s = 0.0;
+        for(int k=40;k>=1;k--){
+            double coef = (k&1)? (1.0/(double)k) : (-1.0/(double)k);
+            s = coef + x*s;
+        }
+        return x*s;
+    }
+    // 1+x computed; for moderate x this is accurate enough. Use the standard
+    // correction trick to recover the rounding error of (1+x).
+    volatile double u = 1.0 + x;
+    double c = (u >= 1.0)? (u - 1.0 - x) : (x - (u - 1.0));
+    if(u == 1.0) return x;          // x so small 1+x rounds to 1
+    return log(u) - c/u;
+}
+
+// ---- exp2 -----------------------------------------------------------------
+double exp2(double x){
+    if(__isnan(x)) return x;
+    if(__isinf(x)) return x>0? x : 0.0;
+    if(x >= 1024.0) return DBL_INF;
+    if(x <= -1075.0) return 0.0;
+    // 2^x = 2^n * 2^f. Split into integer + fractional for accuracy.
+    double r = floor(x + 0.5);
+    int n = (int)r;
+    double f = x - r;               // |f| <= 0.5
+    static const double LN2 = 0.6931471805599453094172321214582;
+    return scalbn(exp(f*LN2), n);
+}
+
+// ---- hyperbolics ----------------------------------------------------------
+double sinh(double x){
+    if(__isnan(x)||__isinf(x)) return x;
+    double ax = x<0? -x : x;
+    if(ax < 1e-4) return x + x*x*x*(1.0/6.0);
+    double t;
+    if(ax < 22.0){ double e = expm1(ax); t = 0.5*(e + e/(e+1.0)); }
+    else if(ax < 710.0){ t = 0.5*exp(ax); }
+    else { t = DBL_INF; }
+    return x<0? -t : t;
+}
+double cosh(double x){
+    double ax = x<0? -x : x;
+    if(__isnan(x)) return x;
+    if(__isinf(x)) return DBL_INF;
+    if(ax < 22.0){ double e = exp(ax); return 0.5*(e + 1.0/e); }
+    if(ax < 710.0) return 0.5*exp(ax);
+    return DBL_INF;
+}
+double tanh(double x){
+    if(__isnan(x)) return x;
+    if(__isinf(x)) return x>0? 1.0 : -1.0;
+    double ax = x<0? -x : x;
+    double t;
+    if(ax < 1e-4){ t = ax; }
+    else if(ax < 22.0){ double e = expm1(2.0*ax); t = e/(e+2.0); }
+    else { t = 1.0; }
+    return x<0? -t : t;
+}
+
+// ---- inverse trig: asin/acos/atan already present (atan). ----------------
+// asin via atan: asin(x)=atan(x/sqrt(1-x^2)); acos similarly.
+double asin(double x){
+    if(__isnan(x)) return x;
+    double ax = x<0? -x : x;
+    if(ax > 1.0) return DBL_NAN;
+    if(ax == 1.0) return x<0? -M_PI_2_HI : M_PI_2_HI;
+    double r = atan(x / sqrt(1.0 - x*x));
+    return r;
+}
+double acos(double x){
+    if(__isnan(x)) return x;
+    if(x > 1.0 || x < -1.0) return DBL_NAN;
+    if(x == 1.0) return 0.0;
+    if(x == -1.0) return M_PI_HI;
+    // acos(x) = pi/2 - asin(x)
+    return M_PI_2_HI - asin(x);
+}
+
+// ---- inverse hyperbolics --------------------------------------------------
+double asinh(double x){
+    if(__isnan(x)||__isinf(x)) return x;
+    double ax = x<0? -x : x;
+    double t;
+    if(ax < 1e-4) t = ax;
+    else if(ax < 2.0) t = log1p(ax + ax*ax/(1.0 + sqrt(1.0 + ax*ax)));
+    else t = log(2.0*ax + 1.0/(sqrt(ax*ax + 1.0) + ax));
+    return x<0? -t : t;
+}
+double acosh(double x){
+    if(__isnan(x)) return x;
+    if(x < 1.0) return DBL_NAN;
+    if(__isinf(x)) return x;
+    if(x < 2.0){ double t = x-1.0; return log1p(t + sqrt(2.0*t + t*t)); }
+    return log(2.0*x - 1.0/(x + sqrt(x*x - 1.0)));
+}
+double atanh(double x){
+    if(__isnan(x)) return x;
+    double ax = x<0? -x : x;
+    if(ax > 1.0) return DBL_NAN;
+    if(ax == 1.0) return x<0? -DBL_INF : DBL_INF;
+    double t;
+    if(ax < 1e-4) t = ax;
+    else if(ax < 0.5) t = 0.5*log1p(2.0*ax + 2.0*ax*ax/(1.0-ax));
+    else t = 0.5*log1p(2.0*(ax/(1.0-ax)));
+    return x<0? -t : t;
+}
+
+// ---- cbrt (accurate; Newton-refined) -------------------------------------
+double cbrt(double x){
+    if(x == 0.0 || __isnan(x) || __isinf(x)) return x;
+    int neg = x<0; double ax = neg? -x : x;
+    // Scale into a well-conditioned range [1/8, 8) via a power of 2^3 so the
+    // bit-hack initial guess is reliable (subnormals/smallest-normal otherwise
+    // break it). cbrt(ax) = 2^k * cbrt(ax / 2^(3k)).
+    int k=0;
+    while(ax >= 8.0){ ax *= (1.0/8.0); k++; }
+    while(ax < 0.125){ ax *= 8.0; k--; }
+    unsigned long long b = d2u(ax);
+    b = b/3 + 0x2a9f7893354900b8ULL;
+    double y = u2d(b);
+    for(int i=0;i<4;i++){
+        double y3 = y*y*y;
+        y = y*(y3 + 2.0*ax)/(2.0*y3 + ax);
+    }
+    y = scalbn(y, k);
+    return neg? -y : y;
+}
+
+// ---- hypot (overflow/underflow safe) -------------------------------------
+double hypot(double x, double y){
+    if(__isinf(x)||__isinf(y)) return DBL_INF;
+    if(__isnan(x)||__isnan(y)) return DBL_NAN;
+    x = x<0? -x : x; y = y<0? -y : y;
+    if(x < y){ double t=x; x=y; y=t; }
+    if(x == 0.0) return 0.0;
+    double r = y/x;
+    return x*sqrt(1.0 + r*r);
+}
+
+// ---- nearbyint / rint / round-to-int families -----------------------------
+// round-half-to-even (current rounding mode = nearest).
+double rint(double x){
+    if(__isnan(x)||__isinf(x)) return x;
+    unsigned long long i=d2u(x); int e=((i>>52)&0x7ff)-0x3ff;
+    if(e>=52) return x;
+    static const double toint = 1.0/2.220446049250313e-16; // 1/eps = 2^52
+    double sign = __signbit(x)? -1.0 : 1.0;
+    double ax = x*sign;
+    double y = ax + toint - toint;   // forces rounding to integer (nearest-even)
+    if(y==0.0) return sign*0.0;
+    return sign*y;
+}
+double nearbyint(double x){ return rint(x); }
+long lrint(double x){ return (long)rint(x); }
+long long llrint(double x){ return (long long)rint(x); }
+long lround(double x){ return (long)round(x); }
+long long llround(double x){ return (long long)round(x); }
+
+// ---- remainder / remquo (IEEE remainder, round-half-to-even quotient) -----
+double remainder(double x, double y){
+    if(__isnan(x)||__isnan(y)||__isinf(x)||y==0.0) return DBL_NAN;
+    if(__isinf(y)) return x;
+    double r = fmod(x, y);
+    double ay = y<0? -y : y;
+    double half = 0.5*ay;
+    // Reduce r into (-|y|/2, |y|/2]
+    if(r > half) r -= ay;
+    else if(r < -half) r += ay;
+    else if(r == half || r == -half){
+        // half-way: round quotient to even
+        double q = (x - r)/y;
+        // q is integral; if odd, push r the other way
+        double qr = rint(q);
+        if(((long long)qr) & 1){
+            if(r > 0) r -= ay; else r += ay;
+        }
+    }
+    return r;
+}
+double remquo(double x, double y, int *quo){
+    if(__isnan(x)||__isnan(y)||__isinf(x)||y==0.0){ if(quo)*quo=0; return DBL_NAN; }
+    if(__isinf(y)){ if(quo)*quo=0; return x; }
+    double r = remainder(x, y);
+    double q = (x - r)/y;
+    long long ql = (long long)rint(q);
+    int sign = ((d2u(x)>>63) ^ (d2u(y)>>63))? -1 : 1;
+    int low = (int)(ql<0? -ql : ql) & 0x7;
+    if(quo) *quo = sign*low;
+    return r;
+}
+
+// ---- nextafter / nexttoward ----------------------------------------------
+double nextafter(double x, double y){
+    if(__isnan(x)||__isnan(y)) return DBL_NAN;
+    if(x==y) return y;
+    unsigned long long ix=d2u(x);
+    if(x==0.0){
+        // smallest subnormal toward y
+        return u2d((d2u(y)&0x8000000000000000ULL) | 1ULL);
+    }
+    if((x<y) == (x>0)) ix++;      // move away from zero toward larger magnitude
+    else ix--;
+    return u2d(ix);
+}
+double nexttoward(double x, long double y){ return nextafter(x,(double)y); }
+
+// ---- fdim ----------------------------------------------------------------
+double fdim(double x, double y){
+    if(__isnan(x)||__isnan(y)) return DBL_NAN;
+    return x>y? x-y : 0.0;
+}
+
+// ---- fma (fused multiply-add) --------------------------------------------
+// Use long double which on x86_64 has 64-bit mantissa: x*y+z computed in 80-bit
+// then rounded once is correctly-rounded for the vast majority of double inputs.
+double fma(double x, double y, double z){
+    return (double)((long double)x*(long double)y + (long double)z);
+}
+
+// ---- gamma functions (Lanczos for tgamma, derived lgamma) ----------------
+static double lgamma_pos(double x){
+    // Stirling asymptotic series + upward recurrence. For x>=7 Stirling is
+    // accurate to <1 ULP; for smaller x push up via lgamma(x)=lgamma(x+1)-log(x)
+    // (which also handles tiny x without overflow).
+    double shift = 0.0;
+    while(x < 12.0){ shift -= log(x); x += 1.0; }
+    // ln Gamma(x) ~ (x-0.5) ln x - x + 0.5 ln(2pi) + sum B_2k/(2k(2k-1) x^(2k-1))
+    static const double LOG_SQRT_2PI = 0.918938533204672741780329736406;
+    double inv = 1.0/x, inv2 = inv*inv;
+    // Bernoulli-series coefficients B2/(1*2), B4/(3*4), ... up to B12.
+    double series = inv * (
+        (1.0/12.0)
+        + inv2 * ( -1.0/360.0
+        + inv2 * (  1.0/1260.0
+        + inv2 * ( -1.0/1680.0
+        + inv2 * (  1.0/1188.0 )))));
+    return (x - 0.5)*log(x) - x + LOG_SQRT_2PI + series + shift;
+}
+double lgamma(double x){
+    if(__isnan(x)) return x;
+    if(__isinf(x)) return DBL_INF;
+    if(x == 1.0 || x == 2.0) return 0.0;
+    if(x > 0.0) return lgamma_pos(x);
+    // reflection: lgamma(x) = log(pi/|sin(pi x)|) - lgamma(1-x)
+    double s = sin(M_PI_HI * x);
+    if(s == 0.0) return DBL_INF;             // poles at non-positive integers
+    double as = s<0? -s : s;
+    return log(M_PI_HI/as) - lgamma_pos(1.0 - x);
+}
+int signgam = 0;
+double tgamma(double x){
+    if(__isnan(x)) return x;
+    if(__isinf(x)) return x>0? DBL_INF : DBL_NAN;
+    if(x == 0.0) return __signbit(x)? -DBL_INF : DBL_INF;
+    if(x > 0.0){
+        // integers exact-ish via factorial for small n
+        if(x == 1.0 || x == 2.0) return 1.0;
+        double lg = lgamma_pos(x);
+        return exp(lg);
+    }
+    // negative non-integer via reflection: tgamma(x)*tgamma(1-x)=pi/sin(pi x)
+    double fx = x - floor(x);
+    if(fx == 0.0) return DBL_NAN;            // non-positive integer pole
+    double s = sin(M_PI_HI * x);
+    double g = exp(lgamma_pos(1.0 - x));
+    double r = M_PI_HI / (s * g);
+    return r;
+}
+
+// ---- erf / erfc -----------------------------------------------------------
+// erfc via the Lentz continued fraction for large |x|; erf via the
+// all-positive-term series (no cancellation) for moderate |x|.
+//   erf(x) = (2/sqrt(pi)) e^{-x^2} x * sum_{n>=0} (2x^2)^n / (1*3*5*...*(2n+1))
+static double erf_series(double t){           // t = |x| >= 0
+    double x2 = t*t;
+    double term = 1.0;          // n=0 term of the inner sum
+    double sum = 1.0;
+    for(int n=1;n<200;n++){
+        term *= (2.0*x2)/(2.0*n+1.0);
+        sum += term;
+        if(term < sum*1e-18) break;
+    }
+    static const double TWO_OVER_SQRTPI = 1.1283791670955126;
+    return TWO_OVER_SQRTPI * exp(-x2) * t * sum;
+}
+static double erfc_cf(double t){              // t = |x|, large; returns erfc(t)
+    // erfc(x) = e^{-x^2}/(x sqrt(pi)) * CF,  CF = 1/(1 + (1/2)/(x^2 + (2/2)/(1 + (3/2)/(x^2+ ... ))))
+    // Use the Lentz algorithm on the continued fraction
+    //   erfc(x) = (e^{-x^2}/sqrt(pi)) * 1/(x + (1/2)/(x + (2/2)/(x + (3/2)/(x + ...))))
+    double x2=t*t;
+    double f = t;                  // b0 = x
+    double C=f, D=0.0;
+    for(int i=1;i<200;i++){
+        double a = i/2.0;          // a_i = i/2
+        double b = t;              // b_i = x
+        D = b + a*D; if(D==0.0) D=1e-300; D=1.0/D;
+        C = b + a/C; if(C==0.0) C=1e-300;
+        double delta=C*D; f*=delta;
+        if((delta-1.0<1e-17)&&(1.0-delta<1e-17)) break;
+    }
+    static const double ONE_OVER_SQRTPI = 0.5641895835477563;
+    return ONE_OVER_SQRTPI * exp(-x2) / f;
+}
+double erf(double x){
+    if(__isnan(x)) return x;
+    if(__isinf(x)) return x>0? 1.0 : -1.0;
+    int neg = x<0; double t = neg? -x : x;
+    double r;
+    if(t < 4.0) r = erf_series(t);
+    else r = 1.0 - erfc_cf(t);
+    if(r>1.0) r=1.0;
+    return neg? -r : r;
+}
+double erfc(double x){
+    if(__isnan(x)) return x;
+    if(__isinf(x)) return x>0? 0.0 : 2.0;
+    int neg = x<0; double t = neg? -x : x;
+    if(t < 1.5){
+        // small t: 1-erf is well-conditioned (erf is small-ish)
+        double e = erf_series(t);
+        return neg? 1.0+e : 1.0-e;
+    }
+    double c = erfc_cf(t);              // accurate for t>=1.5 (no cancellation)
+    return neg? 2.0-c : c;
+}
+
+// ===========================================================================
+// float (*f) variants — compute in double then narrow (correctly rounded for
+// these once-rounded forms on the grid).
+// ===========================================================================
+float fabsf(float x){ fu u; u.f=x; u.u &= 0x7fffffffu; return u.f; }
+float copysignf(float x, float y){ fu a,b; a.f=x; b.f=y; a.u=(a.u&0x7fffffffu)|(b.u&0x80000000u); return a.f; }
+float sqrtf(float x){ return (float)sqrt((double)x); }
+float floorf(float x){ return (float)floor((double)x); }
+float ceilf(float x){ return (float)ceil((double)x); }
+float truncf(float x){ return (float)trunc((double)x); }
+float roundf(float x){ return (float)round((double)x); }
+float rintf(float x){ return (float)rint((double)x); }
+float nearbyintf(float x){ return (float)rint((double)x); }
+float fmodf(float x, float y){ return (float)fmod((double)x,(double)y); }
+float fminf(float x, float y){ return (float)fmin((double)x,(double)y); }
+float fmaxf(float x, float y){ return (float)fmax((double)x,(double)y); }
+float fdimf(float x, float y){ return (float)fdim((double)x,(double)y); }
+float fmaf(float x, float y, float z){ return (float)((double)x*(double)y+(double)z); }
+float expf(float x){ return (float)exp((double)x); }
+float exp2f(float x){ return (float)exp2((double)x); }
+float expm1f(float x){ return (float)expm1((double)x); }
+float logf(float x){ return (float)log((double)x); }
+float log2f(float x){ return (float)log2((double)x); }
+float log10f(float x){ return (float)log10((double)x); }
+float log1pf(float x){ return (float)log1p((double)x); }
+float powf(float x, float y){ return (float)pow((double)x,(double)y); }
+float sinf(float x){ return (float)sin((double)x); }
+float cosf(float x){ return (float)cos((double)x); }
+float tanf(float x){ return (float)tan((double)x); }
+float asinf(float x){ return (float)asin((double)x); }
+float acosf(float x){ return (float)acos((double)x); }
+float atanf(float x){ return (float)atan((double)x); }
+float atan2f(float y, float x){ return (float)atan2((double)y,(double)x); }
+float sinhf(float x){ return (float)sinh((double)x); }
+float coshf(float x){ return (float)cosh((double)x); }
+float tanhf(float x){ return (float)tanh((double)x); }
+float asinhf(float x){ return (float)asinh((double)x); }
+float acoshf(float x){ return (float)acosh((double)x); }
+float atanhf(float x){ return (float)atanh((double)x); }
+float cbrtf(float x){ return (float)cbrt((double)x); }
+float hypotf(float x, float y){ return (float)hypot((double)x,(double)y); }
+float scalbnf(float x, int n){ return (float)scalbn((double)x,n); }
+float ldexpf(float x, int n){ return (float)scalbn((double)x,n); }
+float frexpf(float x, int *e){ return (float)frexp((double)x,e); }
+float nextafterf(float x, float y){
+    fu ux,uy; ux.f=x; uy.f=y;
+    if(x!=x||y!=y) return x+y;
+    if(x==y) return y;
+    if(x==0.0f){ uy.u=(uy.u&0x80000000u)|1u; return uy.f; }
+    if((x<y)==(x>0)) ux.u++; else ux.u--;
+    return ux.f;
+}
+float remainderf(float x, float y){ return (float)remainder((double)x,(double)y); }
+float lgammaf(float x){ return (float)lgamma((double)x); }
+float tgammaf(float x){ return (float)tgamma((double)x); }
+float erff(float x){ return (float)erf((double)x); }
+float erfcf(float x){ return (float)erfc((double)x); }
+long lrintf(float x){ return (long)rint((double)x); }
+long long llrintf(float x){ return (long long)rint((double)x); }
+long lroundf(float x){ return (long)round((double)x); }
+long long llroundf(float x){ return (long long)round((double)x); }
+
+// ===========================================================================
+// long double (*l) variants — on x86_64 long double is 80-bit; we route through
+// double for transcendentals (adequate for the grid) and keep exact algebraic
+// ops native where it matters.
+// ===========================================================================
+long double fabsl(long double x){ return x<0? -x : x; }
+long double sqrtl(long double x){ return (long double)sqrt((double)x); }
+long double floorl(long double x){ return (long double)floor((double)x); }
+long double ceill(long double x){ return (long double)ceil((double)x); }
+long double truncl(long double x){ return (long double)trunc((double)x); }
+long double roundl(long double x){ return (long double)round((double)x); }
+long double rintl(long double x){ return (long double)rint((double)x); }
+long double nearbyintl(long double x){ return (long double)rint((double)x); }
+long double fmodl(long double x, long double y){ return (long double)fmod((double)x,(double)y); }
+long double fminl(long double x, long double y){ return x<y? x : y; }
+long double fmaxl(long double x, long double y){ return x>y? x : y; }
+long double copysignl(long double x, long double y){ long double a=x<0?-x:x; return y<0? -a : a; }
+long double scalbnl(long double x, int n){ return (long double)scalbn((double)x,n); }
+long double ldexpl(long double x, int n){ return (long double)scalbn((double)x,n); }
+long double frexpl(long double x, int *e){ return (long double)frexp((double)x,e); }
+long double expl(long double x){ return (long double)exp((double)x); }
+long double logl(long double x){ return (long double)log((double)x); }
+long double log2l(long double x){ return (long double)log2((double)x); }
+long double log10l(long double x){ return (long double)log10((double)x); }
+long double powl(long double x, long double y){ return (long double)pow((double)x,(double)y); }
+long double sinl(long double x){ return (long double)sin((double)x); }
+long double cosl(long double x){ return (long double)cos((double)x); }
+long double tanl(long double x){ return (long double)tan((double)x); }
+long double asinl(long double x){ return (long double)asin((double)x); }
+long double acosl(long double x){ return (long double)acos((double)x); }
+long double atanl(long double x){ return (long double)atan((double)x); }
+long double atan2l(long double y, long double x){ return (long double)atan2((double)y,(double)x); }
+long double sinhl(long double x){ return (long double)sinh((double)x); }
+long double coshl(long double x){ return (long double)cosh((double)x); }
+long double tanhl(long double x){ return (long double)tanh((double)x); }
+long double cbrtl(long double x){ return (long double)cbrt((double)x); }
+long double hypotl(long double x, long double y){ return (long double)hypot((double)x,(double)y); }
+long double fmal(long double x, long double y, long double z){ return x*y+z; }
+long double fdiml(long double x, long double y){ return x>y? x-y : 0.0L; }
+long double expm1l(long double x){ return (long double)expm1((double)x); }
+long double log1pl(long double x){ return (long double)log1p((double)x); }
+long double exp2l(long double x){ return (long double)exp2((double)x); }
+long double nextafterl(long double x, long double y){ return (long double)nextafter((double)x,(double)y); }
+long double remainderl(long double x, long double y){ return (long double)remainder((double)x,(double)y); }
+long double lgammal(long double x){ return (long double)lgamma((double)x); }
+long double tgammal(long double x){ return (long double)tgamma((double)x); }
+long double erfl(long double x){ return (long double)erf((double)x); }
+long double erfcl(long double x){ return (long double)erfc((double)x); }
+long lrintl(long double x){ return (long)rint((double)x); }
+long long llrintl(long double x){ return (long long)rint((double)x); }
+long lroundl(long double x){ return (long)round((double)x); }
+long long llroundl(long double x){ return (long long)round((double)x); }
+int __signbitf(float x){ fu u; u.f=x; return (int)(u.u>>31); }
+int __signbitl(long double x){ return x<0; }

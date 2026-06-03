@@ -33,6 +33,9 @@ enum {
     SYS_rt_sigaction = 134, SYS_kill = 129, SYS_tgkill = 131,
     SYS_clone = 220, SYS_execve = 221, SYS_wait4 = 260, SYS_exit_group = 94,
     SYS_ioctl = 29, SYS_gettid = 178, SYS_lseek = 62,
+    SYS_clock_gettime = 113, SYS_nanosleep = 101, SYS_clock_nanosleep = 115,
+    SYS_futex = 98, SYS_set_tid_address = 96, SYS_sched_yield = 124,
+    SYS_exit = 93, SYS_rt_sigprocmask = 135,
 };
 #define CM_AT_FDCWD (-100)
 #define CM_USE_AT   1   // aarch64 has no plain open/stat/unlink/rename: use *at
@@ -45,6 +48,9 @@ enum {
     SYS_getpid = 39, SYS_fork = 57, SYS_execve = 59, SYS_exit_group = 231,
     SYS_wait4 = 61, SYS_kill = 62, SYS_gettid = 186, SYS_tgkill = 234,
     SYS_clone = 56, SYS_openat = 257, SYS_newfstatat = 262,
+    SYS_clock_gettime = 228, SYS_nanosleep = 35, SYS_clock_nanosleep = 230,
+    SYS_futex = 202, SYS_set_tid_address = 218, SYS_sched_yield = 24,
+    SYS_exit = 60, SYS_rt_sigprocmask = 14,
 };
 #define CM_AT_FDCWD (-100)
 #endif
@@ -79,6 +85,7 @@ long __cm_lseek(int fd, long off, int whence);
 void *mmap(void *addr, size_t_ len, int prot, int flags, int fd, long off);
 int munmap(void *addr, size_t_ len);
 int getpid(void);
+int raise(int sig);
 extern char **environ;
 
 // ---------------------------------------------------------------------------
@@ -97,5 +104,29 @@ void *calloc(size_t_ nm, size_t_ sz);
 void __cm_stdio_flush_all(void);
 // atexit/exit internal: run registered handlers.
 void __cm_run_atexit(void);
+
+// ---------------------------------------------------------------------------
+// Threads support (tier 3): the raw clone trampoline (per-arch asm) plus the
+// futex primitive. Used by threads.c.
+// ---------------------------------------------------------------------------
+// __cm_clone: create a thread running fn(arg) on the given (top-of-)stack.
+// Returns the child tid in the parent, never returns in the child (the child
+// runs fn then exits). Implemented in crt_*.s.
+int __cm_clone(int (*fn)(void *), void *stack_top, int flags, void *arg,
+               void *ptid, void *tls, void *ctid);
+
+// futex(2) op constants (FUTEX_PRIVATE_FLAG | op).
+#define CM_FUTEX_WAIT (0 | 128)
+#define CM_FUTEX_WAKE (1 | 128)
+static inline int cm_futex(volatile int *uaddr, int op, int val,
+                           const void *timeout){
+    return (int)sc6(SYS_futex, (long)uaddr, op, val, (long)timeout, 0, 0);
+}
+static inline void cm_futex_wait(volatile int *uaddr, int expect){
+    sc6(SYS_futex, (long)uaddr, CM_FUTEX_WAIT, expect, 0, 0, 0);
+}
+static inline void cm_futex_wake(volatile int *uaddr, int n){
+    sc6(SYS_futex, (long)uaddr, CM_FUTEX_WAKE, n, 0, 0, 0);
+}
 
 #endif // CMLIBC_INTERNAL_H

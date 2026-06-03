@@ -245,6 +245,186 @@ static int gen_digits(double v, int sig, char *digs, int *decexp){
     return sig;
 }
 
+// ---------------------------------------------------------------------------
+// EXACT bignum %f. A finite double is mant * 2^bexp with a 53-bit integer mant.
+// To print %f exactly (no precision loss for huge magnitudes — the M9a gap) we
+// compute the value in arbitrary precision: a base-1e9 big integer for the
+// integer part (mant << bexp) and a base-1e9 big fraction (mant >> -bexp), then
+// emit decimal digits and round-half-to-even at the requested precision.
+//
+// big[] holds base-1e9 limbs, little-endian (big[0] = least significant). The
+// integer part of any double needs <= ~309 decimal digits => <= 35 limbs; the
+// fraction needs <= ~1074 decimal digits => <= 120 limbs. We size generously.
+#define BIG_LIMBS 160
+#define BIG_BASE  1000000000u
+typedef struct { unsigned v[BIG_LIMBS]; int n; } big_t;   // n = used limbs
+
+static void big_set_u64(big_t *b, unsigned long long x){
+    b->n=0;
+    while(x){ b->v[b->n++] = (unsigned)(x % BIG_BASE); x/=BIG_BASE; }
+    if(b->n==0){ b->v[0]=0; b->n=1; }
+}
+static void big_mul2(big_t *b){           // b *= 2
+    unsigned long long carry=0;
+    for(int i=0;i<b->n;i++){ unsigned long long t=(unsigned long long)b->v[i]*2+carry; b->v[i]=(unsigned)(t%BIG_BASE); carry=t/BIG_BASE; }
+    while(carry){ b->v[b->n++]=(unsigned)(carry%BIG_BASE); carry/=BIG_BASE; }
+}
+static void big_div2(big_t *b){           // b /= 2 (floor). Used for fraction scaling.
+    unsigned rem=0;
+    for(int i=b->n-1;i>=0;i--){ unsigned long long t=(unsigned long long)rem*BIG_BASE + b->v[i]; b->v[i]=(unsigned)(t/2); rem=(unsigned)(t%2); }
+    while(b->n>1 && b->v[b->n-1]==0) b->n--;
+}
+static void big_mul10(big_t *b){          // b *= 10
+    unsigned long long carry=0;
+    for(int i=0;i<b->n;i++){ unsigned long long t=(unsigned long long)b->v[i]*10+carry; b->v[i]=(unsigned)(t%BIG_BASE); carry=t/BIG_BASE; }
+    while(carry){ b->v[b->n++]=(unsigned)(carry%BIG_BASE); carry/=BIG_BASE; }
+}
+static int big_is_zero(const big_t *b){ for(int i=0;i<b->n;i++) if(b->v[i]) return 0; return 1; }
+
+// Emit the decimal digits of integer big b into buf (most-significant first),
+// returns digit count. Destroys b.
+static int big_to_decimal(big_t *b, char *buf){
+    // print each limb; the top limb has no leading zeros, lower limbs are 9-wide.
+    char tmp[BIG_LIMBS*9]; int n=0;
+    // most significant limb
+    int top=b->n-1;
+    unsigned hv=b->v[top];
+    char hb[10]; int hn=0;
+    if(hv==0){ hb[hn++]='0'; } else { while(hv){ hb[hn++]=(char)('0'+hv%10); hv/=10; } }
+    for(int i=hn-1;i>=0;i--) tmp[n++]=hb[i];
+    for(int li=top-1;li>=0;li--){
+        unsigned v=b->v[li];
+        char d[9];
+        for(int k=8;k>=0;k--){ d[k]=(char)('0'+v%10); v/=10; }
+        for(int k=0;k<9;k++) tmp[n++]=d[k];
+    }
+    for(int i=0;i<n;i++) buf[i]=tmp[i];
+    return n;
+}
+
+// Divide fraction-numerator bignum `fr` by 2^shift, returning the quotient
+// digit (guaranteed 0..9 because the caller keeps fr < 10*2^shift) and leaving
+// the remainder (fr mod 2^shift) in fr. Implemented as `shift` halvings that
+// accumulate the quotient and rebuild the remainder.
+static int cm_big_divpow2(big_t *fr, int shift){
+    // quotient = floor(fr / 2^shift). Do it by extracting `shift` low bits:
+    // remainder = fr & (2^shift-1); quotient = fr >> shift. Since quotient<10,
+    // we compute via: copy fr, shift right by `shift` (shift div2s) -> quotient;
+    // remainder = fr - quotient*2^shift (rebuild by shifting quotient left).
+    big_t q = *fr;
+    for(int i=0;i<shift;i++) big_div2(&q);     // q = fr >> shift  (0..9)
+    int qd = (q.n==1)? (int)q.v[0] : 0;        // quotient digit
+    // remainder = fr - qd*2^shift. Build qd*2^shift:
+    big_t sub; big_set_u64(&sub, (unsigned long long)qd);
+    for(int i=0;i<shift;i++) big_mul2(&sub);
+    // fr -= sub   (fr >= sub guaranteed)
+    long long borrow=0;
+    int m = fr->n;
+    for(int i=0;i<m;i++){
+        long long t=(long long)fr->v[i] - (i<sub.n? (long long)sub.v[i]:0) - borrow;
+        if(t<0){ t += BIG_BASE; borrow=1; } else borrow=0;
+        fr->v[i]=(unsigned)t;
+    }
+    while(fr->n>1 && fr->v[fr->n-1]==0) fr->n--;
+    return qd;
+}
+
+// Exact %f of a finite, already-sign-stripped magnitude `v` (v>=0). Writes the
+// integer digits, '.', and `prec` fraction digits (round-half-to-even) into out.
+// Returns the number of chars written. `alt` forces a trailing '.' at prec==0.
+static int fmt_f_exact(char *out, double v, int prec, int alt){
+    int n=0;
+    union { double d; unsigned long long u; } pun; pun.d=v;
+    unsigned long long bits=pun.u;
+    int e2=(int)((bits>>52)&0x7ff);
+    unsigned long long mant=bits & 0xfffffffffffffULL;
+    int bexp;
+    if(e2==0){ bexp=-1074; }                 // subnormal
+    else { mant |= 0x10000000000000ULL; bexp=e2-1075; }   // normal: implicit 1
+
+    // Build integer part = floor(v) and fractional remainder.
+    big_t ip;                                 // integer part (base 1e9)
+    char frac_dig[1100]; int frac_ndig=0;     // exact fraction decimal digits
+    if(bexp >= 0){
+        big_set_u64(&ip, mant);
+        for(int i=0;i<bexp;i++) big_mul2(&ip);
+        frac_ndig=0;                          // integer-valued: no fraction
+    } else {
+        int shift = -bexp;                    // mant * 2^-shift
+        // integer part = mant >> shift ; fraction numerator = (mant & mask)
+        unsigned long long ipart = (shift<64)? (mant >> shift) : 0ULL;
+        big_set_u64(&ip, ipart);
+        // fraction = (mant mod 2^shift) / 2^shift. Represent fraction numerator
+        // as a bignum, then produce decimal digits by repeated *10 / 2^shift.
+        unsigned long long fnum = (shift<64)? (mant & ((1ULL<<shift)-1)) : mant;
+        if(fnum){
+            // We need fnum * 10^k / 2^shift digit by digit. Keep a bignum that is
+            // the running fraction numerator scaled; denominator stays 2^shift.
+            // Simpler exact method: fraction value = fnum / 2^shift. Multiply by
+            // 10 repeatedly: digit = floor(fnum*10 / 2^shift); fnum = (fnum*10) mod 2^shift.
+            // fnum*10 can exceed 64 bits, so carry fnum as a bignum.
+            big_t fr; big_set_u64(&fr, fnum);   // numerator
+            // Generate digits until the exact fraction terminates (it has at
+            // most `shift` <= 1074 digits) or we hit a hard cap. Generating ALL
+            // exact digits past `prec` is required so the round-to-even tie
+            // detection (rest-nonzero) is correct, not just one guard digit.
+            int want = prec + 64; if(want > 1090) want = 1090;
+            for(int k=0; k<want; k++){
+                big_mul10(&fr);
+                // divide fr by 2^shift -> quotient digit (0..9), remainder back in fr
+                // do shift halvings, accumulating the quotient.
+                // quotient = fr >> shift, remainder = fr & (2^shift-1).
+                // Implement by repeated div2 capturing bits is costly; instead since
+                // quotient < 10 we compute it by subtracting multiples is also costly.
+                // Use: build pow2 = 2^shift bignum once, then quotient via compare/sub.
+                int q = cm_big_divpow2(&fr, shift);
+                frac_dig[frac_ndig++]=(char)('0'+q);
+                if(big_is_zero(&fr)) break;     // exact terminate
+            }
+        }
+    }
+
+    // --- assemble integer digits ---
+    char idig[400]; int indig=big_to_decimal(&ip, idig);
+    // strip a possible single leading zero already handled (top limb path).
+    // --- rounding at prec fraction digits (round-half-to-even) ---
+    // frac_dig holds exact fraction digits (may be > prec). Round.
+    int round_up=0;
+    if(frac_ndig > prec){
+        char g=frac_dig[prec];
+        int rest_nonzero=0;
+        for(int i=prec+1;i<frac_ndig;i++) if(frac_dig[i]!='0'){ rest_nonzero=1; break; }
+        if(g>'5') round_up=1;
+        else if(g<'5') round_up=0;
+        else { // exactly 5 in guard slot? plus rest
+            if(rest_nonzero) round_up=1;
+            else { // half-way -> to even
+                int prev = (prec>0)? (frac_dig[prec-1]-'0') : (idig[indig-1]-'0');
+                round_up = prev & 1;
+            }
+        }
+        frac_ndig=prec;
+    } else {
+        // pad with zeros to prec
+        while(frac_ndig<prec) frac_dig[frac_ndig++]='0';
+    }
+    if(round_up){
+        int i=prec-1;
+        for(; i>=0; i--){ if(frac_dig[i]=='9') frac_dig[i]='0'; else { frac_dig[i]++; break; } }
+        if(i<0){
+            // carry into integer part
+            int j=indig-1;
+            for(; j>=0; j--){ if(idig[j]=='9') idig[j]='0'; else { idig[j]++; break; } }
+            if(j<0){ for(int k=indig;k>0;k--) idig[k]=idig[k-1]; idig[0]='1'; indig++; }
+        }
+    }
+    // emit
+    for(int i=0;i<indig;i++) out[n++]=idig[i];
+    if(prec>0){ out[n++]='.'; for(int i=0;i<prec;i++) out[n++]=frac_dig[i]; }
+    else if(alt) out[n++]='.';
+    return n;
+}
+
 // %f/%e/%g formatting. precision default 6. Handles inf/nan, rounding.
 // alt = '#' flag: for %g it suppresses trailing-zero stripping (and keeps the
 // decimal point); for %f/%e it forces a decimal point even at precision 0.
@@ -266,41 +446,9 @@ static int fmt_float(char *out, double v, int prec, char conv, int upper, int al
     if(sign){ out[n++]='-'; v=-v; }
 
     if(conv=='f'){
-        // Need digits down to 10^(-prec). First find the decimal exponent, then
-        // request enough significant digits to cover [most-significant .. -prec].
-        char digs[24]; int dexp; int nd;
-        // rough leading exponent for nonzero v
-        int lead=0; if(v!=0){ double t=v; while(t>=10.0){t/=10;lead++;} while(t<1.0){t*=10;lead--;} }
-        int reqsig = lead+1+prec;       // sig figs whose last digit sits at 10^-prec
-        if(v==0.0){ digs[0]='0'; dexp=0; nd=1; }
-        else if(reqsig < 1){
-            // The rounding place (10^-prec) is at or above the leading digit:
-            // result is either 0 or 1*10^-prec. Round v at place -prec.
-            // v rounds up iff v >= 0.5*10^-prec (round-half-to-even: at exactly
-            // half the kept digit is 0 -> even -> stays 0).
-            long double half=0.5L; for(int i=0;i<prec;i++) half/=10.0L;
-            if((long double)v > half){ digs[0]='1'; dexp=-prec; nd=1; }
-            else { digs[0]='0'; dexp=0; nd=1; }
-        } else {
-            int sig = reqsig; if(sig>18) sig=18;
-            nd = gen_digits(v,sig,digs,&dexp);
-        }
-        // Emit integer digits: positions left of decimal are place values dexp..0
-        if(dexp<0){ out[n++]='0'; }
-        else {
-            for(int place=dexp; place>=0; place--){
-                int idx=dexp-place;
-                out[n++]= (idx<nd)? digs[idx] : '0';
-            }
-        }
-        if(prec>0){
-            out[n++]='.';
-            for(int k=1;k<=prec;k++){
-                int place=-k;            // place value 10^place
-                int idx=dexp-place;      // = dexp+k
-                out[n++]= (idx>=0 && idx<nd)? digs[idx] : '0';
-            }
-        } else if(alt){ out[n++]='.'; }   // '#' keeps the point at precision 0
+        // EXACT bignum path — correct for the full double range incl. huge
+        // magnitudes (closes the M9a gap where long-double scaling lost digits).
+        n += fmt_f_exact(out+n, v, prec, alt);
         return n;
     }
     // %e
@@ -354,6 +502,24 @@ static int fmt_float(char *out, double v, int prec, char conv, int upper, int al
     }
 }
 
+// UTF-8 encode one code point for %ls/%lc. Returns byte count, or -1 on an
+// invalid code point. (Local copy so stdio.c does not depend on wchar.c's TU
+// ordering in the umbrella.)
+static int cm_stdio_wc2utf8(char *s, unsigned u){
+    if(u < 0x80){ s[0]=(char)u; return 1; }
+    if(u < 0x800){ s[0]=(char)(0xC0|(u>>6)); s[1]=(char)(0x80|(u&0x3F)); return 2; }
+    if(u >= 0xD800 && u <= 0xDFFF) return -1;
+    if(u < 0x10000){
+        s[0]=(char)(0xE0|(u>>12)); s[1]=(char)(0x80|((u>>6)&0x3F));
+        s[2]=(char)(0x80|(u&0x3F)); return 3;
+    }
+    if(u <= 0x10FFFF){
+        s[0]=(char)(0xF0|(u>>18)); s[1]=(char)(0x80|((u>>12)&0x3F));
+        s[2]=(char)(0x80|((u>>6)&0x3F)); s[3]=(char)(0x80|(u&0x3F)); return 4;
+    }
+    return -1;
+}
+
 static int do_vprintf(out_ctx *o, const char *fmt, va_list ap){
     char nb[400];
     for(const char *p=fmt; *p; p++){
@@ -377,12 +543,34 @@ static int do_vprintf(out_ctx *o, const char *fmt, va_list ap){
         const char *prefix=0; int preflen=0;
         switch(c){
             case 's': {
+                if(lng>=1){
+                    // %ls: wide string -> UTF-8. prec bounds bytes (whole chars
+                    // only). nb is large; bound output to nb capacity.
+                    const int *ws = va_arg(ap,const int*);
+                    if(!ws){ s="(null)"; slen=6; if(prec>=0&&slen>prec) slen=prec; break; }
+                    int w=0; int cap=(int)sizeof(nb)-4;
+                    for(int i=0; ws[i]; i++){
+                        char tmp[4]; int en=cm_stdio_wc2utf8(tmp,(unsigned)ws[i]);
+                        if(en<=0) break;
+                        if(prec>=0 && w+en>prec) break;
+                        if(w+en>cap) break;
+                        for(int k=0;k<en;k++) nb[w++]=tmp[k];
+                    }
+                    s=nb; slen=w; break;
+                }
                 s = va_arg(ap,const char*); if(!s) s="(null)";
                 while(s[slen]) slen++;
                 if(prec>=0 && slen>prec) slen=prec;
                 break;
             }
-            case 'c': { nb[0]=(char)va_arg(ap,int); s=nb; slen=1; break; }
+            case 'c': {
+                if(lng>=1){
+                    // %lc: a single wchar_t (passed as wint_t/int) -> UTF-8.
+                    unsigned wc=(unsigned)va_arg(ap,int);
+                    slen=cm_stdio_wc2utf8(nb,wc); if(slen<0) slen=0; s=nb; break;
+                }
+                nb[0]=(char)va_arg(ap,int); s=nb; slen=1; break;
+            }
             case '%': { nb[0]='%'; s=nb; slen=1; break; }
             case 'd': case 'i': {
                 long long v = (lng>=2)? va_arg(ap,long long) : (lng==1?va_arg(ap,long):(long long)va_arg(ap,int));

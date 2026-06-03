@@ -43,12 +43,13 @@ TOTAL_PASS=0; TOTAL_FAIL=0; AREAS=""
 for d in "$ROOT"/tests/libc/drivers/*.c; do
   nm="$(basename "$d" .c)"
   [ -z "$ONLY" ] || [ "$ONLY" = "$nm" ] || continue
-  case "$nm" in math) LIBS="-lm"; CMP="ulp";; *) LIBS=""; CMP="exact";; esac
+  case "$nm" in math|complex) LIBS="-lm"; CMP="ulp";; *) LIBS=""; CMP="exact";; esac
 
   out=$($SSH "cd ~/libc && \
     gcc -static -O2 -w $nm.c $LIBS -o ${nm}_musl 2>m.err && \
+    GCCINC=\$(echo /usr/lib/gcc/*/*/include); \
     gcc -nostdlib -ffreestanding -nostdinc -O2 -w \
-        -isystem /usr/include \
+        -isystem \$GCCINC -isystem /usr/include \
         $nm.c _cmcrt.o _cmlibc.o -lgcc -o ${nm}_cm 2>c.err && \
     ./${nm}_musl > ${nm}.musl 2>&1; mrc=\$?; \
     ./${nm}_cm   > ${nm}.cm    2>&1; crc=\$?; \

@@ -70,5 +70,52 @@ int main(void){
 
     // isnan/isinf
     for(int i=0;i<ns;i++) printf("isnan %016llx %d %d\n", B(withspec[i]), isnan(withspec[i]), isinf(withspec[i]));
+
+    // ===== Phase 3 broad math =====
+    // hyperbolic / inverse trig / inverse hyperbolic over the full grid
+    p1("sinh", sinh, withspec, ns);
+    p1("cosh", cosh, withspec, ns);
+    p1("tanh", tanh, withspec, ns);
+    p1("asin", asin, withspec, ns);   // NaN outside [-1,1] tolerated by cmp
+    p1("acos", acos, withspec, ns);
+    p1("asinh", asinh, withspec, ns);
+    p1("acosh", acosh, withspec, ns);
+    p1("atanh", atanh, withspec, ns);
+    p1("cbrt", cbrt, withspec, ns);
+    p1("exp2", exp2, withspec, ns);
+    p1("expm1", expm1, withspec, ns);
+    p1("log1p", log1p, withspec, ns);
+    // gamma / erf over positive + mixed grid
+    p1("lgamma", lgamma, pos, np);
+    {
+        double tg[64]; int ntg=0;
+        for(int i=0;i<np;i++) if(pos[i] < 50.0) tg[ntg++]=pos[i];
+        p1("tgamma", tgamma, tg, ntg);
+    }
+    p1("erf", erf, withspec, ns);
+    p1("erfc", erfc, withspec, ns);
+    // rounding-to-int family (exact)
+    p1("rint", rint, withspec, ns);
+    p1("nearbyint", nearbyint, withspec, ns);
+    // hypot (two-arg)
+    p2("hypot", hypot, withspec, ns, grid, n);
+    // remainder (two-arg)
+    p2("remainder", remainder, withspec, ns, grid, n);
+    // fma (three-arg over a small grid)
+    for(int i=0;i<n;i++) for(int j=0;j<6;j++) for(int k=0;k<6;k++)
+        printf("fma %016llx\n", B(fma(grid[i], grid[j], grid[k])));
+    // nextafter
+    for(int i=0;i<ns;i++) for(int j=0;j<6;j++)
+        printf("nextafter %016llx\n", B(nextafter(withspec[i], grid[j])));
+    // float variants (sample) — once-rounded narrow
+    for(int i=0;i<n;i++) if(grid[i]>0){
+        printf("logf %016llx\n", B((double)logf((float)grid[i])));
+        printf("sqrtf %016llx\n", B((double)sqrtf((float)grid[i])));
+    }
+    for(int i=0;i<n;i++){
+        printf("sinf %016llx\n", B((double)sinf((float)grid[i])));
+        printf("cosf %016llx\n", B((double)cosf((float)grid[i])));
+        printf("expf %016llx\n", B((double)expf((float)grid[i])));
+    }
     return 0;
 }

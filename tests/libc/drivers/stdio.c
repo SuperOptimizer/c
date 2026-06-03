@@ -59,5 +59,21 @@ int main(void){
     fread(ln,1,6,fp); ln[6]=0; printf("tail=[%s]\n", ln);
     printf("feof=%d ferror=%d\n", feof(fp), ferror(fp));
     fclose(fp);
+
+    // ===== Phase 3: EXACT huge-magnitude %f (bignum dtoa) =====
+    printf("hf1[%f]\n", 1e300);
+    printf("hf2[%f]\n", 1.7976931348623157e308);   // DBL_MAX
+    printf("hf3[%.0f]\n", 1e308);
+    printf("hf4[%f]\n", 123456789012345.6789);
+    printf("hf5[%.20f]\n", 0.1);                     // exact binary expansion
+    printf("hf6[%.30f]\n", 1.0/3.0);
+    printf("hf7[%f]\n", 9007199254740993.0);         // 2^53+1 region
+    printf("hf8[%.10f]\n", 2.2250738585072014e-308); // smallest normal
+    printf("hf9[%.5f]\n", 4.9e-324);                  // smallest subnormal
+    printf("hfA[%.2f %.2f %.2f]\n", 0.005, 0.015, 0.025); // round-half-even
+    printf("hfB[%f]\n", -1e300);
+    printf("hfC[%.0f]\n", 0.5);
+    printf("hfD[%.0f]\n", 1.5);
+    printf("hfE[%.0f]\n", 2.5);
     return 0;
 }
