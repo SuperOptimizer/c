@@ -145,8 +145,10 @@ cm_status cm_compile_tu(cm_arena *arena, cm_ast_ctx *ast_ctx, cm_interner *in,
         memset(&unit, 0, sizeof unit);
         CM_TRY(cm_emit_lower_module(arena, td, m, &unit, diag));
         const uint8_t *data = nullptr; size_t len = 0;
-        cm_emit_format ef = (opts->objfmt == CM_OBJFMT_CMO) ? CM_EMIT_FMT_CMO
-                                                            : CM_EMIT_FMT_ELF;
+        cm_emit_format ef = (opts->objfmt == CM_OBJFMT_CMO)   ? CM_EMIT_FMT_CMO
+                          : (opts->objfmt == CM_OBJFMT_MACHO) ? CM_EMIT_FMT_MACHO
+                          : (opts->objfmt == CM_OBJFMT_COFF)  ? CM_EMIT_FMT_COFF
+                                                              : CM_EMIT_FMT_ELF;
         CM_TRY(cm_emit_write_object(arena, &unit, ef, &data, &len));
         cm_bytes_write(out, data, len);
         return CM_OK;

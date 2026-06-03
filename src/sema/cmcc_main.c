@@ -107,6 +107,8 @@ typedef struct {
     bool              target_set;
     cm_compile_optlevel optlevel;     // -O level (default O0)
     bool              verify_each;    // -fverify-each (verify between passes)
+    cm_compile_objfmt objfmt;         // -fmt / target-implied object container
+    bool              objfmt_set;     // explicit -fmt overrides target default
 } cm_opts;
 
 static void usage(FILE *f) {
@@ -121,6 +123,9 @@ static void usage(FILE *f) {
           "  -c                compile to a relocatable ELF object (cm emitter)\n"
           "  (default w/ codegen) link a static ELF executable (cmas + cmld)\n"
           "  -target T-linux   T in {x86_64, aarch64} (default x86_64)\n"
+          "  -fmt F            object container F in {elf, macho, coff, cmo}\n"
+          "  (an -target *-apple-* triple implies -fmt macho;\n"
+          "   a *-windows-* triple implies -fmt coff)\n"
           "  -D NAME[=val] / -U NAME / -I dir / -iquote dir / -isystem dir\n"
           "  -std=<c89|c99|c11|c17|c23|gnu*>\n"
           "  -pedantic / -pedantic-errors\n"
@@ -193,21 +198,37 @@ int main(int argc, char **argv) {
         else if (strcmp(a, "-S") == 0) { opts.mode = CM_MODE_ASM; mode_explicit = true; }
         else if (strcmp(a, "-c") == 0) { opts.mode = CM_MODE_OBJECT; mode_explicit = true; }
         else if (strcmp(a, "-fsyntax-only") == 0) { opts.mode = CM_MODE_SYNTAX; mode_explicit = true; }
-        else if (strcmp(a, "-target") == 0 && i + 1 < argc) {
-            const char *t = argv[++i];
-            if (strncmp(t, "x86_64", 6) == 0) opts.target = CM_COMPILE_X86_64_LINUX;
+        else if ((strcmp(a, "-target") == 0 && i + 1 < argc) ||
+                 strncmp(a, "-target=", 8) == 0) {
+            const char *t = (a[7] == '=') ? a + 8 : argv[++i];
+            if (strncmp(t, "x86_64", 6) == 0 || strncmp(t, "x86-64", 6) == 0)
+                opts.target = CM_COMPILE_X86_64_LINUX;
             else if (strncmp(t, "aarch64", 7) == 0 || strncmp(t, "arm64", 5) == 0)
                 opts.target = CM_COMPILE_AARCH64_LINUX;
             else { fprintf(stderr, "cmcc: unknown -target '%s'\n", t); return 2; }
             opts.target_set = true;
+            // Object container implied by the triple's vendor/OS (overridable by
+            // an explicit -fmt). apple/darwin/macho -> Mach-O; else ELF.
+            if (!opts.objfmt_set) {
+                if (strstr(t, "apple") || strstr(t, "darwin") || strstr(t, "macho"))
+                    opts.objfmt = CM_OBJFMT_MACHO;
+                else if (strstr(t, "windows") || strstr(t, "win32") ||
+                         strstr(t, "mingw") || strstr(t, "coff") ||
+                         strstr(t, "msvc"))
+                    opts.objfmt = CM_OBJFMT_COFF;
+                else opts.objfmt = CM_OBJFMT_ELF;
+            }
         }
-        else if (strncmp(a, "-target=", 8) == 0) {
-            const char *t = a + 8;
-            if (strncmp(t, "x86_64", 6) == 0) opts.target = CM_COMPILE_X86_64_LINUX;
-            else if (strncmp(t, "aarch64", 7) == 0 || strncmp(t, "arm64", 5) == 0)
-                opts.target = CM_COMPILE_AARCH64_LINUX;
-            else { fprintf(stderr, "cmcc: unknown -target '%s'\n", t); return 2; }
-            opts.target_set = true;
+        else if (strcmp(a, "-fmt") == 0 && i + 1 < argc) {
+            const char *f = argv[++i];
+            if (strcmp(f, "elf") == 0) opts.objfmt = CM_OBJFMT_ELF;
+            else if (strcmp(f, "macho") == 0 || strcmp(f, "mach-o") == 0)
+                opts.objfmt = CM_OBJFMT_MACHO;
+            else if (strcmp(f, "coff") == 0 || strcmp(f, "pe") == 0)
+                opts.objfmt = CM_OBJFMT_COFF;
+            else if (strcmp(f, "cmo") == 0) opts.objfmt = CM_OBJFMT_CMO;
+            else { fprintf(stderr, "cmcc: unknown -fmt '%s'\n", f); return 2; }
+            opts.objfmt_set = true;
         }
         else if (strcmp(a, "-pedantic") == 0) { lo.pedantic = true; }
         else if (strcmp(a, "-pedantic-errors") == 0) { lo.pedantic = true; lo.pedantic_errors = true; }
@@ -420,7 +441,7 @@ int main(int argc, char **argv) {
                               .optlevel = opts.optlevel,
                               .ub_bits = ub_bits,
                               .verify_each = opts.verify_each,
-                              .objfmt = CM_OBJFMT_ELF };
+                              .objfmt = opts.objfmt };
     cm_bytes cgbuf; cm_bytes_init(&cgbuf, arena);
     cm_status cst = cm_compile_tu(arena, ast_ctx, in, tu, &copts, &cgbuf, &eng);
     cm_diag_engine_flush(&eng);

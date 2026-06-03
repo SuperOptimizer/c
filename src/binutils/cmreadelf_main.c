@@ -116,9 +116,21 @@ static void sec_flag_str(cm_bytes *b, uint32_t f) {
 
 // ---- dumps -----------------------------------------------------------------
 
+static const char *fmt_name(cm_format f) {
+    switch (f) {
+        case CM_FMT_ELF:   return "ELF";
+        case CM_FMT_MACHO: return "Mach-O";
+        case CM_FMT_COFF:  return "COFF";
+        case CM_FMT_CMO:   return "CMO";
+        default:           return "?";
+    }
+}
+
 static void dump_header(cm_bytes *b, const cm_obj *o) {
     uint16_t em = 0;
     (void)cm_elf_machine_for_arch(o->arch, &em);
+    cm_text_puts(b, "Container format:                  ");
+    cm_text_puts(b, fmt_name(o->format)); cm_text_putc(b, '\n');
     cm_text_puts(b, "ELF Header:\n");
     cm_text_puts(b, "  Class:                             ELF64\n");
     cm_text_puts(b, "  Data:                              2's complement, little endian\n");

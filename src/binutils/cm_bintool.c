@@ -15,6 +15,8 @@
 
 #include "cm_io.h"
 #include "cm_elf.h"
+#include "cm_coff.h"
+#include "cm_macho.h"
 #include "cm_cmo.h"
 
 cm_status cm_bin_load(const char *tool, const char *path, cm_bin_fmt_pref pref,
@@ -45,8 +47,10 @@ cm_status cm_bin_load(const char *tool, const char *path, cm_bin_fmt_pref pref,
     cm_obj_status os;
     cm_obj *obj = nullptr;
     switch (use) {
-        case CM_FMT_ELF: os = cm_elf_read(sp.data, sp.len, arena, &obj, &err); break;
-        case CM_FMT_CMO: os = cm_cmo_read(sp.data, sp.len, arena, &obj, &err); break;
+        case CM_FMT_ELF:   os = cm_elf_read(sp.data, sp.len, arena, &obj, &err); break;
+        case CM_FMT_CMO:   os = cm_cmo_read(sp.data, sp.len, arena, &obj, &err); break;
+        case CM_FMT_MACHO: os = cm_macho_read(sp.data, sp.len, arena, &obj, &err); break;
+        case CM_FMT_COFF:  os = cm_coff_read(sp.data, sp.len, arena, &obj, &err); break;
         default:
             fprintf(stderr, "%s: %s: unrecognized object format\n", tool, path);
             return CM_ERR_PARSE;

@@ -48,6 +48,8 @@ typedef enum cm_compile_stage : unsigned char {
 typedef enum cm_compile_objfmt : unsigned char {
     CM_OBJFMT_ELF = 0,
     CM_OBJFMT_CMO = 1,
+    CM_OBJFMT_MACHO = 2,
+    CM_OBJFMT_COFF = 3,
 } cm_compile_objfmt;
 
 // Optimization level (mirrors cm_opt_level in src/opt/cm_pipeline.h, redeclared

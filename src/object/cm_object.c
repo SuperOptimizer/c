@@ -6,7 +6,9 @@
 
 #include "cm_arena.h"
 #include "cm_cmo.h"
+#include "cm_coff.h"
 #include "cm_elf.h"
+#include "cm_macho.h"
 #include "cm_sort.h"
 
 cm_status cm_obj_status_to_status(cm_obj_status s) {
@@ -33,6 +35,22 @@ cm_format cm_obj_sniff(const uint8_t *buf, size_t len) {
     if (len >= 4 && buf[0] == 'C' && buf[1] == 'M' && buf[2] == 'O' &&
         buf[3] == 0x00) {
         return CM_FMT_CMO;
+    }
+    // Mach-O 64-bit: MH_MAGIC_64 (0xFEEDFACF, LE) or byte-swapped CIGAM.
+    if (len >= 4) {
+        uint32_t m = (uint32_t)buf[0] | ((uint32_t)buf[1] << 8) |
+                     ((uint32_t)buf[2] << 16) | ((uint32_t)buf[3] << 24);
+        if (m == 0xFEEDFACFu || m == 0xCFFAEDFEu) return CM_FMT_MACHO;
+    }
+    // COFF/PE has no magic; a relocatable .obj begins with a 2-byte Machine
+    // field. Recognize only the machines we support (AMD64/ARM64) and require a
+    // plausible header (SizeOfOptionalHeader == 0 for a .obj) to avoid false
+    // positives. This is a best-effort last-resort sniff.
+    if (len >= 20) {
+        uint16_t machine = (uint16_t)((uint16_t)buf[0] | ((uint16_t)buf[1] << 8));
+        uint16_t optsize = (uint16_t)((uint16_t)buf[16] | ((uint16_t)buf[17] << 8));
+        if ((machine == 0x8664 || machine == 0xAA64) && optsize == 0)
+            return CM_FMT_COFF;
     }
     return CM_FMT_UNKNOWN;
 }
@@ -194,9 +212,11 @@ cm_status cm_obj_read(const uint8_t *buf, size_t len, cm_arena *into,
     const char *err = nullptr;
     cm_obj_status st;
     switch (fmt) {
-        case CM_FMT_ELF: st = cm_elf_read(buf, len, into, out, &err); break;
-        case CM_FMT_CMO: st = cm_cmo_read(buf, len, into, out, &err); break;
-        default:         return CM_ERR_PARSE;   // bad magic
+        case CM_FMT_ELF:   st = cm_elf_read(buf, len, into, out, &err); break;
+        case CM_FMT_CMO:   st = cm_cmo_read(buf, len, into, out, &err); break;
+        case CM_FMT_MACHO: st = cm_macho_read(buf, len, into, out, &err); break;
+        case CM_FMT_COFF:  st = cm_coff_read(buf, len, into, out, &err); break;
+        default:           return CM_ERR_PARSE;   // bad magic
     }
     if (st != CM_OBJ_OK) return cm_obj_status_to_status(st);
     return cm_obj_verify(*out, diag);
@@ -210,9 +230,11 @@ cm_status cm_obj_write(const cm_obj *o, cm_format fmt, cm_arena *scratch,
     const char *err = nullptr;
     cm_obj_status st;
     switch (fmt) {
-        case CM_FMT_ELF: st = cm_elf_write(o, scratch, out_data, out_len, &err); break;
-        case CM_FMT_CMO: st = cm_cmo_write(o, scratch, out_data, out_len, &err); break;
-        default:         return CM_ERR_UNSUPPORTED;
+        case CM_FMT_ELF:   st = cm_elf_write(o, scratch, out_data, out_len, &err); break;
+        case CM_FMT_CMO:   st = cm_cmo_write(o, scratch, out_data, out_len, &err); break;
+        case CM_FMT_MACHO: st = cm_macho_write(o, scratch, out_data, out_len, &err); break;
+        case CM_FMT_COFF:  st = cm_coff_write(o, scratch, out_data, out_len, &err); break;
+        default:           return CM_ERR_UNSUPPORTED;
     }
     return cm_obj_status_to_status(st);
 }

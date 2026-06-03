@@ -104,6 +104,8 @@ typedef struct cm_emit_unit {
 typedef enum cm_emit_format : uint8_t {
     CM_EMIT_FMT_ELF = 0,
     CM_EMIT_FMT_CMO = 1,
+    CM_EMIT_FMT_MACHO = 2,
+    CM_EMIT_FMT_COFF = 3,
 } cm_emit_format;
 
 // (B) object side, one-shot: build + canonicalize + write the neutral unit to

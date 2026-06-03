@@ -104,6 +104,8 @@ cm_status cm_emit_write_object(cm_arena *arena, const cm_emit_unit *u,
     // reloc.sym to the post-sort indices. Deterministic, no timestamps.
     uint32_t *remap = nullptr;
     CM_TRY(cm_obj_canonicalize(o, &remap));
-    cm_format f = (fmt == CM_EMIT_FMT_CMO) ? CM_FMT_CMO : CM_FMT_ELF;
+    cm_format f = (fmt == CM_EMIT_FMT_CMO)   ? CM_FMT_CMO
+                : (fmt == CM_EMIT_FMT_MACHO) ? CM_FMT_MACHO
+                : (fmt == CM_EMIT_FMT_COFF)  ? CM_FMT_COFF : CM_FMT_ELF;
     return cm_obj_write(o, f, arena, nullptr, out_data, out_len);
 }

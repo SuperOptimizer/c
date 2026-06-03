@@ -316,6 +316,10 @@ static const char *const OBJ_reloc_in[]   = { "src/object/cm_reloc.c", nullptr }
 static const char *const OBJ_reloc_out[]  = { "out/cm_reloc.o", nullptr };
 static const char *const OBJ_elf_in[]     = { "src/object/cm_elf.c", nullptr };
 static const char *const OBJ_elf_out[]    = { "out/cm_elf.o", nullptr };
+static const char *const OBJ_macho_in[]   = { "src/object/cm_macho.c", nullptr };
+static const char *const OBJ_macho_out[]  = { "out/cm_macho.o", nullptr };
+static const char *const OBJ_coff_in[]    = { "src/object/cm_coff.c", nullptr };
+static const char *const OBJ_coff_out[]   = { "out/cm_coff.o", nullptr };
 static const char *const OBJ_cmo_in[]     = { "src/object/cm_cmo.c", nullptr };
 static const char *const OBJ_cmo_out[]    = { "out/cm_cmo.o", nullptr };
 static const char *const OBJ_mc_in[]      = { "src/object/cm_mc.c", nullptr };
@@ -464,7 +468,7 @@ static const char *const CMCC_in[] = {
     // M6: shared MC encoders + integrated object emitter + libcm_object backends.
     "out/cm_x86_encode.o", "out/cm_arm64_encode.o",
     "out/cm_objemit.o", "out/cm_objemit_build.o",
-    "out/cm_object.o", "out/cm_reloc.o", "out/cm_elf.o", "out/cm_cmo.o", "out/cm_mc.o",
+    "out/cm_object.o", "out/cm_reloc.o", "out/cm_elf.o", "out/cm_macho.o", "out/cm_coff.o", "out/cm_cmo.o", "out/cm_mc.o",
     // M5: optimizer pass manager + analyses + pipeline + the transform passes.
     "out/cm_pass.o", "out/cm_analysis.o", "out/cm_pipeline.o",
     "out/cm_opt_util.o", "out/cm_valuenum.o", "out/cm_opt_cfg.o",
@@ -494,7 +498,7 @@ static const char *const CMCC_argv[] = {
     "out/cm_arm64_isel.o", "out/cm_arm64_emit.o",
     "out/cm_x86_encode.o", "out/cm_arm64_encode.o",
     "out/cm_objemit.o", "out/cm_objemit_build.o",
-    "out/cm_object.o", "out/cm_reloc.o", "out/cm_elf.o", "out/cm_cmo.o", "out/cm_mc.o",
+    "out/cm_object.o", "out/cm_reloc.o", "out/cm_elf.o", "out/cm_macho.o", "out/cm_coff.o", "out/cm_cmo.o", "out/cm_mc.o",
     "out/cm_pass.o", "out/cm_analysis.o", "out/cm_pipeline.o",
     "out/cm_opt_util.o", "out/cm_valuenum.o", "out/cm_opt_cfg.o",
     "out/cm_mem2reg.o", "out/cm_sccp.o", "out/cm_instcombine.o",
@@ -510,7 +514,7 @@ static const char *const CMCC_argv[] = {
 static const char *const CMAS_in[] = {
     "out/cmas_main.o", "out/cm_asm_parse.o",
     "out/cm_objemit_build.o",
-    "out/cm_object.o", "out/cm_reloc.o", "out/cm_elf.o", "out/cm_cmo.o", "out/cm_mc.o",
+    "out/cm_object.o", "out/cm_reloc.o", "out/cm_elf.o", "out/cm_macho.o", "out/cm_coff.o", "out/cm_cmo.o", "out/cm_mc.o",
     "out/libcm_support.a", nullptr,
 };
 static const char *const CMAS_out[] = { "out/cmas", nullptr };
@@ -518,13 +522,13 @@ static const char *const CMAS_argv[] = {
     CM_CC, CM_CSTD, CM_CWARN_0, CM_CWARN_1, CM_CWARN_2,
     "out/cmas_main.o", "out/cm_asm_parse.o",
     "out/cm_objemit_build.o",
-    "out/cm_object.o", "out/cm_reloc.o", "out/cm_elf.o", "out/cm_cmo.o", "out/cm_mc.o",
+    "out/cm_object.o", "out/cm_reloc.o", "out/cm_elf.o", "out/cm_macho.o", "out/cm_coff.o", "out/cm_cmo.o", "out/cm_mc.o",
     "out/libcm_support.a", "-o", "out/cmas", nullptr,
 };
 
 // The libcm_object backends every M6 tool links (model + ELF/CMO/MC + relocs).
 #define M6_OBJ_LIB \
-    "out/cm_object.o", "out/cm_reloc.o", "out/cm_elf.o", "out/cm_cmo.o", "out/cm_mc.o"
+    "out/cm_object.o", "out/cm_reloc.o", "out/cm_elf.o", "out/cm_macho.o", "out/cm_coff.o", "out/cm_cmo.o", "out/cm_mc.o"
 
 // cmld — the static linker (M6). archive reader + linker core + driver.
 static const char *const CMLD_in[] = {
@@ -642,6 +646,19 @@ static const char *const BUCONF_RUN_in[] = {
 };
 static const char *const BUCONF_RUN_argv[] = {
     "/bin/sh", "tests/binutils/binutils_conformance.sh", nullptr,
+};
+
+// format-matrix: the M8b EXIT GATE (docs/08 §6). {ELF,Mach-O,COFF} x {x86-64,
+// arm64}: cmcc writes each .o, our reader parses it back dispatching on the
+// container format, cmobjcopy read->reserialize is byte-identical, and each
+// cell is cross-checked against the native oracle (otool/nm + native link+run
+// for Mach-O, llvm-readobj for COFF/ELF). The script skips oracle/native
+// portions gracefully on hosts lacking those tools.
+static const char *const FMTMX_RUN_in[] = {
+    "out/cmcc", "out/cmreadelf", "out/cmnm", "out/cmobjcopy", nullptr,
+};
+static const char *const FMTMX_RUN_argv[] = {
+    "/bin/sh", "tests/formats/run_format_matrix.sh", nullptr,
 };
 
 // parse-conformance: the M2 accept/reject golden + determinism suite (docs/12 M2
@@ -919,6 +936,8 @@ CM_COMPILE_CGOBJ_ARGV(AV_cg_objemit_build,"src/codegen/cm_objemit_build.c","out/
 CM_COMPILE_OBJ_ARGV(AV_obj_object, "src/object/cm_object.c", "out/cm_object.o");
 CM_COMPILE_OBJ_ARGV(AV_obj_reloc,  "src/object/cm_reloc.c",  "out/cm_reloc.o");
 CM_COMPILE_OBJ_ARGV(AV_obj_elf,    "src/object/cm_elf.c",    "out/cm_elf.o");
+CM_COMPILE_OBJ_ARGV(AV_obj_macho,  "src/object/cm_macho.c",  "out/cm_macho.o");
+CM_COMPILE_OBJ_ARGV(AV_obj_coff,   "src/object/cm_coff.c",   "out/cm_coff.o");
 CM_COMPILE_OBJ_ARGV(AV_obj_cmo,    "src/object/cm_cmo.c",    "out/cm_cmo.o");
 CM_COMPILE_OBJ_ARGV(AV_obj_mc,     "src/object/cm_mc.c",     "out/cm_mc.o");
 
@@ -1111,6 +1130,8 @@ static const cm_step cm_graph[] = {
     { "object/cm_object",    OBJ_object_in,   OBJ_object_out,   AV_obj_object, 0 },
     { "object/cm_reloc",     OBJ_reloc_in,    OBJ_reloc_out,    AV_obj_reloc,  0 },
     { "object/cm_elf",       OBJ_elf_in,      OBJ_elf_out,      AV_obj_elf,    0 },
+    { "object/cm_macho",     OBJ_macho_in,    OBJ_macho_out,    AV_obj_macho,  0 },
+    { "object/cm_coff",      OBJ_coff_in,     OBJ_coff_out,     AV_obj_coff,   0 },
     { "object/cm_cmo",       OBJ_cmo_in,      OBJ_cmo_out,      AV_obj_cmo,    0 },
     { "object/cm_mc",        OBJ_mc_in,       OBJ_mc_out,       AV_obj_mc,     0 },
     // --- M6: cmas standalone assembler ---
@@ -1190,6 +1211,7 @@ static const cm_step cm_graph[] = {
     { "csmith-diff",         CSDIFF_RUN_in,   PHONY_none,       CSDIFF_RUN_argv, CM_STEP_ALWAYS },
     { "scaffold-check",      SCAFFOLD_RUN_in, PHONY_none,       SCAFFOLD_RUN_argv, CM_STEP_ALWAYS },
     { "binutils-conformance", BUCONF_RUN_in,  PHONY_none,       BUCONF_RUN_argv, CM_STEP_ALWAYS },
+    { "format-matrix",       FMTMX_RUN_in,    PHONY_none,       FMTMX_RUN_argv,  CM_STEP_ALWAYS },
 };
 static constexpr size_t CM_GRAPH_N = sizeof cm_graph / sizeof cm_graph[0];
 
