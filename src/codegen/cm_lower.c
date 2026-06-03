@@ -167,13 +167,18 @@ static void reorder_blocks_rpo(cm_lower_ctx *c, cm_func *f) {
             state[bi] = 2; post[npost++] = bi; sp--;
         }
     }
-    // RPO = reverse(postorder). Unreachable blocks (state != 2) are appended in
-    // their original relative order so none are lost (they are dead but valid).
+    // RPO = reverse(postorder). Unreachable blocks (state != 2) are DROPPED:
+    // at -O0 no DCE runs, so a block with no path from entry (e.g. the dead
+    // tail after `for(;;){}`, or statements after a return) would otherwise
+    // reach isel/regalloc still referencing values that have no definition on
+    // any reaching path — the naive backend then encodes a mov of an unassigned
+    // operand and faults. They are dead by construction, so removing them is
+    // correct and keeps the lowered CFG well-formed for codegen.
     cm_block **nb = CM_ARENA_NEW_N(a, cm_block *, n);
     uint32_t w = 0;
     for (uint32_t i = 0; i < npost; i++) nb[w++] = f->blocks[post[npost - 1 - i]];
-    for (uint32_t i = 0; i < n; i++) if (state[i] != 2) nb[w++] = f->blocks[i];
-    for (uint32_t i = 0; i < n; i++) f->blocks[i] = nb[i];
+    for (uint32_t i = 0; i < w; i++) f->blocks[i] = nb[i];
+    f->nblocks = w;
 }
 
 // ---------------------------------------------------------------------------
