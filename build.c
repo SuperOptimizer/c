@@ -476,6 +476,8 @@ static const char *const CMCC_in[] = {
     "out/cm_x86_encode.o", "out/cm_arm64_encode.o",
     "out/cm_objemit.o", "out/cm_objemit_build.o", "out/cm_dwarf.o",
     "out/cm_object.o", "out/cm_reloc.o", "out/cm_elf.o", "out/cm_macho.o", "out/cm_coff.o", "out/cm_cmo.o", "out/cm_mc.o",
+    // Integrated assembler: the -c object path assembles inline-asm fragments.
+    "out/cm_asm_parse.o",
     // M5: optimizer pass manager + analyses + pipeline + the transform passes.
     "out/cm_pass.o", "out/cm_analysis.o", "out/cm_pipeline.o",
     "out/cm_opt_util.o", "out/cm_valuenum.o", "out/cm_opt_cfg.o",
@@ -507,6 +509,7 @@ static const char *const CMCC_argv[] = {
     "out/cm_x86_encode.o", "out/cm_arm64_encode.o",
     "out/cm_objemit.o", "out/cm_objemit_build.o", "out/cm_dwarf.o",
     "out/cm_object.o", "out/cm_reloc.o", "out/cm_elf.o", "out/cm_macho.o", "out/cm_coff.o", "out/cm_cmo.o", "out/cm_mc.o",
+    "out/cm_asm_parse.o",
     "out/cm_pass.o", "out/cm_analysis.o", "out/cm_pipeline.o",
     "out/cm_opt_util.o", "out/cm_valuenum.o", "out/cm_opt_cfg.o",
     "out/cm_mem2reg.o", "out/cm_sccp.o", "out/cm_instcombine.o",
@@ -550,6 +553,7 @@ static const char *const CMAS_argv[] = {
     "out/cm_x86_isel.o", "out/cm_x86_emit.o", \
     "out/cm_arm64_isel.o", "out/cm_arm64_emit.o", \
     "out/cm_x86_encode.o", "out/cm_arm64_encode.o", \
+    "out/cm_asm_parse.o", \
     "out/cm_objemit.o", "out/cm_objemit_build.o", "out/cm_dwarf.o", \
     "out/cm_pass.o", "out/cm_analysis.o", "out/cm_pipeline.o", \
     "out/cm_opt_util.o", "out/cm_valuenum.o", "out/cm_opt_cfg.o", \

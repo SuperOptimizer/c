@@ -18,6 +18,7 @@
 #include "cm_parser_internal.h"
 
 #include "cm_diag.h"
+#include "cm_wgroups.h"
 
 // ---------------------------------------------------------------------------
 // Small helpers over the parser context.
@@ -467,7 +468,8 @@ static void parse_struct_decl_list(cm_parser *p, cm_vec *members);
 
 static cm_type *parse_struct_or_union(cm_parser *p, cm_type_kind su_kind) {
     (void)cm_p_advance(p);                 // 'struct' / 'union'
-    (void)cm_parse_attributes(p);          // optional attribute-specifier-seq
+    // Leading attribute-specifier-seq (e.g. `struct __attribute__((packed)) S`).
+    cm_ast_node *attrs = cm_parse_attributes(p);
 
     cm_strid tag = CM_STRID_NONE;
     if (cm_p_at(p, CM_TOK_IDENT) || cm_p_at(p, CM_TOK_TYPEDEF_NAME)) {
@@ -488,7 +490,27 @@ static cm_type *parse_struct_or_union(cm_parser *p, cm_type_kind su_kind) {
         t->u.record.members     = (cm_member *)members.data;
         t->u.record.member_count = (uint32_t)members.len;
         t->u.record.is_complete  = true;
+
+        // Trailing attribute-specifier-seq (e.g. `} __attribute__((packed))`).
+        cm_ast_node *tail = cm_parse_attributes(p);
+        if (tail && !attrs) attrs = tail;
+        else if (tail && attrs) {
+            // Merge: append tail's children onto a fresh combined list so layout
+            // sees packed/aligned regardless of which side spelled it.
+            cm_vec all; cm_vec_init(&all, sizeof(cm_ast_node *), p->arena);
+            if (attrs->kind == CM_AST_ATTR_LIST)
+                for (uint32_t i = 0; i < attrs->kid_count; i++)
+                    CM_VEC_PUSH(&all, cm_ast_node *, attrs->kids[i]);
+            if (tail->kind == CM_AST_ATTR_LIST)
+                for (uint32_t i = 0; i < tail->kid_count; i++)
+                    CM_VEC_PUSH(&all, cm_ast_node *, tail->kids[i]);
+            cm_ast_set_kids(p->ast, attrs, (cm_ast_node *const *)all.data,
+                            (uint32_t)all.len);
+        }
     }
+    // Record the attribute list on the type so sema's layout can honor
+    // packed/aligned (docs/04 §6.6, §7.5).
+    t->u.record.attrs = attrs;
     return t;
 }
 
@@ -1240,9 +1262,23 @@ cm_ast_node *cm_parse_declaration(cm_parser *p, bool is_external) {
     cm_type *base = nullptr;
     uint32_t flags = 0;
     if (cm_parse_decl_specifiers(p, &base, &flags, nullptr) != CM_OK) {
-        cm_p_error(p, cur_range(p), "expected a declaration");
-        cm_p_recover_to_sync(p);
-        return cm_ast_error(P_AST(p), cm_range_hull(start, cur_range(p)));
+        // Implicit int (C89/C90/K&R): a declaration with no type-specifier whose
+        // declarator nonetheless begins here (an identifier, '*', or '('). Only
+        // <= gnu17; under C23 this is an error. This lets `main() {...}` and
+        // `foo();` parse as `int`-returning, matching old kernel/Unix code.
+        bool declarator_starts = cm_p_at(p, CM_TOK_IDENT) ||
+                                 cm_p_at(p, CM_TOK_STAR) ||
+                                 cm_p_at(p, CM_TOK_LPAREN);
+        if (std_le_gnu17(p->lo) && declarator_starts) {
+            base = cm_type_builtin(P_TYPES(p), CM_TYPE_INT);
+            flags = 0;
+            cm_p_warn_group(p, cur_range(p), CM_WG_IMPLICIT_INT,
+                            "type defaults to 'int' (implicit int)");
+        } else {
+            cm_p_error(p, cur_range(p), "expected a declaration");
+            cm_p_recover_to_sync(p);
+            return cm_ast_error(P_AST(p), cm_range_hull(start, cur_range(p)));
+        }
     }
 
     // A declaration with NO declarators (a bare struct/union/enum definition or a

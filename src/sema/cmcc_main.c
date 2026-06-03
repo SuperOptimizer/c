@@ -46,6 +46,7 @@
 #include "cm_diag.h"
 #include "cm_diag_engine.h"
 #include "cm_diag_render.h"
+#include "cm_wgroups.h"
 
 #include "cm_lex.h"
 #include "cm_ppout.h"
@@ -165,6 +166,27 @@ static int run_shell(const char *cmd) {
 #endif
 }
 
+// Map a -W<name> spelling to a canonical warning-group id, or 0 if unknown.
+static uint32_t wgroup_from_name(const char *n) {
+    struct { const char *name; uint32_t g; } map[] = {
+        { "unused-variable",            CM_WG_UNUSED_VARIABLE },
+        { "unused-function",            CM_WG_UNUSED_FUNCTION },
+        { "unused-parameter",           CM_WG_UNUSED_PARAMETER },
+        { "implicit-int",               CM_WG_IMPLICIT_INT },
+        { "implicit-function-declaration", CM_WG_IMPLICIT_FUNCTION },
+        { "implicit",                   CM_WG_IMPLICIT_FUNCTION },
+        { "sign-compare",               CM_WG_SIGN_COMPARE },
+        { "return-type",                CM_WG_RETURN_TYPE },
+        { "uninitialized",              CM_WG_UNINITIALIZED },
+        { "parentheses",                CM_WG_PARENTHESES },
+        { "switch",                     CM_WG_SWITCH },
+        { "attributes",                 CM_WG_ATTRIBUTES },
+    };
+    for (size_t i = 0; i < sizeof map / sizeof map[0]; i++)
+        if (strcmp(n, map[i].name) == 0) return map[i].g;
+    return 0;
+}
+
 static const char *std_label(const cm_langopts *lo) {
     switch (lo->std) {
         case CM_STD_C89: return lo->gnu ? "gnu89" : "c89";
@@ -190,6 +212,16 @@ int main(int argc, char **argv) {
     typedef struct { cm_incdir_class cls; const char *path; bool sys; } incadd;
     cm_vec incadds; cm_vec_init(&incadds, sizeof(incadd), arena);
     cm_vec ub_ovs;  cm_vec_init(&ub_ovs, sizeof(cm_compile_ub_override), arena);
+
+    // Warning-flag state, applied to the diag policy after engine init. -Wall and
+    // -Wextra are bundles that enable a fixed set of groups; per-group -W<name> /
+    // -Wno-<name> override afterward in command-line order (last wins).
+    struct {
+        bool w_all, w_extra, w_error_all, w_off;
+        // per-group desired enable; 0 = unset, +1 enable, -1 disable.
+        int8_t enable[CM_WG__COUNT];
+        bool   werror[CM_WG__COUNT];
+    } warn = {0};
 
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
@@ -234,6 +266,29 @@ int main(int argc, char **argv) {
         }
         else if (strcmp(a, "-pedantic") == 0) { lo.pedantic = true; }
         else if (strcmp(a, "-pedantic-errors") == 0) { lo.pedantic = true; lo.pedantic_errors = true; }
+        // -W* warning controls. Bundles (-Wall/-Wextra) plus per-group enable/
+        // disable and -Werror, accumulated and applied to the policy after init.
+        else if (strcmp(a, "-w") == 0) { warn.w_off = true; }
+        else if (strcmp(a, "-Wall") == 0) { warn.w_all = true; }
+        else if (strcmp(a, "-Wextra") == 0 || strcmp(a, "-W") == 0) { warn.w_extra = true; }
+        else if (strcmp(a, "-Werror") == 0) { warn.w_error_all = true; }
+        else if (strcmp(a, "-Wno-error") == 0) { warn.w_error_all = false; }
+        else if (strncmp(a, "-Werror=", 8) == 0) {
+            uint32_t g = wgroup_from_name(a + 8);
+            if (g) warn.werror[g] = true;
+        }
+        else if (strncmp(a, "-Wno-error=", 11) == 0) {
+            uint32_t g = wgroup_from_name(a + 11);
+            if (g) warn.werror[g] = false;
+        }
+        else if (strncmp(a, "-Wno-", 5) == 0) {
+            uint32_t g = wgroup_from_name(a + 5);
+            if (g) warn.enable[g] = -1;   // unknown -Wno-<x>: silently accept
+        }
+        else if (strncmp(a, "-W", 2) == 0 && a[2]) {
+            uint32_t g = wgroup_from_name(a + 2);
+            if (g) warn.enable[g] = 1;    // unknown -W<x>: silently accept (gcc-ish)
+        }
         // -O levels (docs/06 §9). -O == -O1; -O0 default.
         else if (strcmp(a, "-O0") == 0) { opts.optlevel = CM_COMPILE_O0; }
         else if (strcmp(a, "-O1") == 0 || strcmp(a, "-O") == 0) { opts.optlevel = CM_COMPILE_O1; }
@@ -332,6 +387,41 @@ int main(int argc, char **argv) {
                                 .error_limit = CM_DIAG_DEFAULT_ERROR_LIMIT };
     cm_diag_policy_init(&ecfg.policy);
     if (lo.pedantic) cm_diag_policy_pedantic(&ecfg.policy, lo.pedantic_errors);
+
+    // Apply the accumulated -W flags. -Wall-class groups default OFF so they only
+    // fire when requested (matching gcc, where most of these are -Wall-gated);
+    // -Wall/-Wextra enable their bundles, then per-group -W/-Wno- override.
+    {
+        // groups in -Wall.
+        static const uint32_t in_wall[] = {
+            CM_WG_UNUSED_VARIABLE, CM_WG_UNUSED_FUNCTION, CM_WG_IMPLICIT_INT,
+            CM_WG_IMPLICIT_FUNCTION, CM_WG_RETURN_TYPE, CM_WG_UNINITIALIZED,
+            CM_WG_PARENTHESES, CM_WG_SWITCH, CM_WG_MISSING_RETURN,
+        };
+        // groups added by -Wextra (on top of -Wall).
+        static const uint32_t in_wextra[] = {
+            CM_WG_UNUSED_PARAMETER, CM_WG_SIGN_COMPARE,
+        };
+        // Default the bundle groups to disabled (so they require opt-in).
+        for (size_t k = 0; k < sizeof in_wall / sizeof in_wall[0]; k++)
+            cm_diag_policy_disable(&ecfg.policy, in_wall[k]);
+        for (size_t k = 0; k < sizeof in_wextra / sizeof in_wextra[0]; k++)
+            cm_diag_policy_disable(&ecfg.policy, in_wextra[k]);
+        if (warn.w_all || warn.w_extra)
+            for (size_t k = 0; k < sizeof in_wall / sizeof in_wall[0]; k++)
+                cm_diag_policy_enable(&ecfg.policy, in_wall[k]);
+        if (warn.w_extra)
+            for (size_t k = 0; k < sizeof in_wextra / sizeof in_wextra[0]; k++)
+                cm_diag_policy_enable(&ecfg.policy, in_wextra[k]);
+        // Per-group explicit overrides (command-line last-wins captured as state).
+        for (uint32_t g = 1; g < CM_WG__COUNT; g++) {
+            if (warn.enable[g] > 0) cm_diag_policy_enable(&ecfg.policy, g);
+            else if (warn.enable[g] < 0) cm_diag_policy_disable(&ecfg.policy, g);
+            if (warn.werror[g]) cm_diag_policy_werror(&ecfg.policy, g);
+        }
+        if (warn.w_error_all) cm_diag_policy_werror_all(&ecfg.policy);
+        if (warn.w_off) cm_diag_policy_w_off(&ecfg.policy);
+    }
 #ifdef CM_DBG_DIAG
     { cm_status st = cm_diag_engine_init(&eng, &ecfg);
       fprintf(stderr, "DBG arena=%p ecfg.arena=%p lim=%u st=%d\n",
@@ -353,6 +443,16 @@ int main(int argc, char **argv) {
 
     if (cm_cppdrv_setup(&d) != CM_OK) {
         fprintf(stderr, "cmcc: cannot set up preprocessor\n"); return 1;
+    }
+    // Target-architecture predefines. The driver hardcodes __x86_64__; correct
+    // it for an aarch64 target so __aarch64__ (and __ARM_ARCH) gate the way the
+    // kernel and GNU inline-asm sources expect (the predefine list itself stays
+    // x86-by-default for back-compat with the existing gates).
+    if (opts.target == CM_COMPILE_AARCH64_LINUX) {
+        cm_cppdrv_undef(&d, "__x86_64__");
+        cm_cppdrv_define(&d, "__aarch64__=1");
+        cm_cppdrv_define(&d, "__ARM_ARCH=8");
+        cm_cppdrv_define(&d, "__ARM_ARCH_8A__=1");
     }
     for (size_t i2 = 0; i2 < defines.len; i2++)
         cm_cppdrv_define(&d, CM_VEC_AT(&defines, char *, i2));

@@ -71,6 +71,12 @@ typedef struct {
     struct { cm_strid name; cm_block *block; } *labels;
     uint32_t nlabels, cap_labels;
 
+    // Address-taken labels for GNU computed goto. Populated by a pre-scan of the
+    // function body; &&L lowers to that label's stable index, and `goto *e`
+    // lowers to a switch over the index targeting each label's block.
+    cm_strid *addr_labels;
+    uint32_t  n_addr_labels, cap_addr_labels;
+
     bool had_error;
 } cm_lower_ctx;
 
@@ -113,6 +119,36 @@ static cm_block *label_block(cm_lower_ctx *c, cm_strid name) {
     return blk;
 }
 
+// Return the stable index of an address-taken label, registering it on first
+// use. Indices are 0-based and used as the integer encoding of &&label.
+static uint32_t addr_label_index(cm_lower_ctx *c, cm_strid name) {
+    for (uint32_t i = 0; i < c->n_addr_labels; i++)
+        if (c->addr_labels[i] == name) return i;
+    if (c->n_addr_labels == c->cap_addr_labels) {
+        uint32_t nc = c->cap_addr_labels ? c->cap_addr_labels * 2u : 8u;
+        void *na = cm_arena_alloc(c->arena, (size_t)nc * sizeof *c->addr_labels,
+                                  alignof(cm_strid));
+        if (c->n_addr_labels)
+            memcpy(na, c->addr_labels,
+                   (size_t)c->n_addr_labels * sizeof *c->addr_labels);
+        c->addr_labels = na;
+        c->cap_addr_labels = nc;
+    }
+    c->addr_labels[c->n_addr_labels] = name;
+    return c->n_addr_labels++;
+}
+
+// Pre-scan: walk the AST subtree collecting every &&label so the address-taken
+// label set is complete before any &&L or `goto *e` is lowered (a `goto *e` may
+// textually precede the &&L that names its destination).
+static void scan_addr_labels(cm_lower_ctx *c, cm_ast_node *n) {
+    if (!n) return;
+    if (n->kind == CM_AST_LABEL_ADDR && n->u.declref.name != CM_STRID_NONE)
+        (void)addr_label_index(c, n->u.declref.name);
+    for (uint32_t i = 0; i < n->kid_count; i++)
+        scan_addr_labels(c, n->kids[i]);
+}
+
 // Reorder f->blocks[] into reverse-postorder from entry (the canonical CMIR
 // block-order invariant, docs/05 §3 / cm_ir.h). The lowerer naturally emits
 // blocks in SOURCE order (e.g. for.inc before the if.then/if.end nested inside
@@ -148,6 +184,14 @@ static void reorder_blocks_rpo(cm_lower_ctx *c, cm_func *f) {
         // Build the successor list lazily by cursor.
         cm_block *succ = nullptr;
         uint32_t cur = si[sp - 1];
+        // Count the terminator's own successors so asm-goto label targets can be
+        // enumerated immediately after them.
+        uint32_t nterm = 0;
+        if (t) {
+            if (t->op == CM_OP_BR) nterm = 1;
+            else if (t->op == CM_OP_CONDBR) nterm = 2;
+            else if (t->op == CM_OP_SWITCH) nterm = 1u + t->x.sw.ncases;
+        }
         if (t) {
             if (t->op == CM_OP_BR) { if (cur == 0) succ = t->x.br.dest; }
             else if (t->op == CM_OP_CONDBR) {
@@ -155,6 +199,21 @@ static void reorder_blocks_rpo(cm_lower_ctx *c, cm_func *f) {
             } else if (t->op == CM_OP_SWITCH) {
                 if (cur == 0) succ = t->x.sw.default_dest;
                 else if (cur - 1 < t->x.sw.ncases) succ = t->x.sw.cases[cur - 1].dest;
+            }
+        }
+        // GNU `asm goto`: any INLINE_ASM in this block adds its label blocks as
+        // successors (they are reachable only via the asm's embedded branches and
+        // would otherwise be pruned as unreachable). Enumerated after `nterm`.
+        if (!succ && cur >= nterm) {
+            uint32_t want = cur - nterm;
+            uint32_t seen = 0;
+            for (cm_inst *in = b->first; in && !succ; in = in->next) {
+                if (in->op != CM_OP_INLINE_ASM || !in->x.asm_) continue;
+                const cm_ir_asm *a2 = in->x.asm_;
+                for (uint32_t li = 0; li < a2->nlabels; li++) {
+                    if (seen == want) { succ = a2->labels[li]; break; }
+                    seen++;
+                }
             }
         }
         si[sp - 1]++;
@@ -705,6 +764,8 @@ static const cm_value *lower_rvalue(cm_lower_ctx *c, cm_ast_node *e);
 static const cm_value *lower_lvalue(cm_lower_ctx *c, cm_ast_node *e,
                                     const cm_type **out_obj_ty,
                                     uint32_t *out_align);
+static cm_status lower_stmt(cm_lower_ctx *c, cm_ast_node *s);
+static bool stmt_is_label(const cm_ast_node *s);
 static const cm_value *lower_compound_lit(cm_lower_ctx *c, cm_ast_node *e,
                                           const cm_type **out_obj_ty,
                                           uint32_t *out_align);
@@ -1326,11 +1387,176 @@ static const cm_value *lower_unary(cm_lower_ctx *c, cm_ast_node *e) {
 }
 
 // Lower a call expression.
+// Lower a GNU __builtin_* intrinsic that sema typed but did not fold (the call
+// still carries its __builtin_ name). Returns a value, or sets *handled=false to
+// fall through to an ordinary call (covers __builtin names aliased to libc fns).
+static const cm_value *lower_builtin(cm_lower_ctx *c, cm_ast_node *e,
+                                     const char *b, size_t blen, bool *handled) {
+    *handled = true;
+    uint32_t nargs = e->kid_count > 1 ? e->kid_count - 1 : 0;
+    #define BIS(lit) (blen == sizeof(lit) - 1 && memcmp(b, lit, blen) == 0)
+
+    // unreachable / trap: terminate the current block.
+    if (BIS("unreachable")) { cm_build_unreachable(c->b);
+        cm_builder_set_insert(c->b, mk_block(c, "unreach.after")); return nullptr; }
+    if (BIS("trap")) {
+        // Architecture-neutral trap: an unconditional indirect store to address 0
+        // faults deterministically (SIGSEGV) like gcc's __builtin_trap on targets
+        // without a dedicated trap encoding in our IR.
+        const cm_type *i32 = cm_ty_int(c->module, 32);
+        const cm_type *pty = cm_ty_ptr(c->module, 0);
+        const cm_value *nullp = cm_const_null(c->module, pty);
+        cm_build_store(c->b, cm_const_int_u64(c->module, i32, 0), nullp, 1, 0);
+        cm_build_unreachable(c->b);
+        cm_builder_set_insert(c->b, mk_block(c, "trap.after"));
+        return nullptr;
+    }
+
+    // bswap16/32/64: byte reversal via shift/mask/or at the operand width.
+    if (BIS("bswap16") || BIS("bswap32") || BIS("bswap64")) {
+        uint32_t w = BIS("bswap16") ? 16u : BIS("bswap32") ? 32u : 64u;
+        const cm_type *iw = cm_ty_int(c->module, w);
+        const cm_value *x = nargs >= 1 ? lower_rvalue(c, kid(e, 1)) : nullptr;
+        if (!x) { lower_errf(c, e, "bswap (operand)"); return nullptr; }
+        if (cm_value_type(x) != iw) {
+            const cm_type *xt = cm_value_type(x);
+            uint32_t xw = xt && xt->kind == CM_TY_INT ? xt->u.i.bits : w;
+            x = xw > w ? cm_build_cast(c->b, CM_OP_TRUNC, x, iw)
+                       : xw < w ? cm_build_cast(c->b, CM_OP_ZEXT, x, iw) : x;
+        }
+        const cm_value *res = nullptr;
+        for (uint32_t byte = 0; byte < w / 8u; byte++) {
+            uint32_t src_sh = byte * 8u;
+            uint32_t dst_sh = (w - 8u) - byte * 8u;
+            const cm_value *sh = cm_const_int_u64(c->module, iw, src_sh);
+            const cm_value *bt = cm_build_lshr(c->b, x, sh, 0);
+            bt = cm_build_and(c->b, bt, cm_const_int_u64(c->module, iw, 0xFFu));
+            const cm_value *dsh = cm_const_int_u64(c->module, iw, dst_sh);
+            bt = cm_build_shl(c->b, bt, dsh, 0);
+            res = res ? cm_build_or(c->b, res, bt) : bt;
+        }
+        return res;
+    }
+
+    // popcount family: SWAR-free simple loop-free bit accumulation via repeated
+    // (x & 1) summation is O(width); instead use the classic parallel popcount on
+    // the operand width promoted to its natural unsigned width.
+    if (BIS("popcount") || BIS("popcountl") || BIS("popcountll")) {
+        uint32_t w = BIS("popcount") ? 32u : 64u;
+        const cm_type *iw = cm_ty_int(c->module, w);
+        const cm_type *i32 = cm_ty_int(c->module, 32);
+        const cm_value *x = nargs >= 1 ? lower_rvalue(c, kid(e, 1)) : nullptr;
+        if (!x) { lower_errf(c, e, "popcount (operand)"); return nullptr; }
+        if (cm_value_type(x) != iw) x = cm_build_cast(c->b, CM_OP_ZEXT, x, iw);
+        // count = sum of bits via shift-and-add loop unrolled across the width;
+        // each bit is isolated at width `iw` then narrowed/extended to i32 before
+        // accumulation so the result type is a plain int regardless of operand w.
+        const cm_value *cnt = cm_const_int_u64(c->module, i32, 0);
+        for (uint32_t i = 0; i < w; i++) {
+            const cm_value *sh = cm_const_int_u64(c->module, iw, i);
+            const cm_value *bit = cm_build_lshr(c->b, x, sh, 0);
+            bit = cm_build_and(c->b, bit, cm_const_int_u64(c->module, iw, 1));
+            if (w > 32u) bit = cm_build_cast(c->b, CM_OP_TRUNC, bit, i32);
+            else if (w < 32u) bit = cm_build_cast(c->b, CM_OP_ZEXT, bit, i32);
+            cnt = cm_build_add(c->b, cnt, bit, 0);
+        }
+        return cnt;
+    }
+
+    // ffs(x): index (1-based) of least-significant set bit, 0 if x==0.
+    if (BIS("ffs") || BIS("ffsl") || BIS("ffsll")) {
+        uint32_t w = BIS("ffs") ? 32u : 64u;
+        const cm_type *iw = cm_ty_int(c->module, w);
+        const cm_type *i32 = cm_ty_int(c->module, 32);
+        const cm_value *x = nargs >= 1 ? lower_rvalue(c, kid(e, 1)) : nullptr;
+        if (!x) { lower_errf(c, e, "ffs (operand)"); return nullptr; }
+        if (cm_value_type(x) != iw) x = cm_build_cast(c->b, CM_OP_SEXT, x, iw);
+        // res = 0; for i in [w-1..0]: if bit i set, res = i+1 (select-chain).
+        const cm_value *res = cm_const_int_u64(c->module, i32, 0);
+        for (uint32_t k = w; k-- > 0;) {
+            const cm_value *sh = cm_const_int_u64(c->module, iw, k);
+            const cm_value *bit = cm_build_lshr(c->b, x, sh, 0);
+            bit = cm_build_and(c->b, bit, cm_const_int_u64(c->module, iw, 1));
+            const cm_value *set = cm_build_icmp(c->b, CM_ICMP_NE, bit,
+                                                cm_const_int_u64(c->module, iw, 0));
+            res = cm_build_select(c->b, set,
+                                  cm_const_int_u64(c->module, i32, k + 1), res);
+        }
+        return res;
+    }
+
+    // clz(x): leading zeros (x != 0). ctz(x): trailing zeros (x != 0).
+    if (BIS("clz") || BIS("clzl") || BIS("clzll") ||
+        BIS("ctz") || BIS("ctzl") || BIS("ctzll")) {
+        bool is_clz = b[0] == 'c' && b[1] == 'l';
+        uint32_t w = (BIS("clz") || BIS("ctz")) ? 32u : 64u;
+        const cm_type *iw = cm_ty_int(c->module, w);
+        const cm_type *i32 = cm_ty_int(c->module, 32);
+        const cm_value *x = nargs >= 1 ? lower_rvalue(c, kid(e, 1)) : nullptr;
+        if (!x) { lower_errf(c, e, "clz/ctz (operand)"); return nullptr; }
+        if (cm_value_type(x) != iw) x = cm_build_cast(c->b, CM_OP_ZEXT, x, iw);
+        // Scan bit positions; record the position of the relevant extreme set bit.
+        // clz: result = w-1 - (index of highest set bit). ctz: index of lowest.
+        const cm_value *res = cm_const_int_u64(c->module, i32, w);
+        if (is_clz) {
+            for (uint32_t k = 0; k < w; k++) {     // highest set bit wins (last)
+                const cm_value *sh = cm_const_int_u64(c->module, iw, k);
+                const cm_value *bit = cm_build_and(c->b,
+                    cm_build_lshr(c->b, x, sh, 0),
+                    cm_const_int_u64(c->module, iw, 1));
+                const cm_value *set = cm_build_icmp(c->b, CM_ICMP_NE, bit,
+                                       cm_const_int_u64(c->module, iw, 0));
+                res = cm_build_select(c->b, set,
+                        cm_const_int_u64(c->module, i32, w - 1 - k), res);
+            }
+        } else {
+            for (uint32_t k = w; k-- > 0;) {       // lowest set bit wins (last)
+                const cm_value *sh = cm_const_int_u64(c->module, iw, k);
+                const cm_value *bit = cm_build_and(c->b,
+                    cm_build_lshr(c->b, x, sh, 0),
+                    cm_const_int_u64(c->module, iw, 1));
+                const cm_value *set = cm_build_icmp(c->b, CM_ICMP_NE, bit,
+                                       cm_const_int_u64(c->module, iw, 0));
+                res = cm_build_select(c->b, set,
+                        cm_const_int_u64(c->module, i32, k), res);
+            }
+        }
+        return res;
+    }
+
+    // return_address / frame_address: not modeled; yield a null void* (valid for
+    // the common __builtin_return_address(0) "best effort" kernel uses at -O0).
+    if (BIS("return_address") || BIS("frame_address")) {
+        for (uint32_t i = 0; i < nargs; i++) (void)lower_rvalue(c, kid(e, i + 1));
+        return cm_const_null(c->module, cm_ty_ptr(c->module, 0));
+    }
+
+    #undef BIS
+    *handled = false;
+    return nullptr;
+}
+
 static const cm_value *lower_call(cm_lower_ctx *c, cm_ast_node *e) {
     // kid[0] is the callee (often wrapped in an implicit fn->ptr conv); the rest
     // are the arguments.
     cm_ast_node *callee = kid(e, 0);
     if (!callee) { lower_errf(c, e, "call (no callee)"); return nullptr; }
+
+    // GNU __builtin_* intrinsics: sema gives these a __builtin_ name + a result
+    // type. Intercept and emit the operation directly.
+    {
+        cm_ast_node *cr = callee;
+        while (cr && cr->kind == CM_AST_IMPLICIT_CONV) cr = kid(cr, 0);
+        if (cr && cr->kind == CM_AST_DECLREF) {
+            size_t nl = 0;
+            const char *nm = cm_lower_strid(c, cr->u.declref.name, &nl);
+            if (nm && nl > 10 && memcmp(nm, "__builtin_", 10) == 0) {
+                bool handled = false;
+                const cm_value *r = lower_builtin(c, e, nm + 10, nl - 10, &handled);
+                if (handled) return r;
+            }
+        }
+    }
 
     // Unwrap implicit-conv around the callee to reach the underlying expression
     // (the source-level fn->ptr decay, etc.).
@@ -1350,6 +1576,15 @@ static const cm_value *lower_call(cm_lower_ctx *c, cm_ast_node *e) {
     }
     const cm_type *fnty = map_type(c, fe_callee, e);
     if (!fnty) return nullptr;
+
+    // K&R / unprototyped callee: the declared type carries no parameter info, so
+    // a call may legitimately pass any number of arguments (C 6.5.2.2p6, default
+    // argument promotions apply). Model the CALL's signature as variadic with
+    // zero fixed params so the IR verifier accepts the actual argument count and
+    // the backend ABI lowers each promoted argument positionally.
+    if (fnty->kind == CM_TY_FUNC && fe_callee->u.func.unprototyped) {
+        fnty = cm_ty_func(c->module, fnty->u.fn.ret, nullptr, 0, /*variadic=*/true);
+    }
 
     // Direct call: the callee is a plain reference whose canonical type is a
     // function (not a function-pointer object). Emit a global symbol reference so
@@ -1865,6 +2100,43 @@ static const cm_value *lower_rvalue(cm_lower_ctx *c, cm_ast_node *e) {
         case CM_AST_COMMA: {
             (void)lower_rvalue(c, kid(e, 0));
             return lower_rvalue(c, kid(e, 1));
+        }
+        case CM_AST_STMT_EXPR: {
+            // GNU ({ stmts; value; }): lower the compound body; the construct's
+            // value is the rvalue of the final expression-statement (if any).
+            cm_ast_node *body = kid(e, 0);
+            if (!body || body->kind != CM_AST_COMPOUND) {
+                lower_errf(c, e, "stmt-expr (malformed body)");
+                return nullptr;
+            }
+            uint32_t mark = c->nbinds;             // scope enter
+            const cm_value *val = nullptr;
+            for (uint32_t i = 0; i < body->kid_count; i++) {
+                cm_ast_node *bi = body->kids[i];
+                bool is_last = (i + 1 == body->kid_count);
+                if (cur_terminated(c) && !stmt_is_label(bi)) continue;
+                if (is_last && bi && bi->kind == CM_AST_EXPR_STMT &&
+                    bi->kid_count > 0 && bi->kids[0]) {
+                    val = lower_rvalue(c, bi->kids[0]);
+                    if (!val && !c->had_error) {
+                        lower_errf(c, e, "stmt-expr (value)");
+                        return nullptr;
+                    }
+                } else {
+                    if (lower_stmt(c, bi) != CM_OK) return nullptr;
+                }
+            }
+            c->nbinds = mark;                      // scope leave
+            return val;
+        }
+        case CM_AST_LABEL_ADDR: {
+            // &&label (GNU): encode as the label's stable index, as a void*. The
+            // matching `goto *e` switches on this integer over the label blocks.
+            uint32_t idx = addr_label_index(c, e->u.declref.name);
+            const cm_type *iptr = cm_ty_int(c->module, 64);
+            const cm_type *pty  = cm_ty_ptr(c->module, 0);
+            const cm_value *iv = cm_const_int_u64(c->module, iptr, idx);
+            return cm_build_cast(c->b, CM_OP_INTTOPTR, iv, pty);
         }
         case CM_AST_ERROR:
             lower_errf(c, e, "error node");
@@ -2867,6 +3139,92 @@ static cm_status lower_return(cm_lower_ctx *c, cm_ast_node *s) {
     return CM_OK;
 }
 
+// ---------------------------------------------------------------------------
+// GNU extended inline asm. Lower each output operand to its destination pointer
+// (an lvalue address) and each input to a value; emit a CM_OP_INLINE_ASM block
+// carrying the template + per-operand constraints + clobbers + asm-goto labels.
+// The backend allocates registers for the constrained operands, substitutes the
+// %N/%[name] placeholders, emits the opaque asm text, and (for register outputs)
+// stores the result register back through the destination pointer.
+// ---------------------------------------------------------------------------
+static cm_status lower_asm(cm_lower_ctx *c, cm_ast_node *s) {
+    cm_asm_data *d = s->u.asm_.data;
+    if (!d) return CM_OK;
+    uint32_t no = d->noutputs, ni = d->ninputs;
+    uint32_t ncon = no + ni;
+    cm_ir_asm *ia = cm_arena_alloc(c->arena, sizeof *ia, alignof(cm_ir_asm));
+    *ia = (cm_ir_asm){ .templ = d->templ ? d->templ : "",
+                       .is_volatile = s->u.asm_.is_volatile };
+    cm_asm_constraint *cons = ncon
+        ? cm_arena_alloc(c->arena, (size_t)ncon * sizeof *cons, alignof(cm_asm_constraint))
+        : nullptr;
+    const cm_value **ops = ncon
+        ? cm_arena_alloc(c->arena, (size_t)ncon * sizeof(const cm_value *),
+                         alignof(const cm_value *))
+        : nullptr;
+    uint32_t nops = 0;
+
+    // Outputs: operand[k] = destination pointer; constraint records type/name.
+    for (uint32_t i = 0; i < no; i++) {
+        cm_asm_operand *o = &d->outputs[i];
+        const cm_type *obj = nullptr; uint32_t al = 0;
+        const cm_value *addr = o->expr ? lower_lvalue(c, o->expr, &obj, &al) : nullptr;
+        if (!addr) { lower_errf(c, s, "asm output operand (not an lvalue)"); return CM_ERR_UNSUPPORTED; }
+        cons[i] = (cm_asm_constraint){
+            .str = o->constraint ? o->constraint : "",
+            .symname = (o->symname != CM_STRID_NONE)
+                ? cm_lower_strid(c, o->symname, nullptr) : nullptr,
+            .type = (o->expr && o->expr->type) ? map_type(c, o->expr->type, o->expr) : nullptr,
+            .is_output = true, .tied_to = -1,
+        };
+        const char *cs = cons[i].str;
+        for (const char *q = cs; *q; q++) if (*q == '&') cons[i].early_clobber = true;
+        ops[nops++] = addr;
+    }
+    // Inputs: operand[no+k] = value. A numeric constraint ("0".."9") ties to the
+    // matching output operand and shares its register.
+    for (uint32_t i = 0; i < ni; i++) {
+        cm_asm_operand *in = &d->inputs[i];
+        const cm_value *v = in->expr ? lower_rvalue(c, in->expr) : nullptr;
+        if (!v) { lower_errf(c, s, "asm input operand"); return CM_ERR_UNSUPPORTED; }
+        const char *cs = in->constraint ? in->constraint : "";
+        int tied = -1;
+        if (cs[0] >= '0' && cs[0] <= '9') tied = cs[0] - '0';
+        cons[no + i] = (cm_asm_constraint){
+            .str = cs,
+            .symname = (in->symname != CM_STRID_NONE)
+                ? cm_lower_strid(c, in->symname, nullptr) : nullptr,
+            .type = (in->expr && in->expr->type) ? map_type(c, in->expr->type, in->expr) : nullptr,
+            .is_output = false, .tied_to = tied,
+        };
+        ops[nops++] = v;
+    }
+    ia->constraints = cons; ia->nconstraints = ncon; ia->noutputs = no;
+
+    // Clobbers (already lowercased by the parser).
+    if (d->nclobbers) {
+        const char **cl = cm_arena_alloc(c->arena,
+            (size_t)d->nclobbers * sizeof(const char *), alignof(const char *));
+        for (uint32_t i = 0; i < d->nclobbers; i++) cl[i] = d->clobbers[i];
+        ia->clobbers = cl; ia->nclobbers = d->nclobbers;
+    }
+    // asm-goto labels -> target blocks.
+    if (d->nlabels) {
+        cm_block **lb = cm_arena_alloc(c->arena,
+            (size_t)d->nlabels * sizeof(cm_block *), alignof(cm_block *));
+        const char **ln = cm_arena_alloc(c->arena,
+            (size_t)d->nlabels * sizeof(const char *), alignof(const char *));
+        for (uint32_t i = 0; i < d->nlabels; i++) {
+            lb[i] = label_block(c, d->labels[i]);
+            ln[i] = cm_lower_strid(c, d->labels[i], nullptr);
+        }
+        ia->labels = lb; ia->labelnames = ln; ia->nlabels = d->nlabels;
+    }
+
+    cm_build_inline_asm(c->b, ia, ops, nops);
+    return CM_OK;
+}
+
 static cm_status lower_stmt(cm_lower_ctx *c, cm_ast_node *s) {
     if (!s) return CM_OK;
     // -g: stamp every instruction this statement lowers to with the statement's
@@ -2939,6 +3297,41 @@ static cm_status lower_stmt(cm_lower_ctx *c, cm_ast_node *s) {
             if (body) return lower_stmt(c, body);
             return CM_OK;
         }
+        case CM_AST_INDIRECT_GOTO: {
+            // GNU computed goto `goto *e;` — e is a label address (void*) encoded
+            // as a label index. Switch on the index over every address-taken
+            // label's block; an out-of-range value is undefined (-> unreachable).
+            cm_ast_node *e = kid(s, 0);
+            const cm_value *pv = e ? lower_rvalue(c, e) : nullptr;
+            if (!pv) { lower_errf(c, s, "computed goto (operand)"); return CM_ERR_UNSUPPORTED; }
+            const cm_type *iN = cm_ty_int(c->module, 64);
+            const cm_value *idx = pv;
+            if (cm_value_type(pv) != iN) {
+                // void*/pointer -> integer index.
+                const cm_type *pt = cm_value_type(pv);
+                if (pt && pt->kind == CM_TY_PTR)
+                    idx = cm_build_cast(c->b, CM_OP_PTRTOINT, pv, iN);
+                else
+                    idx = lower_conv(c, e, pv, e->type, e->type);
+            }
+            cm_block *unreach = mk_block(c, "indgoto.unreach");
+            cm_switch_case *cases = c->n_addr_labels
+                ? cm_arena_alloc(c->arena,
+                    (size_t)c->n_addr_labels * sizeof *cases,
+                    alignof(cm_switch_case))
+                : nullptr;
+            for (uint32_t i = 0; i < c->n_addr_labels; i++) {
+                cases[i].cval = cm_const_int_u64(c->module, iN, i);
+                cases[i].dest = label_block(c, c->addr_labels[i]);
+            }
+            cm_build_switch(c->b, idx, unreach, cases, c->n_addr_labels);
+            cm_builder_set_insert(c->b, unreach);
+            cm_build_unreachable(c->b);
+            cm_builder_set_insert(c->b, mk_block(c, "indgoto.after"));
+            return CM_OK;
+        }
+        case CM_AST_ASM_STMT:
+            return lower_asm(c, s);
         case CM_AST_VAR_DECL:
             return lower_var_decl(c, s);
         case CM_AST_ERROR:
@@ -3000,6 +3393,8 @@ static cm_status lower_function(cm_lower_ctx *c, cm_ast_node *fd) {
     c->func = f; c->b = b; c->entry = entry;
     c->break_target = nullptr; c->continue_target = nullptr;
     c->nlabels = 0;   // C labels are function-scoped; reset per function.
+    c->n_addr_labels = 0;   // address-taken-label set is per-function.
+    scan_addr_labels(c, body);   // enumerate all &&label before lowering.
     uint32_t mark = c->nbinds;
 
     cm_builder_set_insert(b, entry);

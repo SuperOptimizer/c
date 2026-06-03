@@ -81,5 +81,10 @@ void cm_build_condbr(cm_builder *b, const cm_value *cond, cm_block *t, cm_block 
 void cm_build_switch(cm_builder *b, const cm_value *v, cm_block *default_dest,
                      const cm_switch_case *cases, uint32_t ncases);
 void cm_build_unreachable(cm_builder *b);
+// GNU extended inline asm. `payload` is arena-owned (constraints/clobbers/labels);
+// `ops` are the output destination pointers (first payload->noutputs) followed by
+// the input values.
+void cm_build_inline_asm(cm_builder *b, const cm_ir_asm *payload,
+                         const cm_value *const *ops, uint32_t nops);
 
 #endif // CM_IR_CM_IRBUILDER_H

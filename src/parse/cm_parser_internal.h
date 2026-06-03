@@ -81,6 +81,9 @@ void cm_p_recover_to_sync(cm_parser *p);
 // directly, so recovery accounting stays centralized.)
 void cm_p_error(cm_parser *p, cm_range range, const char *msg);
 
+// Emit a grouped parser WARNING (subject to -W<group>/-Wno-<group>/-Werror).
+void cm_p_warn_group(cm_parser *p, cm_range range, uint32_t group, const char *msg);
+
 // Reclassify the current IDENT token as TYPEDEF_NAME if the scope says so (§6.2).
 // Called by the type-specifier and cast/sizeof lookahead paths.
 [[nodiscard]] bool cm_p_ident_is_typedef(cm_parser *p, cm_token tok);

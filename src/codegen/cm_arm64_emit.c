@@ -7,6 +7,8 @@
 // through cm_textout for determinism (no host printf reaching output).
 #include "cm_arm64.h"
 
+#include <string.h>
+
 #include "cm_ir.h"
 #include "cm_bytesink.h"
 #include "cm_textout.h"
@@ -102,7 +104,69 @@ static void emit_mem(cm_bytes *o, const cm_mem *m) {
 // ---------------------------------------------------------------------------
 // per-instruction emission
 // ---------------------------------------------------------------------------
+// Print one inline-asm operand register/immediate. `force`: 'w'(32)/'x'(64)/0.
+static void a64_asm_op(cm_bytes *o, const cm_asm_mop *mo, char force) {
+    if (mo->is_imm) { cm_text_putc(o, '#'); cm_text_i64(o, mo->imm); return; }
+    char letter = force ? force : ((mo->size && mo->size <= 4) ? 'w' : 'x');
+    cm_text_putc(o, letter);
+    cm_text_u64(o, mo->preg);
+}
+static int a64_op_by_name(const cm_mir_asm *ma, const char *nm, size_t len) {
+    for (uint32_t i = 0; i < ma->nops; i++)
+        if (ma->ops[i].symname && strlen(ma->ops[i].symname) == len &&
+            memcmp(ma->ops[i].symname, nm, len) == 0) return (int)i;
+    return -1;
+}
+// GNU extended inline asm (arm64): substitute %N / %w0 / %x0 / %[name] / %lN.
+void cm_arm64_inline_asm_text(cm_bytes *o, const cm_mir_func *mf,
+                              const cm_mir_asm *ma) {
+    cm_text_putc(o, '\t');
+    for (const char *p = ma->templ; *p; ) {
+        char ch = *p;
+        if (ch == '\n') { cm_text_puts(o, "\n\t"); p++; continue; }
+        if (ch != '%') { cm_text_putc(o, ch); p++; continue; }
+        p++; char m = *p;
+        if (m == '%') { cm_text_putc(o, '%'); p++; continue; }
+        if (m == '=') { p++; continue; }
+        char force = 0; bool is_label = false;
+        if (m == 'l') { is_label = true; p++; m = *p; }
+        else if (m == 'w') { force = 'w'; p++; m = *p; }
+        else if (m == 'x') { force = 'x'; p++; m = *p; }
+        if (m == '[') {
+            p++; const char *nm = p;
+            while (*p && *p != ']') p++;
+            size_t len = (size_t)(p - nm);
+            if (*p == ']') p++;
+            if (is_label) {
+                for (uint32_t i = 0; i < ma->nlabels; i++)
+                    if (ma->labelnames[i] && strlen(ma->labelnames[i]) == len &&
+                        memcmp(ma->labelnames[i], nm, len) == 0) {
+                        emit_block_label(o, mf, ma->labels[i]); break;
+                    }
+            } else {
+                int oi = a64_op_by_name(ma, nm, len);
+                if (oi >= 0) a64_asm_op(o, &ma->ops[oi], force);
+            }
+            continue;
+        }
+        if (m >= '0' && m <= '9') {
+            uint32_t idx = 0;
+            while (*p >= '0' && *p <= '9') { idx = idx*10 + (uint32_t)(*p-'0'); p++; }
+            if (is_label) { if (idx < ma->nlabels) emit_block_label(o, mf, ma->labels[idx]); }
+            else if (idx < ma->nops) a64_asm_op(o, &ma->ops[idx], force);
+            continue;
+        }
+        cm_text_putc(o, '%');
+        if (m) { cm_text_putc(o, m); p++; }
+    }
+}
+
 static void emit_inst(cm_bytes *o, const cm_mir_func *mf, const cm_mir_inst *in, int32_t fs) {
+    if (in->op == A64_INLINEASM) {
+        cm_arm64_inline_asm_text(o, mf, (const cm_mir_asm *)in->aux);
+        cm_text_putc(o, '\n');
+        return;
+    }
     cm_text_puts(o, "\t");
     const cm_mop *ops = in->operands;
 

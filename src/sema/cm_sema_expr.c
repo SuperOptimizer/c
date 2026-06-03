@@ -21,6 +21,7 @@
 
 #include "cm_sema_const.h"
 #include "cm_panic.h"
+#include "cm_wgroups.h"
 
 // ===========================================================================
 // Small helpers.
@@ -195,6 +196,7 @@ static bool is_null_pointer_constant(cm_sema *s, cm_ast_node *e) {
 // node passed in (when a decay/conversion wraps it).
 // ===========================================================================
 static cm_status type_expr(cm_sema *s, cm_ast_node *expr, cm_ast_node **out);
+static bool sema_try_builtin(cm_sema *s, cm_ast_node *expr, cm_status *out);
 
 // Type a child in place: type kid[i], then store the (possibly wrapped) result
 // back into the parent's kid slot. Returns the typed child node.
@@ -484,6 +486,22 @@ static cm_status type_binary(cm_sema *s, cm_ast_node *n) {
         bool l_arith = lt && cm_type_is_arithmetic(lt);
         bool r_arith = rt && cm_type_is_arithmetic(rt);
         if (l_arith && r_arith) {
+            // -Wsign-compare (-Wextra): comparing a signed and an unsigned
+            // integer is a classic kernel-class bug (the signed side converts to
+            // unsigned, so a negative value compares large). Warn when the two
+            // operands differ in signedness and neither is a constant that fits
+            // the other's range (we keep it simple: any signed/unsigned mix).
+            uint16_t lw, rw; bool lsgn, rsgn;
+            if (cm_sema_int_repr(s, lt, &lw, &lsgn) &&
+                cm_sema_int_repr(s, rt, &rw, &rsgn) && lsgn != rsgn) {
+                cm_diag_engine *dg = cm_sema_diag(s);
+                cm_diag_builder b = cm_diag_engine_begin(
+                    dg, CM_SEV_WARNING, CM_DIAG_SEMA_EXPR,
+                    CM_WG_SIGN_COMPARE, false, n->range.begin,
+                    CM_SV("comparison of integers of different signedness"));
+                cm_diag_span_primary(&b, n->range, CM_SV(""));
+                (void)cm_diag_engine_emit(dg, &b);
+            }
             (void)apply_uac(s, n, 0, 1);
             n->type = type_int(s);
             return CM_OK;
@@ -668,6 +686,183 @@ static cm_type *find_member(cm_sema *s, cm_type *rec, cm_strid name) {
         }
     }
     return nullptr;
+}
+
+// ===========================================================================
+// GNU __builtin_* handling (docs/04). Called from the CM_AST_CALL case when the
+// callee is a bare identifier spelled __builtin_*. Returns true if `expr` was a
+// recognized builtin (writing the resulting cm_status into *out); false to fall
+// through to ordinary call typing (covers __builtin names cm models as real libc
+// functions, e.g. __builtin_strlen, and any unknown __builtin_*).
+//
+// Two flavors:
+//   * fold-in-sema: the node is rewritten in place (to an int/operand) and needs
+//     no codegen support (expect/constant_p/types_compatible_p/choose_expr/
+//     offsetof reuse).
+//   * intrinsic: the call keeps its __builtin_ name and is given a result type;
+//     cm_lower.c recognizes the name and emits the operation
+//     (clz/ctz/popcount/ffs/bswap*/unreachable/trap/memcpy/memset/...).
+// ===========================================================================
+
+// Rewrite `expr` in place into an int-typed integer literal with value `v`.
+static void rewrite_to_int(cm_sema *s, cm_ast_node *expr, uint64_t v) {
+    expr->kind = CM_AST_INT_LIT;
+    expr->kids = nullptr;
+    expr->kid_count = 0;
+    expr->u.lit = (cm_literal){ 0 };
+    expr->u.lit.v.u64 = v;
+    expr->type = type_int(s);
+}
+
+// Synthesize a function type `ret (params...)` in the type-context arena and set
+// it on the callee declref so the call types/lowers as a direct intrinsic call.
+static void set_callee_fnty(cm_sema *s, cm_ast_node *expr, cm_type *ret,
+                            cm_type **params, uint32_t nparams, bool variadic) {
+    cm_type_ctx *tc = cm_sema_types(s);
+    cm_param *fp = nullptr;
+    if (nparams) {
+        fp = cm_arena_alloc(cm_type_ctx_arena(tc), nparams * sizeof *fp,
+                            alignof(cm_param));
+        for (uint32_t i = 0; i < nparams; i++)
+            fp[i] = (cm_param){ .name = CM_STRID_NONE, .type = params[i],
+                                .attrs = nullptr };
+    }
+    cm_type *fnty = cm_type_function(tc, ret, fp, nparams, variadic,
+                                     /*unprototyped=*/false);
+    expr->kids[0]->type = fnty;
+}
+
+static bool sema_try_builtin(cm_sema *s, cm_ast_node *expr, cm_status *out) {
+    cm_ast_node *callee = expr->kids[0];
+    size_t nlen = 0;
+    const char *nm = cm_intern_str(cm_sema_interner(s), callee->u.declref.name,
+                                   &nlen);
+    if (!nm || nlen < 10 || memcmp(nm, "__builtin_", 10) != 0) return false;
+    const char *b = nm + 10;            // the part after __builtin_
+    size_t blen = nlen - 10;
+    uint32_t nargs = expr->kid_count > 0 ? expr->kid_count - 1 : 0;
+
+    #define BNAME(lit) (blen == sizeof(lit) - 1 && memcmp(b, lit, blen) == 0)
+
+    cm_type_ctx *tc = cm_sema_types(s);
+
+    // --- __builtin_expect(exp, c): value is `exp` (long). Type the args, then
+    //     replace the call subtree with its first argument (no runtime cost). ---
+    if (BNAME("expect") || BNAME("expect_with_probability")) {
+        for (uint32_t a = 0; a < nargs; a++) (void)type_child_rvalue(s, expr, a + 1);
+        cm_ast_node *arg0 = nargs >= 1 ? expr->kids[1] : nullptr;
+        if (arg0) { *expr = *arg0; }      // become the first argument expression
+        else { rewrite_to_int(s, expr, 0); }
+        *out = CM_OK; return true;
+    }
+
+    // --- __builtin_constant_p(x): conservatively 0 (valid: a non-constant). ---
+    if (BNAME("constant_p")) {
+        for (uint32_t a = 0; a < nargs; a++) (void)type_child_rvalue(s, expr, a + 1);
+        uint64_t v = 0;
+        if (nargs >= 1 && expr->kids[1]) {
+            cm_const_value cv;
+            if (cm_sema_fold(s, expr->kids[1], /*require_int=*/false,
+                             /*emit=*/false, &cv) && cv.kind == CM_CV_INT)
+                v = 1;
+        }
+        rewrite_to_int(s, expr, v);
+        *out = CM_OK; return true;
+    }
+
+    // --- __builtin_types_compatible_p(t1, t2): a constant 0/1. The arguments are
+    //     type-names parsed as expressions carrying a type. ---
+    if (BNAME("types_compatible_p")) {
+        cm_type *t1 = nargs >= 1 && expr->kids[1]
+                      ? sema_resolve_type(s, expr->kids[1]->type) : nullptr;
+        cm_type *t2 = nargs >= 2 && expr->kids[2]
+                      ? sema_resolve_type(s, expr->kids[2]->type) : nullptr;
+        bool compat = t1 && t2 &&
+            cm_type_compatible(tc, t1, t2, cm_sema_is_c23(s));
+        rewrite_to_int(s, expr, compat ? 1u : 0u);
+        *out = CM_OK; return true;
+    }
+
+    // --- __builtin_choose_expr(c, a, b): a compile-time selection; c is an ICE.
+    //     The unchosen arm is not evaluated/typed. ---
+    if (BNAME("choose_expr")) {
+        bool pick_a = false;
+        if (nargs >= 1 && expr->kids[1]) {
+            cm_const_value cv;
+            if (cm_sema_fold(s, expr->kids[1], /*require_int=*/true,
+                             /*emit=*/false, &cv) && cv.kind == CM_CV_INT)
+                pick_a = cm_apint_to_u64(cv.i) != 0;
+        }
+        cm_ast_node *chosen = pick_a ? (nargs >= 2 ? expr->kids[2] : nullptr)
+                                     : (nargs >= 3 ? expr->kids[3] : nullptr);
+        if (chosen) {
+            cm_ast_node *o = chosen;
+            (void)type_expr(s, chosen, &o);
+            *expr = *o;
+        } else {
+            rewrite_to_int(s, expr, 0);
+        }
+        *out = CM_OK; return true;
+    }
+
+    // --- __builtin_unreachable() / __builtin_trap(): void; lowered as intrinsic.
+    if (BNAME("unreachable") || BNAME("trap")) {
+        set_callee_fnty(s, expr, builtin(s, CM_TYPE_VOID), nullptr, 0, false);
+        expr->type = builtin(s, CM_TYPE_VOID);
+        *out = CM_OK; return true;
+    }
+
+    // --- bit builtins: clz/ctz/popcount/ffs (int family) -> int;
+    //     bswap16/32/64 -> the matching unsigned width. Lowered as intrinsics. ---
+    {
+        struct { const char *nm; cm_type_kind argk; cm_type_kind retk; } bt[] = {
+            { "clz",   CM_TYPE_UINT,   CM_TYPE_INT },
+            { "clzl",  CM_TYPE_ULONG,  CM_TYPE_INT },
+            { "clzll", CM_TYPE_ULLONG, CM_TYPE_INT },
+            { "ctz",   CM_TYPE_UINT,   CM_TYPE_INT },
+            { "ctzl",  CM_TYPE_ULONG,  CM_TYPE_INT },
+            { "ctzll", CM_TYPE_ULLONG, CM_TYPE_INT },
+            { "popcount",   CM_TYPE_UINT,   CM_TYPE_INT },
+            { "popcountl",  CM_TYPE_ULONG,  CM_TYPE_INT },
+            { "popcountll", CM_TYPE_ULLONG, CM_TYPE_INT },
+            { "ffs",   CM_TYPE_INT,    CM_TYPE_INT },
+            { "ffsl",  CM_TYPE_LONG,   CM_TYPE_INT },
+            { "ffsll", CM_TYPE_LLONG,  CM_TYPE_INT },
+            { "bswap16", CM_TYPE_USHORT, CM_TYPE_USHORT },
+            { "bswap32", CM_TYPE_UINT,   CM_TYPE_UINT },
+            { "bswap64", CM_TYPE_ULLONG, CM_TYPE_ULLONG },
+        };
+        for (size_t i = 0; i < sizeof bt / sizeof bt[0]; i++) {
+            size_t l = strlen(bt[i].nm);
+            if (blen == l && memcmp(b, bt[i].nm, l) == 0) {
+                cm_type *at = builtin(s, bt[i].argk);
+                cm_type *rt = builtin(s, bt[i].retk);
+                for (uint32_t a = 0; a < nargs; a++) {
+                    cm_ast_node *arg = type_child_rvalue(s, expr, a + 1);
+                    if (arg) set_kid(expr, a + 1, convert_to(s, arg, at));
+                }
+                cm_type *p1 = at;
+                set_callee_fnty(s, expr, rt, &p1, 1, false);
+                expr->type = rt;
+                *out = CM_OK; return true;
+            }
+        }
+    }
+
+    // --- __builtin_return_address(n)/__builtin_frame_address(n) -> void*. ---
+    if (BNAME("return_address") || BNAME("frame_address")) {
+        for (uint32_t a = 0; a < nargs; a++) (void)type_child_rvalue(s, expr, a + 1);
+        cm_type *vp = cm_type_pointer(tc, builtin(s, CM_TYPE_VOID), 0);
+        cm_type *p1 = builtin(s, CM_TYPE_INT);
+        set_callee_fnty(s, expr, vp, &p1, 1, false);
+        expr->type = vp;
+        *out = CM_OK; return true;
+    }
+
+    #undef BNAME
+    // Not a builtin we special-case: defer to ordinary call typing (this covers
+    // __builtin_strlen and any __builtin the platform headers alias to a libc fn).
+    return false;
 }
 
 // ===========================================================================
@@ -943,6 +1138,56 @@ static cm_status type_expr(cm_sema *s, cm_ast_node *expr, cm_ast_node **out) {
         }
 
         case CM_AST_CALL: {
+            // GNU __builtin_* intercept: if the callee is a bare identifier named
+            // __builtin_..., try to handle it as a compiler builtin (which may
+            // rewrite `expr` in place, fold it, or set a function type so it
+            // lowers as an intrinsic). Done BEFORE typing the callee so an
+            // unresolved __builtin name does not diagnose "undeclared identifier".
+            if (expr->kid_count > 0 && expr->kids[0] &&
+                expr->kids[0]->kind == CM_AST_DECLREF) {
+                cm_status bst;
+                if (sema_try_builtin(s, expr, &bst)) return bst;
+            }
+            // Implicit function declaration (C89/K&R, <= gnu17): a call to an
+            // undeclared bare identifier implicitly declares `extern int id();`
+            // (an unprototyped function returning int). Warn under -Wall; error
+            // under C23 (where the rule was removed). This is pervasive in old
+            // kernel/Unix sources that omit prototypes.
+            if (expr->kid_count > 0 && expr->kids[0] &&
+                expr->kids[0]->kind == CM_AST_DECLREF) {
+                cm_strid cn = expr->kids[0]->u.declref.name;
+                uint32_t cdepth;
+                cm_sema_sym *csym = cm_sema_lookup(s, CM_NS_ORDINARY, cn, &cdepth);
+                const cm_langopts *clo = cm_sema_langopts(s);
+                if ((!csym || !csym->type) && clo && clo->std <= CM_STD_C17) {
+                    cm_type_ctx *tc = cm_sema_types(s);
+                    cm_type *rt = builtin(s, CM_TYPE_INT);
+                    cm_type *fnty = cm_type_function(tc, rt, nullptr, 0,
+                                                     /*variadic=*/false,
+                                                     /*unprototyped=*/true);
+                    // Declare it in the current scope with external linkage
+                    // (implicit declarations name an extern function; the linker
+                    // resolves it, per C89 6.3.2.2 / GNU practice).
+                    cm_sema_sym *isym = cm_sema_declare(s, CM_NS_ORDINARY,
+                                                        cn, expr->kids[0]);
+                    if (isym) {
+                        isym->type = fnty;
+                        isym->linkage = CM_LINK_EXTERNAL;
+                        isym->duration = CM_SD_STATIC;
+                    }
+                    size_t nlen = 0;
+                    const char *nm = cm_intern_str(cm_sema_interner(s), cn, &nlen);
+                    cm_diag_engine *dg = cm_sema_diag(s);
+                    cm_diag_builder b = cm_diag_engine_begin(
+                        dg, CM_SEV_WARNING, CM_DIAG_SEMA_EXPR,
+                        CM_WG_IMPLICIT_FUNCTION, false, expr->kids[0]->range.begin,
+                        CM_SV("implicit declaration of function"));
+                    cm_diag_span_primary(&b, expr->kids[0]->range, CM_SV(""));
+                    cm_diag_arg_tok(&b, (cm_strview){ .ptr = nm, .len = nlen });
+                    (void)cm_diag_engine_emit(dg, &b);
+                    expr->kids[0]->type = fnty;
+                }
+            }
             // kid[0] is the callee; remaining kids are arguments.
             cm_ast_node *callee = type_child_rvalue(s, expr, 0);
             cm_type *ct = callee ? node_canon(s, callee) : nullptr;
@@ -1117,7 +1362,16 @@ static cm_status type_expr(cm_sema *s, cm_ast_node *expr, cm_ast_node **out) {
             // checker owns the body; here we just route it and leave type pending
             // -> int if unknown. We do not re-walk to avoid double-checking; the
             // driver/stmt area types the body.
-            (void)sema_check_stmt(s, expr->kid_count > 0 ? expr->kids[0] : nullptr);
+            cm_ast_node *body = expr->kid_count > 0 ? expr->kids[0] : nullptr;
+            (void)sema_check_stmt(s, body);
+            // The value/type of ({ ... }) is that of the last block-item if it is
+            // an expression-statement; otherwise the construct has type void.
+            if (body && body->kind == CM_AST_COMPOUND && body->kid_count > 0) {
+                cm_ast_node *last = body->kids[body->kid_count - 1];
+                if (last && last->kind == CM_AST_EXPR_STMT &&
+                    last->kid_count > 0 && last->kids[0] && last->kids[0]->type)
+                    expr->type = last->kids[0]->type;
+            }
             if (!expr->type) expr->type = builtin(s, CM_TYPE_VOID);
             return CM_OK;
         }

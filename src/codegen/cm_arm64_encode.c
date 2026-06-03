@@ -19,6 +19,10 @@
 #include "cm_mir.h"
 #include "cm_target.h"
 #include "cm_arm64.h"
+#include "cm_objemit.h"
+#include "cm_bytesink.h"
+#include "cm_textout.h"
+#include "../as/cm_asm_parse.h"
 
 enum { E_X29 = 29, E_X30 = 30, E_SP = 31, E_XZR = 31 };
 
@@ -170,6 +174,77 @@ static uint32_t enc_fldst(uint32_t size, bool load, uint32_t rt, uint32_t rn, in
     uint32_t scaled = (uint32_t)disp >> (size == 3 ? 3 : 2);
     return (size << 30) | 0x3D000000u | (load ? 0x00400000u : 0u)
          | ((scaled & 0xFFF) << 10) | (rn << 5) | rt;
+}
+
+// GNU extended inline asm in the object path: assemble the substituted UAL text
+// via the shared assembler, then splice its .text words. A reference to a local
+// block label (asm-goto target ".L<fn>_<n>") becomes an intra-function branch
+// fixup; other symbol relocations are forwarded.
+static cm_status enc_a64_inline_asm(a64_enc *e, const cm_mir_inst *in,
+                                    a64_branch **brs, size_t *nbr, size_t *brcap) {
+    const cm_mir_asm *ma = (const cm_mir_asm *)in->aux;
+    if (!ma) return CM_OK;
+    cm_bytes txt; cm_bytes_init(&txt, e->arena);
+    cm_arm64_inline_asm_text(&txt, e->f, ma);
+    cm_text_putc(&txt, '\n'); cm_put_u8(&txt, 0);
+    const char *text = (const char *)txt.data;
+    cm_asm_options opt = { .target = CM_ASM_AARCH64, .intel_syntax = false };
+    cm_emit_unit u; memset(&u, 0, sizeof u);
+    cm_status s = cm_asm_parse(e->arena, &opt, "<inline-asm>",
+                               (const uint8_t *)text, strlen(text), &u, nullptr);
+    if (s != CM_OK) return s;
+    const cm_emit_section *tx = nullptr; uint32_t tidx = 0;
+    for (size_t i = 0; i < u.nsec; i++)
+        if (u.secs[i].is_code && u.secs[i].name && !strcmp(u.secs[i].name, ".text")) {
+            tx = &u.secs[i]; tidx = (uint32_t)i; break;
+        }
+    if (!tx || !tx->data) return CM_OK;
+    size_t base_word = e->buf.len;             // current word offset
+    for (size_t i = 0; i + 4 <= tx->size; i += 4) {
+        uint32_t w = (uint32_t)tx->data[i] | ((uint32_t)tx->data[i+1]<<8) |
+                     ((uint32_t)tx->data[i+2]<<16) | ((uint32_t)tx->data[i+3]<<24);
+        buf_word(&e->buf, w);
+    }
+    for (size_t i = 0; i < u.nreloc; i++) {
+        const cm_emit_reloc *r = &u.relocs[i];
+        if (r->section != tidx || r->sym >= u.nsym) continue;
+        const char *nm = u.syms[r->sym].name;
+        if (!nm) continue;
+        size_t word_idx = base_word + (size_t)(r->offset / 4);
+        bool local = false;
+        for (uint32_t bi = 0; bi < e->f->nblocks; bi++) {
+            // The arm64 emitter ALWAYS synthesizes block labels as ".L<fn>_<idx>"
+            // (cm_arm64_emit.c emit_block_label), ignoring the block's CMIR name;
+            // reconstruct that exact spelling to match the asm-goto reloc target.
+            char lbuf[128];
+            {
+                size_t pos = 0;
+                lbuf[pos++]='.'; lbuf[pos++]='L';
+                const char *fn = e->f->name ? e->f->name : "";
+                for (; *fn && pos < sizeof lbuf - 16; fn++) lbuf[pos++] = *fn;
+                lbuf[pos++]='_';
+                uint32_t id = e->f->blocks[bi]->index; char tmp[12]; int tn=0;
+                if (id==0) tmp[tn++]='0'; else { while(id){tmp[tn++]=(char)('0'+id%10); id/=10;} }
+                for (int k=tn-1;k>=0;k--) lbuf[pos++]=tmp[k];
+                lbuf[pos]='\0';
+            }
+            const char *bl = lbuf;
+            if (bl && !strcmp(bl, nm)) {
+                if (*nbr == *brcap) {
+                    size_t nc = *brcap ? *brcap*2 : 8;
+                    a64_branch *nb = cm_arena_alloc(e->arena, nc*sizeof *nb, alignof(a64_branch));
+                    if (*nbr) memcpy(nb, *brs, *nbr*sizeof *nb);
+                    *brs = nb; *brcap = nc;
+                }
+                (*brs)[(*nbr)++] = (a64_branch){ word_idx, bi, false };
+                local = true; break;
+            }
+        }
+        if (local) continue;
+        uint32_t sym = e->env->resolve_sym(e->env->ctx, nm);
+        add_fix(e, word_idx, sym, r->kind, r->addend);
+    }
+    return CM_OK;
 }
 
 cm_status cm_arm64_encode_func(const cm_mir_func *cf, const cm_mc_sink *sink,
@@ -512,6 +587,8 @@ cm_status cm_arm64_encode_func(const cm_mir_func *cf, const cm_mc_sink *sink,
                              | op_reg(f, &in->operands[0]));
                     break;
                 }
+                case A64_INLINEASM:
+                    s = enc_a64_inline_asm(&e, in, &brs, &nbr, &brcap); break;
                 default:
                     s = CM_ERR_UNSUPPORTED; break;
             }

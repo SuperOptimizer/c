@@ -355,6 +355,195 @@ static cm_vreg addr_of(isel_ctx *c, cm_mir_block *b, const cm_value *ptr) {
     return materialize(c, b, ptr);
 }
 
+// ---------------------------------------------------------------------------
+// GNU extended inline asm (x86-64). For each constrained register operand we
+// PIN a physical register (a specific one for letter constraints a/b/c/d/S/D,
+// else a free caller-saved GPR for "r"), copying inputs into the pinned reg
+// before the asm and copying register outputs back to their destinations after.
+// The opaque X86_INLINEASM carries the template + the chosen-reg mapping in
+// `aux`; the emitter substitutes %N/%[name]. Clobbers + all pinned regs are the
+// instruction's implicit defs so the allocator keeps no live value in them.
+// ---------------------------------------------------------------------------
+// Letter constraint -> forced physreg (-1 if none / generic).
+static int x86_letter_reg(const char *cs) {
+    for (const char *q = cs; *q; q++) {
+        switch (*q) {
+            case 'a': return X64_RAX; case 'b': return X64_RBX;
+            case 'c': return X64_RCX; case 'd': return X64_RDX;
+            case 'S': return X64_RSI; case 'D': return X64_RDI;
+            default: break;
+        }
+    }
+    return -1;
+}
+static bool x86_constraint_is(const char *cs, char want) {
+    for (const char *q = cs; *q; q++) if (*q == want) return true;
+    return false;
+}
+
+static void isel_x86_inline_asm(isel_ctx *c, cm_mir_block *b, const cm_inst *in) {
+    const cm_ir_asm *ia = in->x.asm_;
+    if (!ia) return;
+    uint32_t ncon = ia->nconstraints;
+    uint32_t nout = ia->noutputs;
+    cm_mir_asm *ma = cm_arena_alloc(c->mf->arena, sizeof *ma, alignof(cm_mir_asm));
+    *ma = (cm_mir_asm){ .templ = ia->templ };
+    ma->ops = ncon ? cm_arena_alloc(c->mf->arena, (size_t)ncon * sizeof(cm_asm_mop),
+                                    alignof(cm_asm_mop)) : nullptr;
+    ma->nops = ncon;
+
+    // Per-operand bookkeeping. `outvreg[k]` is the vreg holding output k.
+    cm_vreg outvreg[32];
+    const cm_value *out_addr[32];
+    int out_letter[32];               // forced preg for letter-constrained outputs
+    if (nout > 32) nout = 32;
+    uint64_t implicit = 0;
+
+    // Source vregs that must survive across the asm (so the allocator keeps them
+    // off any pinned/clobbered preg): we add them as extra `use` operands.
+    cm_vreg spanv[64]; uint8_t spansz[64]; uint32_t nspan = 0;
+
+    // ---- outputs ----------------------------------------------------------
+    for (uint32_t k = 0; k < nout; k++) {
+        const cm_asm_constraint *con = &ia->constraints[k];
+        const char *cs = con->str ? con->str : "";
+        uint8_t sz = con->type ? ty_size(c->t, con->type) : 8;
+        if (sz == 0) sz = 8;
+        cm_asm_mop *mo = &ma->ops[k];
+        *mo = (cm_asm_mop){ .vreg = CM_VREG_NONE, .size = sz, .symname = con->symname };
+        out_addr[k] = in->operands[k];
+        int lr = x86_letter_reg(cs);
+        out_letter[k] = lr;
+        if (lr >= 0) {                 // forced register output (e.g. "=a")
+            mo->vreg = CM_VREG_NONE; mo->preg = (uint32_t)lr;
+            implicit |= (1ull << (uint32_t)lr);
+            outvreg[k] = CM_VREG_NONE;
+        } else {                       // generic "=r": a fresh def vreg
+            cm_vreg v = cm_mir_new_vreg(c->mf, CLS_GR);
+            mo->vreg = v; outvreg[k] = v;
+        }
+    }
+
+    // ---- inputs -----------------------------------------------------------
+    for (uint32_t k = nout; k < ncon; k++) {
+        const cm_asm_constraint *con = &ia->constraints[k];
+        const char *cs = con->str ? con->str : "";
+        uint8_t sz = con->type ? ty_size(c->t, con->type) : 8;
+        if (sz == 0) sz = 8;
+        cm_asm_mop *mo = &ma->ops[k];
+        *mo = (cm_asm_mop){ .vreg = CM_VREG_NONE, .size = sz, .symname = con->symname };
+        const cm_value *v = in->operands[k];
+
+        // Immediate ("i"/"n") with a constant value.
+        if ((x86_constraint_is(cs, 'i') || x86_constraint_is(cs, 'n')) &&
+            !x86_constraint_is(cs, 'r') && v && v->kind == CM_VAL_CONST_INT) {
+            mo->is_imm = true; mo->imm = (int64_t)cm_apint_to_u64(v->u.cint);
+            continue;
+        }
+        cm_vreg sv = materialize(c, b, v);
+        if (nspan < 64) { spanv[nspan] = sv; spansz[nspan] = sz; nspan++; }
+
+        // Tied input ("0".."9"): share the matching output's register.
+        if (con->tied_to >= 0 && (uint32_t)con->tied_to < nout) {
+            uint32_t t = (uint32_t)con->tied_to;
+            if (out_letter[t] >= 0) {
+                // Output is a forced reg: copy the input value into it.
+                mo->vreg = CM_VREG_NONE; mo->preg = (uint32_t)out_letter[t];
+                cm_mir_inst *mv = cm_mir_emit(c->mf, b, X86_MOV, 2);
+                mv->is_move = true;
+                mv->operands[0] = cm_mop_preg((uint32_t)out_letter[t], true, false, sz);
+                mv->operands[1] = cm_mop_vreg(sv, false, true, sz);
+            } else {
+                // Generic tied: reuse the output vreg by copying the input in.
+                mo->vreg = outvreg[t];
+                emit_mov(c, b, outvreg[t], sv, sz);
+            }
+            continue;
+        }
+
+        int lr = x86_letter_reg(cs);
+        if (lr >= 0) {                 // forced-register input (e.g. "a","D")
+            mo->vreg = CM_VREG_NONE; mo->preg = (uint32_t)lr;
+            implicit |= (1ull << (uint32_t)lr);
+            cm_mir_inst *mv = cm_mir_emit(c->mf, b, X86_MOV, 2);
+            mv->is_move = true;
+            mv->operands[0] = cm_mop_preg((uint32_t)lr, true, false, sz);
+            mv->operands[1] = cm_mop_vreg(sv, false, true, sz);
+        } else {                       // generic "r": use the value vreg directly
+            mo->vreg = sv;
+        }
+    }
+
+    // ---- clobbers ---------------------------------------------------------
+    for (uint32_t i = 0; i < ia->nclobbers; i++) {
+        const char *cl = ia->clobbers[i];
+        if (!cl) continue;
+        if (strcmp(cl, "memory") == 0 || strcmp(cl, "cc") == 0) continue;
+        static const char *NM[16] = { "ax","cx","dx","bx","sp","bp","si","di",
+                                      "r8","r9","r10","r11","r12","r13","r14","r15" };
+        for (int r = 0; r < 16; r++)
+            if (strstr(cl, NM[r])) { implicit |= (1ull << (uint32_t)r); break; }
+    }
+
+    // ---- asm-goto labels --------------------------------------------------
+    if (ia->nlabels) {
+        ma->labels = cm_arena_alloc(c->mf->arena, (size_t)ia->nlabels * sizeof(uint32_t),
+                                    alignof(uint32_t));
+        ma->labelnames = cm_arena_alloc(c->mf->arena,
+            (size_t)ia->nlabels * sizeof(const char *), alignof(const char *));
+        ma->nlabels = ia->nlabels;
+        for (uint32_t i = 0; i < ia->nlabels; i++) {
+            uint32_t bi = c->blk2mir[ia->labels[i]->id];
+            ma->labels[i] = bi;
+            ma->labelnames[i] = ia->labelnames ? ia->labelnames[i] : nullptr;
+            cm_mir_add_succ(c->mf, b, bi);
+        }
+    }
+    ma->has_labels = ia->nlabels > 0;
+
+    // ---- the opaque asm block --------------------------------------------
+    // Operands: output regs (def), generic-"r"/tied input vregs (use), forced
+    // pregs (def+use), and the span vregs (use) that must outlive the asm.
+    uint32_t nrops = 0;
+    for (uint32_t k = 0; k < ncon; k++) {
+        cm_asm_mop *mo = &ma->ops[k];
+        if (mo->is_imm) continue;
+        if (mo->vreg != CM_VREG_NONE) nrops++;     // vreg operand
+        else nrops++;                               // forced preg operand
+    }
+    nrops += nspan;
+    cm_mir_inst *ai = cm_mir_emit(c->mf, b, X86_INLINEASM, (uint16_t)nrops);
+    uint32_t oi = 0;
+    for (uint32_t k = 0; k < ncon; k++) {
+        cm_asm_mop *mo = &ma->ops[k];
+        if (mo->is_imm) continue;
+        bool isout = ia->constraints[k].is_output;
+        if (mo->vreg != CM_VREG_NONE)
+            ai->operands[oi++] = cm_mop_vreg(mo->vreg, isout, !isout, mo->size);
+        else
+            ai->operands[oi++] = cm_mop_preg(mo->preg, isout, !isout, mo->size);
+    }
+    for (uint32_t i = 0; i < nspan; i++)
+        ai->operands[oi++] = cm_mop_vreg(spanv[i], false, true, spansz[i]);
+    ai->aux = ma;
+    ai->implicit_defs = implicit;
+    ai->comment = ia->is_volatile ? "volatile" : nullptr;
+
+    // ---- write register outputs back to destinations ----------------------
+    for (uint32_t k = 0; k < nout; k++) {
+        cm_asm_mop *mo = &ma->ops[k];
+        if (mo->is_imm || mo->is_mem) continue;
+        cm_mop dst = ptr_mem(c, b, out_addr[k], mo->size);
+        dst.is_def = true; dst.is_use = false;
+        cm_mir_inst *st = cm_mir_emit(c->mf, b, X86_MOV, 2);
+        st->operands[0] = dst;
+        if (mo->vreg != CM_VREG_NONE)
+            st->operands[1] = cm_mop_vreg(mo->vreg, false, true, mo->size);
+        else
+            st->operands[1] = cm_mop_preg(mo->preg, false, true, mo->size);
+    }
+}
+
 static void isel_inst(isel_ctx *c, cm_mir_block *b, const cm_inst *in) {
     c->mf->cur_loc = in->loc;   // -g: stamp all emitted machine insts with this loc
     switch (in->op) {
@@ -1200,6 +1389,10 @@ static void isel_inst(isel_ctx *c, cm_mir_block *b, const cm_inst *in) {
         }
         case CM_OP_UNREACHABLE:
             return;
+        case CM_OP_INLINE_ASM: {
+            isel_x86_inline_asm(c, b, in);
+            return;
+        }
         default:
             // Unhandled opcode in the M4 subset: emit nothing (verifier-gated IR
             // should not reach here for the exec subset).

@@ -9,6 +9,8 @@
 // __try/__except/__finally/__leave are recognized at a best-effort level.
 //
 // M2 is PARSE-ONLY: structure + ranges only; `type` pending; no flow checks.
+#include <string.h>
+
 #include "cm_parser_internal.h"
 
 // ---------------------------------------------------------------------------
@@ -283,19 +285,58 @@ static cm_ast_node *parse_return(cm_parser *p) {
 // surrounding statement stream stays in sync. (Full operand modeling is deferred;
 // M2 records the node and spans.)
 // ---------------------------------------------------------------------------
-static void skip_balanced_parens(cm_parser *p) {
-    if (!cm_p_at(p, CM_TOK_LPAREN)) return;
-    int depth = 0;
+// Pull a (possibly concatenated) string-literal token's decoded bytes into an
+// arena-owned NUL-terminated C string. The lexer stores 1-byte code units for
+// plain narrow strings including a trailing NUL; we copy up to (but excluding)
+// that NUL and re-NUL ourselves so callers get a clean C string.
+static const char *asm_str(cm_parser *p, const cm_token *t) {
+    if (t->kind != CM_TOK_STRING_LIT || t->lit.unit_size != 1 || !t->lit.units)
+        return "";
+    size_t n = t->lit.unit_count;
+    if (n > 0) n--;  // drop the implicit terminating NUL the lexer appended
+    char *s = cm_arena_alloc(p->arena, n + 1, 1);
+    if (n) memcpy(s, t->lit.units, n);
+    s[n] = '\0';
+    return s;
+}
+
+// Lowercase an arena copy of [s,len) (for clobber register-name normalization).
+static const char *asm_lower(cm_parser *p, const char *s, size_t len) {
+    char *o = cm_arena_alloc(p->arena, len + 1, 1);
+    for (size_t i = 0; i < len; i++) {
+        char c = s[i];
+        if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+        o[i] = c;
+    }
+    o[len] = '\0';
+    return o;
+}
+
+// Parse one output/input operand:  [ symname ]? "constraint" ( expr )
+static bool parse_asm_operand(cm_parser *p, cm_asm_operand *op) {
+    *op = (cm_asm_operand){ .symname = CM_STRID_NONE };
+    if (cm_p_accept(p, CM_TOK_LBRACKET)) {
+        cm_token id;
+        if (cm_p_expect(p, CM_TOK_IDENT, &id)) op->symname = id.ident;
+        (void)cm_p_expect(p, CM_TOK_RBRACKET, nullptr);
+    }
+    cm_token cstr;
+    if (!cm_p_expect(p, CM_TOK_STRING_LIT, &cstr)) return false;
+    op->constraint = asm_str(p, &cstr);
+    if (!cm_p_expect(p, CM_TOK_LPAREN, nullptr)) return false;
+    op->expr = cm_parse_assignment_expr(p);
+    (void)cm_p_expect(p, CM_TOK_RPAREN, nullptr);
+    return true;
+}
+
+// Parse a comma-separated operand list until ':' or ')'. Appends to `vec`.
+static void parse_asm_operand_list(cm_parser *p, cm_vec *vec) {
+    if (cm_p_at(p, CM_TOK_COLON) || cm_p_at(p, CM_TOK_RPAREN)) return;
     for (;;) {
-        cm_token t = cm_p_cur(p);
-        if (t.kind == CM_TOK_EOF) return;
-        if (t.kind == CM_TOK_LPAREN) depth++;
-        else if (t.kind == CM_TOK_RPAREN) {
-            (void)cm_p_advance(p);
-            if (--depth == 0) return;
-            continue;
-        }
-        (void)cm_p_advance(p);
+        cm_asm_operand op;
+        if (!parse_asm_operand(p, &op)) break;
+        CM_VEC_PUSH(vec, cm_asm_operand, op);
+        if (!cm_p_accept(p, CM_TOK_COMMA)) break;
     }
 }
 
@@ -309,11 +350,59 @@ static cm_ast_node *parse_asm_stmt(cm_parser *p) {
         if (cm_p_accept(p, CM_TOK_KW_GOTO))     { n->u.asm_.is_goto = true;    continue; }
         break;
     }
+    cm_asm_data *d = cm_arena_alloc(p->arena, sizeof *d, alignof(cm_asm_data));
+    *d = (cm_asm_data){ .templ = "" };
     cm_range end = kw.range;
-    if (cm_p_at(p, CM_TOK_LPAREN)) {
-        end = cm_p_cur(p).range;
-        skip_balanced_parens(p);
+    if (cm_p_expect(p, CM_TOK_LPAREN, nullptr)) {
+        // Template: one or more adjacent string literals (concatenated).
+        cm_vec tpl; cm_vec_init(&tpl, 1, p->arena);
+        while (cm_p_at(p, CM_TOK_STRING_LIT)) {
+            cm_token st = cm_p_advance(p);
+            const char *s = asm_str(p, &st);
+            for (size_t i = 0; s[i]; i++) CM_VEC_PUSH(&tpl, char, s[i]);
+            end = st.range;
+        }
+        CM_VEC_PUSH(&tpl, char, (char)0);
+        d->templ = (const char *)tpl.data;
+
+        cm_vec outs, ins; cm_vec_init(&outs, sizeof(cm_asm_operand), p->arena);
+        cm_vec_init(&ins, sizeof(cm_asm_operand), p->arena);
+        cm_vec clob; cm_vec_init(&clob, sizeof(const char *), p->arena);
+        cm_vec labs; cm_vec_init(&labs, sizeof(cm_strid), p->arena);
+        int section = 0;  // 0=outputs 1=inputs 2=clobbers 3=labels
+        for (;;) {
+            // A `::` token is two consecutive section separators (an empty middle
+            // section, e.g. `asm("" ::: "memory")` -> no outputs, no inputs).
+            if (cm_p_accept(p, CM_TOK_COLONCOLON)) { section += 2; }
+            else if (cm_p_accept(p, CM_TOK_COLON)) { section += 1; }
+            else break;
+            if (section == 1) parse_asm_operand_list(p, &outs);
+            else if (section == 2) parse_asm_operand_list(p, &ins);
+            else if (section == 3) {
+                // clobber list: comma-separated string literals.
+                while (cm_p_at(p, CM_TOK_STRING_LIT)) {
+                    cm_token ct = cm_p_advance(p);
+                    const char *s = asm_str(p, &ct);
+                    const char *lc = asm_lower(p, s, strlen(s));
+                    CM_VEC_PUSH(&clob, const char *, lc);
+                    if (!cm_p_accept(p, CM_TOK_COMMA)) break;
+                }
+            } else {
+                // asm goto labels: comma-separated identifiers.
+                while (cm_p_at(p, CM_TOK_IDENT)) {
+                    cm_token id = cm_p_advance(p);
+                    CM_VEC_PUSH(&labs, cm_strid, id.ident);
+                    if (!cm_p_accept(p, CM_TOK_COMMA)) break;
+                }
+            }
+        }
+        d->outputs = (cm_asm_operand *)outs.data; d->noutputs = (uint32_t)outs.len;
+        d->inputs  = (cm_asm_operand *)ins.data;  d->ninputs  = (uint32_t)ins.len;
+        d->clobbers = (const char **)clob.data;   d->nclobbers = (uint32_t)clob.len;
+        d->labels  = (cm_strid *)labs.data;       d->nlabels  = (uint32_t)labs.len;
+        (void)cm_p_expect(p, CM_TOK_RPAREN, nullptr);
     }
+    n->u.asm_.data = d;
     cm_token semi;
     if (cm_p_expect(p, CM_TOK_SEMI, &semi)) end = semi.range;
     n->range = join(kw.range, end);

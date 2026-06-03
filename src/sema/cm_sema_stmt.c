@@ -22,6 +22,7 @@
 // constraints (jump context, label resolution, return-arity) still run.
 
 #include "cm_sema.h"
+#include "cm_wgroups.h"
 
 #include "cm_diag.h"
 #include "cm_vector.h"
@@ -31,12 +32,14 @@
 // Local diagnostic ids / groups (no central catalog yet; areas namespace their
 // own — see src/cpp/cm_directive.c for the same pattern).
 // ---------------------------------------------------------------------------
+// Use the canonical (driver-visible) group ids so -Wall/-Wreturn-type/-Wswitch
+// from the command line actually govern these (docs/03 §5.2, cm_wgroups.h).
 enum {
-    CM_SEMA_WGROUP_NONE = 0,
-    CM_SEMA_WGROUP_RETURN_TYPE,      // -Wreturn-type
-    CM_SEMA_WGROUP_UNREACHABLE,      // -Wunreachable-code
-    CM_SEMA_WGROUP_SWITCH,           // -Wswitch (enum coverage)
-    CM_SEMA_WGROUP_IMPLICIT_FALL,    // -Wimplicit-fallthrough
+    CM_SEMA_WGROUP_NONE = CM_WG_NONE,
+    CM_SEMA_WGROUP_RETURN_TYPE  = CM_WG_RETURN_TYPE,
+    CM_SEMA_WGROUP_UNREACHABLE  = CM_WG_NONE,   // not in -Wall bundle; leave on
+    CM_SEMA_WGROUP_SWITCH       = CM_WG_SWITCH,
+    CM_SEMA_WGROUP_IMPLICIT_FALL = CM_WG_NONE,
 };
 
 enum {
@@ -747,7 +750,26 @@ static bool check_stmt(stmt_cx *cx, cm_ast_node *stmt, bool reachable) {
             check_expr(cx, stmt);
             return true;
 
-        case CM_AST_ASM_STMT:
+        case CM_AST_ASM_STMT: {
+            // Type-check every output/input operand expression so the lowerer
+            // sees typed lvalues/rvalues with conversions inserted. Register any
+            // asm-goto target labels as used (they are forward branch targets).
+            cm_asm_data *d = stmt->u.asm_.data;
+            if (d) {
+                for (uint32_t i = 0; i < d->noutputs; i++)
+                    if (d->outputs[i].expr) check_expr(cx, d->outputs[i].expr);
+                for (uint32_t i = 0; i < d->ninputs; i++)
+                    if (d->inputs[i].expr) check_expr(cx, d->inputs[i].expr);
+                for (uint32_t i = 0; i < d->nlabels; i++) {
+                    if (d->labels[i] == CM_STRID_NONE) continue;
+                    stmt_label *l = label_intern(cx, d->labels[i]);
+                    l->used = true;
+                }
+            }
+            // An `asm goto` may transfer control elsewhere; conservatively the
+            // statement still falls through to the next statement too.
+            return true;
+        }
         case CM_AST_SEH_LEAVE:
             return true;
 

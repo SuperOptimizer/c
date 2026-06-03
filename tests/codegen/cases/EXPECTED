@@ -16,3 +16,11 @@ anonptr 42
 deadtail 42
 wide_uhex 42
 float_init 42
+gnu_stmtexpr 42
+gnu_compgoto 42
+gnu_builtins 42
+gnu_packed 42
+gnu_autotype 42
+gnu_inlineasm 42
+gnu_asmgoto 42
+kernel_shaped 42

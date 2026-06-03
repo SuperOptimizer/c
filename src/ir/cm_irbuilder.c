@@ -200,3 +200,9 @@ void cm_build_switch(cm_builder *b, const cm_value *v, cm_block *default_dest,
 void cm_build_unreachable(cm_builder *b) {
     (void)cm__emit(b, CM_OP_UNREACHABLE, cm_ty_void(b->func->module), nullptr, 0, 0);
 }
+void cm_build_inline_asm(cm_builder *b, const cm_ir_asm *payload,
+                         const cm_value *const *ops, uint32_t nops) {
+    cm_inst *i = cm__emit(b, CM_OP_INLINE_ASM, cm_ty_void(b->func->module),
+                          ops, nops, 0);
+    i->x.asm_ = payload;
+}

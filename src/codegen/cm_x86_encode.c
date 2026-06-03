@@ -20,6 +20,9 @@
 #include "cm_mir.h"
 #include "cm_target.h"
 #include "cm_x86.h"
+#include "cm_objemit.h"
+#include "cm_bytesink.h"
+#include "../as/cm_asm_parse.h"
 
 // x86 physreg ids 0..15 are defined in cm_x86.h (X64_RAX..X64_R15) and match the
 // hardware register-number low 3 bits + REX.* high bit.
@@ -626,6 +629,70 @@ static void enc_epilogue(x86_enc *e) {
     emit8(&e->buf, 0xC3);   // ret
 }
 
+// GNU extended inline asm in the object (-c) path: assemble the already-
+// substituted asm text via the shared assembler into a temporary unit, then
+// splice its .text bytes (and any symbol relocations) into the function buffer.
+static cm_status enc_inline_asm(x86_enc *e, const cm_mir_inst *in,
+                                x86_branch **brs, size_t *nbr, size_t *brcap) {
+    const cm_mir_asm *ma = (const cm_mir_asm *)in->aux;
+    if (!ma) return CM_OK;
+    cm_bytes txtbuf; cm_bytes_init(&txtbuf, e->arena);
+    cm_x86_inline_asm_text(e->f, ma, &txtbuf);
+    cm_put_u8(&txtbuf, 0);   // NUL-terminate for the parser
+    const char *text = (const char *)txtbuf.data;
+    cm_asm_options opt = { .target = CM_ASM_X86_64, .intel_syntax = false };
+    cm_emit_unit u; memset(&u, 0, sizeof u);
+    size_t tlen = strlen(text);
+    cm_status s = cm_asm_parse(e->arena, &opt, "<inline-asm>",
+                               (const uint8_t *)text, tlen, &u, nullptr);
+    if (s != CM_OK) return s;
+    // Find the .text section produced by the fragment.
+    const cm_emit_section *txt = nullptr; uint32_t txt_idx = 0;
+    for (size_t i = 0; i < u.nsec; i++) {
+        if (u.secs[i].is_code && u.secs[i].name && strcmp(u.secs[i].name, ".text") == 0) {
+            txt = &u.secs[i]; txt_idx = (uint32_t)i; break;
+        }
+    }
+    if (!txt || !txt->data) return CM_OK;   // empty fragment
+    size_t base = e->buf.len;
+    buf_reserve(&e->buf, base + txt->size);
+    memcpy(e->buf.bytes + base, txt->data, txt->size);
+    e->buf.len = base + txt->size;
+    // Translate fragment relocations: a reference to a function-local block label
+    // (asm goto target, named ".L<fn>_<n>") becomes an intra-function branch
+    // fixup resolved against block offsets; any other symbol resolves to an outer
+    // symbol id. Both are re-based to this function's buffer offset.
+    for (size_t i = 0; i < u.nreloc; i++) {
+        const cm_emit_reloc *r = &u.relocs[i];
+        if (r->section != txt_idx) continue;
+        if (r->sym >= u.nsym) continue;
+        const char *nm = u.syms[r->sym].name;
+        if (!nm) continue;
+        // Match a local block label by name to its MIR block index.
+        bool local = false;
+        for (uint32_t bi = 0; bi < e->f->nblocks; bi++) {
+            const char *bl = e->f->blocks[bi]->label;
+            if (bl && strcmp(bl, nm) == 0) {
+                // Record a PC-relative branch fixup (rel32 in the displacement).
+                if (*nbr == *brcap) {
+                    size_t nc = *brcap ? *brcap * 2 : 8;
+                    x86_branch *nb = cm_arena_alloc(e->arena, nc * sizeof *nb,
+                                                    alignof(x86_branch));
+                    if (*nbr) memcpy(nb, *brs, *nbr * sizeof *nb);
+                    *brs = nb; *brcap = nc;
+                }
+                (*brs)[(*nbr)++] = (x86_branch){ base + r->offset, bi };
+                local = true;
+                break;
+            }
+        }
+        if (local) continue;
+        uint32_t sid = e->env->resolve_sym(e->env->ctx, nm);
+        add_fixup(e, base + r->offset, sid, r->kind, r->addend);
+    }
+    return CM_OK;
+}
+
 cm_status cm_x86_encode_func(const cm_mir_func *cf, const cm_mc_sink *sink,
                              const cm_mc_encode_env *env) {
     if (!cf || !sink || !env) return CM_ERR_INVALID_ARG;
@@ -731,6 +798,7 @@ cm_status cm_x86_encode_func(const cm_mir_func *cf, const cm_mc_sink *sink,
                 case X86_JCC:    s = enc_branch(&e, in, &brs, &nbr, &brcap); break;
                 case X86_RET:    enc_epilogue(&e); break;
                 case X86_NOP:    emit8(&e.buf, 0x90); break;
+                case X86_INLINEASM: s = enc_inline_asm(&e, in, &brs, &nbr, &brcap); break;
                 case CM_MIR_OP_RELOAD: {
                     // xmm reload uses movss/movsd; integer reload uses mov.
                     if (in->operands[0].kind == CM_MOP_PREG && in->operands[0].u.preg >= 16) {

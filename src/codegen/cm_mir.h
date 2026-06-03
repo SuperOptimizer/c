@@ -94,6 +94,33 @@ typedef struct cm_mop {
     } u;
 } cm_mop;
 
+// ---------------------------------------------------------------------------
+// Inline-asm MIR side payload (pointed to by cm_mir_inst.aux when op is the
+// backend's INLINEASM opcode). One entry per template operand (outputs first,
+// then inputs), giving the physical register the isel pinned it to and its byte
+// width; the emitter substitutes %N / %[name] in `templ` with reg_name(preg,sz).
+// `is_label`/`label` carry asm-goto label substitution (%lN -> .Lfunc_idx).
+// ---------------------------------------------------------------------------
+typedef struct cm_asm_mop {
+    uint32_t    vreg;       // operand virtual register (resolved post-regalloc);
+                            // CM_VREG_NONE if a fixed physical register is pinned
+    uint32_t    preg;       // pinned physreg (used iff vreg == CM_VREG_NONE)
+    uint8_t     size;       // operand byte width (1/2/4/8)
+    bool        is_imm;     // immediate ("i") operand: print $imm, not a register
+    int64_t     imm;        // value when is_imm
+    bool        is_mem;     // memory ("m") operand: print frame/mem reference
+    uint32_t    frame_slot; // when is_mem (frame-based)
+    const char *symname;    // [name], or null
+} cm_asm_mop;
+
+typedef struct cm_mir_asm {
+    const char  *templ;
+    cm_asm_mop  *ops; uint32_t nops;       // outputs then inputs, template order
+    uint32_t    *labels; uint32_t nlabels; // target block indices (asm goto)
+    const char **labelnames; // names of those labels for %l[name] (parallel)
+    bool         has_labels;               // asm goto (object encoder limitation)
+} cm_mir_asm;
+
 // ===========================================================================
 // §3.3 — machine instruction
 // ===========================================================================
@@ -109,6 +136,9 @@ typedef struct cm_mir_inst {
     bool      is_terminator;      // ends a block
     bool      is_move;            // reg<-reg copy (coalescing/spill hint)
     const char *comment;          // optional trailing asm comment (nullable)
+    const void *aux;              // opcode-specific side payload (e.g. inline-asm
+                                  // template + operand binding); nullable
+
     cm_loc    loc;                // originating source location (-g DWARF lines)
     struct cm_mir_inst *prev, *next;
 } cm_mir_inst;

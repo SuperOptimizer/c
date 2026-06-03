@@ -114,6 +114,7 @@ static const cm_kw_entry CM_KEYWORDS[] = {
     { "__asm",         CM_TOK_KW_ASM,         CM_STD_C89, CM_KWGATE_ALWAYS },
     { "__typeof__",    CM_TOK_KW_TYPEOF_GNU,  CM_STD_C89, CM_KWGATE_ALWAYS },
     { "__typeof",      CM_TOK_KW_TYPEOF_GNU,  CM_STD_C89, CM_KWGATE_ALWAYS },
+    { "__auto_type",   CM_TOK_KW_AUTO,        CM_STD_C89, CM_KWGATE_ALWAYS },
     { "__int128",      CM_TOK_KW_INT128,      CM_STD_C89, CM_KWGATE_ALWAYS },
     { "__thread",      CM_TOK_KW_THREAD_GNU,  CM_STD_C89, CM_KWGATE_ALWAYS },
     { "__label__",     CM_TOK_KW_LABEL,       CM_STD_C89, CM_KWGATE_ALWAYS },
@@ -161,7 +162,19 @@ cm_tokkind cm_token_keyword_lookup(const cm_interner *in, const cm_langopts *lo,
         switch (e->gate) {
             case CM_KWGATE_GNU: if (!lo->gnu) continue; break;
             case CM_KWGATE_MS:  if (!lo->ms)  continue; break;
-            case CM_KWGATE_STD: if (lo->std < e->min_std) continue; break;
+            case CM_KWGATE_STD:
+                // GNU dialects (-std=gnu*) accept the C99/C11 keyword set as
+                // extensions even at gnu89/gnu90: `inline`, `restrict`, `_Bool`,
+                // `_Complex`, `_Imaginary`, `_Alignas`, etc. are all available,
+                // matching GCC. (The C23 PLAIN-WORD spellings — bool/true/false/
+                // nullptr/static_assert/... — stay gated so they don't shadow
+                // identifiers in old code.) Non-GNU strict -std=c* keeps the exact
+                // std boundary.
+                if (lo->std < e->min_std) {
+                    if (lo->gnu && e->min_std <= CM_STD_C11) break;
+                    continue;
+                }
+                break;
             case CM_KWGATE_ALWAYS: break;   // implementation-namespace builtin
             default: continue;
         }

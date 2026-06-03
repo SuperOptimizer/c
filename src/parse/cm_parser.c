@@ -16,6 +16,7 @@
 enum {
     CM_DIAG_PARSE_ERROR = 4500,   // generic recovery diagnostic
     CM_DIAG_PARSE_LIMIT,          // "too many errors" summary note
+    CM_DIAG_PARSE_WARN,           // generic grouped parser warning
 };
 enum { CM_PARSE_WGROUP_NONE = 0 };
 
@@ -159,6 +160,16 @@ void cm_p_error(cm_parser *p, cm_range range, const char *msg) {
                                              CM_DIAG_PARSE_ERROR,
                                              CM_PARSE_WGROUP_NONE, false,
                                              range.begin, m);
+    cm_diag_span_primary(&b, range, CM_SV(""));
+    (void)cm_diag_engine_emit(p->dg, &b);
+}
+
+void cm_p_warn_group(cm_parser *p, cm_range range, uint32_t group, const char *msg) {
+    if (p->dg == nullptr) return;   // accounting-only mode
+    cm_strview m = { .ptr = msg, .len = msg ? strlen(msg) : 0 };
+    cm_diag_builder b = cm_diag_engine_begin(p->dg, CM_SEV_WARNING,
+                                             CM_DIAG_PARSE_WARN,
+                                             group, false, range.begin, m);
     cm_diag_span_primary(&b, range, CM_SV(""));
     (void)cm_diag_engine_emit(p->dg, &b);
 }

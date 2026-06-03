@@ -9,6 +9,15 @@
 
 #include <stdint.h>
 
+#include "cm_bytesink.h"   // cm_bytes
+
+typedef struct cm_mir_func cm_mir_func;
+typedef struct cm_mir_asm  cm_mir_asm;
+
+// Substitute an inline-asm template into final AT&T text (post-regalloc).
+// Implemented in cm_x86_emit.c; shared with the object encoder.
+void cm_x86_inline_asm_text(const cm_mir_func *f, const cm_mir_asm *ma, cm_bytes *o);
+
 // x86-64 physreg ids (must match cm_target.c layout).
 enum {
     X64_RAX=0, X64_RCX, X64_RDX, X64_RBX, X64_RSP, X64_RBP, X64_RSI, X64_RDI,
@@ -57,6 +66,7 @@ typedef enum cm_x86_op : uint16_t {
     X86_CVTF2F,      // cvtss2sd / cvtsd2ss  (op0=xmm def, op1=xmm use; sizes differ)
     X86_MOVQ_TO_XMM, // movq/movd gpr -> xmm  (op0=xmm def, op1=gpr use)
     X86_MOVQ_FROM_XMM,// movq/movd xmm -> gpr (op0=gpr def, op1=xmm use)
+    X86_INLINEASM,    // GNU extended inline asm; aux = cm_mir_asm*
     X86__COUNT,
 } cm_x86_op;
 

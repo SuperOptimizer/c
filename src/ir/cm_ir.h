@@ -213,6 +213,9 @@ typedef enum cm_opcode : uint16_t {
     CM_OP_PHI,
     // §5.9 terminators
     CM_OP_RET, CM_OP_BR, CM_OP_CONDBR, CM_OP_SWITCH, CM_OP_UNREACHABLE,
+    // GNU extended inline asm (opaque target-asm block; payload in x.asm_).
+    // Appended at the end so existing serialized opcode values are unchanged.
+    CM_OP_INLINE_ASM,
     CM_OP__COUNT,
 } cm_opcode;
 
@@ -258,6 +261,35 @@ typedef struct cm_phi_edge {
     const cm_value *value;
     cm_block       *pred;
 } cm_phi_edge;
+
+// ---------------------------------------------------------------------------
+// GNU extended inline asm (CM_OP_INLINE_ASM). The instruction is an opaque
+// machine-asm block. Its `operands` array is, in order: every output operand's
+// destination POINTER (lvalue address) followed by every input operand's VALUE.
+// `asm_constraints[k]` describes operand k in template-numbering order: outputs
+// first (indices 0..noutputs-1), then inputs. Backend substitutes %N / %[name]
+// with the chosen register/immediate and writes each register output back to
+// its destination pointer after the block. `clobbers` are lowercased clobber
+// names ("memory","cc",reg). `labels` are asm-goto target blocks.
+// ---------------------------------------------------------------------------
+typedef struct cm_asm_constraint {
+    const char    *str;        // the constraint text ("=r","r","m","i","0",...)
+    const char    *symname;    // [name] symbolic name or null
+    const cm_type *type;       // operand value type (for size selection)
+    bool           is_output;
+    bool           early_clobber;   // '&'
+    int            tied_to;    // matching-constraint: input tied to output #, else -1
+} cm_asm_constraint;
+
+typedef struct cm_ir_asm {
+    const char        *templ;
+    cm_asm_constraint *constraints; uint32_t nconstraints;  // outputs then inputs
+    uint32_t           noutputs;    // first noutputs operands are dest pointers
+    const char       **clobbers;    uint32_t nclobbers;
+    cm_block         **labels;      uint32_t nlabels;
+    const char       **labelnames;  // source label names (parallel to labels)
+    bool               is_volatile;
+} cm_ir_asm;
 
 // One switch case: constant -> target block.
 typedef struct cm_switch_case {
@@ -305,6 +337,7 @@ struct cm_inst {
                  const cm_switch_case *cases; uint32_t ncases; } sw;   // SWITCH
         struct { const cm_phi_edge *edges; uint32_t nedges; } phi;
         struct { const uint32_t *indices; uint32_t n; } agg;  // extract/insertvalue
+        const cm_ir_asm *asm_;                       // CM_OP_INLINE_ASM payload
     } x;
 };
 

@@ -1084,6 +1084,35 @@ static void resolve_branches(as_state *s) {
         as_branch *br = &s->brs[i];
         as_symbol *y = sym_lookup(s, br->target);
         if (!y || !y->is_defined || y->section != br->section) {
+            // Target not defined in this file (e.g. an extern symbol, or a GNU
+            // inline-asm `asm goto` label resolved by the embedding compiler):
+            // emit a PC-relative relocation against the symbol rather than failing.
+            // x86 rel32 only; arm64 branch relocations are added when needed.
+            if (br->kind == AS_BR_X86_REL32) {
+                // The 4-byte displacement field is at patch_off; the reloc is
+                // PC-relative to the END of that field, so addend = -4. Intern an
+                // undefined symbol so finalize can index the relocation target.
+                (void)sym_intern(s, br->target);
+                uint64_t saved_cur = s->cur;
+                s->cur = br->section;
+                fixup_add(s, br->patch_off, br->target, CM_REL_PC32, -4);
+                s->cur = saved_cur;
+                continue;
+            }
+            if (br->kind == AS_BR_A64_B26 || br->kind == AS_BR_A64_COND19) {
+                // arm64 unconditional B uses R_AARCH64_JUMP26; B.cond/CBZ use
+                // R_AARCH64_CONDBR19. Emit the matching reloc against the symbol.
+                (void)sym_intern(s, br->target);
+                uint64_t saved_cur = s->cur;
+                s->cur = br->section;
+                // CONDBR19 has no distinct reloc kind in this object model; the
+                // embedding encoder resolves asm-goto targets by symbol NAME
+                // (intra-function) and never consults the kind for locals, so
+                // JUMP26 serves as the carrier for both forms here.
+                fixup_add(s, br->patch_off, br->target, CM_REL_AARCH64_JUMP26, 0);
+                s->cur = saved_cur;
+                continue;
+            }
             as_error(s, "unresolved local branch target");
             continue;
         }

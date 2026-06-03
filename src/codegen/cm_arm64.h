@@ -27,6 +27,11 @@ typedef struct cm_module cm_module;          // src/ir/cm_ir.h
 typedef struct cm_func cm_func;              // src/ir/cm_ir.h
 typedef struct cm_diag_engine cm_diag_engine;// src/diag/cm_diag_engine.h
 
+// Substitute an inline-asm template into final UAL text (operands are pinned
+// pregs at isel). Implemented in cm_arm64_emit.c; shared with the object encoder.
+void cm_arm64_inline_asm_text(cm_bytes *o, const cm_mir_func *mf,
+                              const cm_mir_asm *ma);
+
 // ---------------------------------------------------------------------------
 // arm64 MIR opcodes (stored in cm_mir_inst.op). UAL spelling is in the emitter.
 // Width (32 vs 64) is carried by operand `size` (4 => w-regs, 8 => x-regs).
@@ -95,6 +100,8 @@ typedef enum cm_arm64_op : uint16_t {
     // structural pseudos (consumed by PEI/emitter; emit raw)
     A64_PROLOGUE,   // placeholder, replaced by PEI
     A64_EPILOGUE,   // placeholder, replaced by PEI
+
+    A64_INLINEASM,  // GNU extended inline asm; aux = cm_mir_asm*
 
     A64__COUNT,
 } cm_arm64_op;

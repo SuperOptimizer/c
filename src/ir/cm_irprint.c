@@ -185,6 +185,16 @@ static void p_inst(cm_bytes *o, const cm_inst *i, cm_ir_print_opts opts) {
         case CM_OP_UNREACHABLE:
             p_str(o, "unreachable");
             break;
+        case CM_OP_INLINE_ASM: {
+            p_str(o, "inlineasm");
+            const cm_ir_asm *a = i->x.asm_;
+            if (a && a->is_volatile) p_str(o, " volatile");
+            for (uint32_t k = 0; k < i->num_operands; k++) {
+                p_str(o, k ? ", " : " ");
+                p_valref(o, i->operands[k]);
+            }
+            break;
+        }
         default:
             // binary integer / float ops
             p_str(o, cm_opcode_name(i->op));

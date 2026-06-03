@@ -849,6 +849,53 @@ static bool type_size_align(cm_sema *s, cm_type *t, uint32_t *out_size,
 
 static cm_status complete_record(cm_sema *s, cm_type *rec, cm_range r);
 
+// Scan an attribute list for a bare attribute named `want` (matching either the
+// plain spelling or the __want__ GNU alternate). Returns true if present.
+static bool attr_list_has(cm_sema *s, cm_ast_node *list, const char *want) {
+    if (!list) return false;
+    if (list->kind != CM_AST_ATTR && list->kind != CM_AST_ATTR_LIST) return false;
+    size_t wl = strlen(want);
+    bool is_list = (list->kind == CM_AST_ATTR_LIST);
+    uint32_t nk = is_list ? list->kid_count : 1u;
+    for (uint32_t i = 0; i < nk; i++) {
+        cm_ast_node *a = is_list ? list->kids[i] : list;
+        if (!a || a->kind != CM_AST_ATTR) continue;
+        size_t nlen = 0;
+        const char *nm = attr_name_str(s, a->u.attr.name, &nlen);
+        if (nlen == wl && memcmp(nm, want, wl) == 0) return true;
+        // GNU double-underscore alternate spelling __want__.
+        if (nlen == wl + 4 && nm[0] == '_' && nm[1] == '_' &&
+            memcmp(nm + 2, want, wl) == 0 &&
+            nm[nlen - 2] == '_' && nm[nlen - 1] == '_') return true;
+    }
+    return false;
+}
+
+// Scan an attribute list for aligned(N); returns N (>0) if present, else 0. The
+// argument is captured as interned decimal text in args_raw.
+static uint32_t attr_list_aligned(cm_sema *s, cm_ast_node *list) {
+    if (!list) return 0;
+    if (list->kind != CM_AST_ATTR && list->kind != CM_AST_ATTR_LIST) return 0;
+    bool is_list = (list->kind == CM_AST_ATTR_LIST);
+    uint32_t nk = is_list ? list->kid_count : 1u;
+    for (uint32_t i = 0; i < nk; i++) {
+        cm_ast_node *a = is_list ? list->kids[i] : list;
+        if (!a || a->kind != CM_AST_ATTR) continue;
+        size_t nlen = 0;
+        const char *nm = attr_name_str(s, a->u.attr.name, &nlen);
+        bool is_aligned = (nlen == 7 && memcmp(nm, "aligned", 7) == 0) ||
+                          (nlen == 11 && memcmp(nm, "__aligned__", 11) == 0);
+        if (!is_aligned || a->u.attr.args_raw == CM_STRID_NONE) continue;
+        size_t al = 0;
+        const char *as = cm_intern_str(cm_sema_interner(s), a->u.attr.args_raw, &al);
+        uint32_t v = 0;
+        for (size_t k = 0; k < al && as[k] >= '0' && as[k] <= '9'; k++)
+            v = v * 10u + (uint32_t)(as[k] - '0');
+        if (v && (v & (v - 1)) == 0) return v;   // power of two only
+    }
+    return 0;
+}
+
 // Peel pointer/array layers off a member type and, if the innermost desugared
 // type is a complete record/union that is not yet laid out (commonly an
 // anonymous tagless struct reachable only through a pointer or array, which has
@@ -963,9 +1010,17 @@ static cm_status complete_record(cm_sema *s, cm_type *rec, cm_range r) {
     uint32_t max_size = 0;     // union: largest member
     uint32_t rec_align = 1;
 
+    // GNU __attribute__((packed)): no inter-member padding and a record alignment
+    // of 1 (unless an explicit aligned(N) raises it). __attribute__((aligned(N)))
+    // on the record raises its alignment to at least N.
+    bool rec_packed = attr_list_has(s, rec->u.record.attrs, "packed");
+    uint32_t rec_force_align = attr_list_aligned(s, rec->u.record.attrs);
+
     for (uint32_t i = 0; i < n; ++i) {
         cm_member *m = &members[i];
         m->offset = CM_SIZE_UNKNOWN;
+        bool m_packed = rec_packed || attr_list_has(s, m->attrs, "packed");
+        uint32_t m_force_align = attr_list_aligned(s, m->attrs);
 
         // Flexible array member: trailing unsized array contributes 0 size but
         // its element alignment still constrains the record.
@@ -985,6 +1040,10 @@ static cm_status complete_record(cm_sema *s, cm_type *rec, cm_range r) {
             return worst;
         }
         if (mal == 0) mal = 1;
+        // packed collapses the member's alignment requirement to 1; a per-member
+        // aligned(N) raises it back up.
+        if (m_packed) mal = 1;
+        if (m_force_align > mal) mal = m_force_align;
         if (mal > rec_align) rec_align = mal;
 
         if (is_union) {
@@ -997,6 +1056,7 @@ static cm_status complete_record(cm_sema *s, cm_type *rec, cm_range r) {
         }
     }
 
+    if (rec_force_align > rec_align) rec_align = rec_force_align;
     uint32_t total = is_union ? max_size : offset;
     total = align_up(total, rec_align);
 
@@ -1486,6 +1546,38 @@ static cm_status check_object_or_func(cm_sema *s, cm_ast_node *decl) {
         // body statement. Parameter types come from the function type.
         cm_sema_push_scope(s, CM_SCOPE_FUNCTION);
         cm_type *ft = desugar(s, ty);
+        // K&R (old-style) definitions: the identifier-list params have null types
+        // and the parameter types arrive in a trailing declaration-list (the
+        // FUNC_DECL's non-body children). Bind each such declaration onto the
+        // matching param slot by name BEFORE declaring params, so the body sees
+        // the real types and codegen reads them off the function type. Any param
+        // not covered by a declaration defaults to int (C 6.9.1p7). [<= gnu17]
+        if (ft && ft->kind == CM_TYPE_FUNCTION && ft->u.func.param_count > 0) {
+            bool is_kr = false;
+            for (uint32_t i = 0; i < ft->u.func.param_count; ++i)
+                if (ft->u.func.params[i].type == nullptr) { is_kr = true; break; }
+            if (is_kr) {
+                for (uint32_t k = 0; k < decl->kid_count; ++k) {
+                    cm_ast_node *kd = decl->kids[k];
+                    if (!kd || kd->kind != CM_AST_VAR_DECL) continue;
+                    cm_strid kn = kd->u.decl.name;
+                    cm_type *kt = kd->u.decl.decl_type;
+                    if (kn == CM_STRID_NONE || kt == nullptr) continue;
+                    for (uint32_t i = 0; i < ft->u.func.param_count; ++i) {
+                        if (ft->u.func.params[i].name == kn) {
+                            ft->u.func.params[i].type = kt;
+                            break;
+                        }
+                    }
+                }
+                // Any still-untyped param defaults to int.
+                cm_type *it = cm_type_builtin(cm_sema_types(s), CM_TYPE_INT);
+                for (uint32_t i = 0; i < ft->u.func.param_count; ++i)
+                    if (ft->u.func.params[i].type == nullptr)
+                        ft->u.func.params[i].type = it;
+                ft->u.func.unprototyped = true;
+            }
+        }
         if (ft && ft->kind == CM_TYPE_FUNCTION) {
             for (uint32_t i = 0; i < ft->u.func.param_count; ++i) {
                 cm_param *pp = &ft->u.func.params[i];

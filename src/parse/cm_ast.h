@@ -123,6 +123,25 @@ enum {
     CM_DECLF_CONSTEXPR    = 1u << 8,   // C23
 };
 
+// GNU extended inline asm payload (cm_ast.h). One template string plus three
+// operand vectors (outputs, inputs, clobbers) and, for `asm goto`, a list of
+// target label names. Output/input operands each carry a constraint string, an
+// optional symbolic [name], and (for outputs/inputs) an expression. Arena-owned;
+// referenced from CM_AST_ASM_STMT / CM_AST_ASM_DECL via u.asm_.data.
+typedef struct cm_asm_operand {
+    const char  *constraint;   // arena C string, e.g. "=r", "0", "r", "m"
+    cm_strid     symname;      // [name] symbolic operand name, or CM_STRID_NONE
+    cm_ast_node *expr;         // the C expression (lvalue for outputs)
+} cm_asm_operand;
+
+typedef struct cm_asm_data {
+    const char     *templ;       // the assembly template string (arena, NUL-term)
+    cm_asm_operand *outputs; uint32_t noutputs;
+    cm_asm_operand *inputs;  uint32_t ninputs;
+    const char    **clobbers; uint32_t nclobbers;   // arena strings, lowercased
+    cm_strid       *labels;   uint32_t nlabels;      // asm-goto target label names
+} cm_asm_data;
+
 // ---------------------------------------------------------------------------
 // The node (docs/04 §9). Compact: a kind, id, range, pending type, a generic
 // child array, plus a small per-kind payload union for leaf data that is NOT a
@@ -176,8 +195,8 @@ struct cm_ast_node {
             int64_t hi_val;
         } case_;
 
-        // asm leaf: volatile/goto/inline qualifiers; operands are kids
-        struct { bool is_volatile, is_goto, is_inline; } asm_;
+        // asm leaf: volatile/goto/inline qualifiers; structured operands in data.
+        struct { bool is_volatile, is_goto, is_inline; cm_asm_data *data; } asm_;
     } u;
 };
 

@@ -326,6 +326,114 @@ static uint16_t binop_to_a64(cm_opcode op) {
     }
 }
 
+// GNU extended inline asm (arm64). The arm64 selector is scratch-register based
+// (no per-value regalloc), so we pin each constrained operand to a fixed GPR,
+// load inputs into their pinned reg, emit the opaque A64_INLINEASM block, and
+// store register outputs back through their destination pointers. Clobbers are
+// recorded as implicit defs; asm-goto targets become block successors.
+static void isel_a64_inline_asm(a64_ctx *c, cm_mir_block *b, const cm_inst *in) {
+    const cm_ir_asm *ia = in->x.asm_;
+    if (!ia) return;
+    uint32_t ncon = ia->nconstraints, nout = ia->noutputs;
+    cm_mir_asm *ma = cm_arena_alloc(c->mf->arena, sizeof *ma, alignof(cm_mir_asm));
+    *ma = (cm_mir_asm){ .templ = ia->templ };
+    ma->ops = ncon ? cm_arena_alloc(c->mf->arena, (size_t)ncon * sizeof(cm_asm_mop),
+                                    alignof(cm_asm_mop)) : nullptr;
+    ma->nops = ncon;
+
+    // Deterministic GPR pool for "r" operands (caller-saved x9..x15, then x0..x7).
+    static const uint32_t POOL[] = { 9,10,11,12,13,14,15, 0,1,2,3,4,5,6,7 };
+    uint64_t used = 0, implicit = 0;
+    uint32_t out_preg[32]; const cm_value *out_addr[32];
+    if (nout > 32) nout = 32;
+
+    // Assign pregs (outputs first, then inputs). Tied inputs share the output reg.
+    for (uint32_t k = 0; k < ncon; k++) {
+        const cm_asm_constraint *con = &ia->constraints[k];
+        const char *cs = con->str ? con->str : "";
+        uint8_t sz = con->type ? ty_bytes(c->t, con->type) : 8;
+        if (sz == 0) sz = 8;
+        cm_asm_mop *mo = &ma->ops[k];
+        *mo = (cm_asm_mop){ .vreg = CM_VREG_NONE, .size = sz, .symname = con->symname };
+        if (!con->is_output && con->tied_to >= 0 && (uint32_t)con->tied_to < nout) {
+            mo->preg = out_preg[con->tied_to]; mo->size = ma->ops[con->tied_to].size;
+            continue;
+        }
+        if (!con->is_output && con->tied_to < 0 &&
+            (strchr(cs,'i') || strchr(cs,'n')) && !strchr(cs,'r')) {
+            const cm_value *v = in->operands[k];
+            if (v && v->kind == CM_VAL_CONST_INT) {
+                mo->is_imm = true; mo->imm = (int64_t)cm_apint_to_u64(v->u.cint);
+                continue;
+            }
+        }
+        uint32_t pr = 9;
+        for (uint32_t i = 0; i < sizeof(POOL)/sizeof(POOL[0]); i++)
+            if (!(used & (1ull << POOL[i]))) { pr = POOL[i]; break; }
+        used |= (1ull << pr); implicit |= (1ull << pr);
+        mo->preg = pr;
+        if (con->is_output && k < nout) { out_preg[k] = pr; out_addr[k] = in->operands[k]; }
+    }
+
+    // Load inputs into their pinned registers.
+    for (uint32_t k = nout; k < ncon; k++) {
+        cm_asm_mop *mo = &ma->ops[k];
+        if (mo->is_imm) continue;
+        load_value(c, b, mo->preg, in->operands[k]);
+    }
+
+    // Clobbers: x0..x30 by name; "memory"/"cc" carry no preg.
+    for (uint32_t i = 0; i < ia->nclobbers; i++) {
+        const char *cl = ia->clobbers[i];
+        if (!cl || !strcmp(cl, "memory") || !strcmp(cl, "cc")) continue;
+        if ((cl[0]=='x'||cl[0]=='w') && cl[1]>='0'&&cl[1]<='9') {
+            uint32_t r = (uint32_t)(cl[1]-'0');
+            if (cl[2]>='0'&&cl[2]<='9') r = r*10 + (uint32_t)(cl[2]-'0');
+            if (r < 31) implicit |= (1ull << r);
+        }
+    }
+
+    // asm-goto labels -> MIR block indices (+ deterministic .L<fn>_<idx> names).
+    if (ia->nlabels) {
+        ma->labels = cm_arena_alloc(c->mf->arena, (size_t)ia->nlabels*sizeof(uint32_t),
+                                    alignof(uint32_t));
+        ma->labelnames = cm_arena_alloc(c->mf->arena,
+            (size_t)ia->nlabels*sizeof(const char*), alignof(const char*));
+        ma->nlabels = ia->nlabels;
+        for (uint32_t i = 0; i < ia->nlabels; i++) {
+            uint32_t bi = c->blk_map[ia->labels[i]->id]->index;
+            ma->labels[i] = bi;
+            ma->labelnames[i] = ia->labelnames ? ia->labelnames[i] : nullptr;
+            cm_mir_add_succ(c->mf, b, bi);
+        }
+    }
+    ma->has_labels = ia->nlabels > 0;
+
+    // The opaque asm block. Pinned pregs are recorded as def/use for the model.
+    uint32_t nrops = 0;
+    for (uint32_t k = 0; k < ncon; k++) if (!ma->ops[k].is_imm) nrops++;
+    cm_mir_inst *ai = cm_mir_emit(c->mf, b, A64_INLINEASM, (uint16_t)nrops);
+    uint32_t oi = 0;
+    for (uint32_t k = 0; k < ncon; k++) {
+        cm_asm_mop *mo = &ma->ops[k];
+        if (mo->is_imm) continue;
+        bool isout = ia->constraints[k].is_output;
+        ai->operands[oi++] = cm_mop_preg(mo->preg, isout, !isout, mo->size);
+    }
+    ai->aux = ma;
+    ai->implicit_defs = implicit;
+
+    // Store register outputs back to their destination lvalues. Use x16 (IP0,
+    // caller-saved, outside the operand pool) to hold the destination address so
+    // computing it never clobbers a pinned output register.
+    for (uint32_t k = 0; k < nout; k++) {
+        cm_asm_mop *mo = &ma->ops[k];
+        if (mo->is_imm) continue;
+        load_value(c, b, 16u, out_addr[k]);   // dest address in x16
+        emit_str_mem(c, b, mo->preg, 16u, 0, mo->size);
+    }
+}
+
 static void lower_inst(a64_ctx *c, cm_mir_block *b, cm_inst *ins) {
     const cm_target_desc *t = c->t;
     c->mf->cur_loc = ins->loc;   // -g: stamp all emitted machine insts with this loc
@@ -804,6 +912,9 @@ static void lower_inst(a64_ctx *c, cm_mir_block *b, cm_inst *ins) {
             store_result(c, b, SCRATCH_A, ins->result);
             return;
         }
+        case CM_OP_INLINE_ASM:
+            isel_a64_inline_asm(c, b, ins);
+            return;
         case CM_OP_PHI:
             // Lowered out-of-SSA by predecessor-edge copies after the main isel
             // pass (see the PHI-elimination loop below); emit nothing here.

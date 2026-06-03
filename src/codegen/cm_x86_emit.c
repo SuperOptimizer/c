@@ -162,6 +162,81 @@ static void emit_two(const cm_mir_func *f, cm_bytes *out, const char *mn,
     cm_text_putc(out, '\n');
 }
 
+// Resolve an inline-asm operand to a register name at the requested width.
+static const char *asm_op_regname(const cm_mir_func *f, const cm_asm_mop *mo,
+                                  uint8_t force) {
+    uint32_t pr = (mo->vreg != CM_VREG_NONE) ? resolve_reg(f, mo->vreg, false)
+                                             : mo->preg;
+    return reg_name(pr, force ? force : mo->size);
+}
+static int asm_op_by_name(const cm_mir_asm *ma, const char *name, size_t len) {
+    for (uint32_t i = 0; i < ma->nops; i++)
+        if (ma->ops[i].symname && strlen(ma->ops[i].symname) == len &&
+            memcmp(ma->ops[i].symname, name, len) == 0) return (int)i;
+    return -1;
+}
+static void asm_emit_op(const cm_mir_func *f, cm_bytes *o, const cm_asm_mop *mo,
+                        uint8_t force) {
+    if (mo->is_imm) { cm_text_putc(o, '$'); cm_text_i64(o, mo->imm); return; }
+    cm_text_puts(o, asm_op_regname(f, mo, force));
+}
+
+// Substitute the inline-asm template into final AT&T assembly text (post-RA).
+// Shared by the text emitter and the integrated object encoder.
+void cm_x86_inline_asm_text(const cm_mir_func *f, const cm_mir_asm *ma, cm_bytes *o) {
+    cm_text_putc(o, '\t');
+    for (const char *p = ma->templ; *p; ) {
+        char ch = *p;
+        if (ch == '\n') { cm_text_puts(o, "\n\t"); p++; continue; }
+        if (ch != '%') { cm_text_putc(o, ch); p++; continue; }
+        p++;
+        char m = *p;
+        if (m == '%') { cm_text_putc(o, '%'); p++; continue; }
+        if (m == '=') { p++; continue; }
+        uint8_t force = 0; bool is_label = false;
+        if (m == 'l') { is_label = true; p++; m = *p; }
+        else if (m == 'b') { force = 1; p++; m = *p; }
+        else if (m == 'w') { force = 2; p++; m = *p; }
+        else if (m == 'k') { force = 4; p++; m = *p; }
+        else if (m == 'q') { force = 8; p++; m = *p; }
+        if (m == '[') {
+            p++; const char *nm = p;
+            while (*p && *p != ']') p++;
+            size_t len = (size_t)(p - nm);
+            if (*p == ']') p++;
+            if (is_label) {
+                for (uint32_t i = 0; i < ma->nlabels; i++)
+                    if (ma->labelnames[i] && strlen(ma->labelnames[i]) == len &&
+                        memcmp(ma->labelnames[i], nm, len) == 0) {
+                        cm_text_puts(o, f->blocks[ma->labels[i]]->label); break;
+                    }
+            } else {
+                int oi = asm_op_by_name(ma, nm, len);
+                if (oi >= 0) asm_emit_op(f, o, &ma->ops[oi], force);
+            }
+            continue;
+        }
+        if (m >= '0' && m <= '9') {
+            uint32_t idx = 0;
+            while (*p >= '0' && *p <= '9') { idx = idx*10 + (uint32_t)(*p-'0'); p++; }
+            if (is_label) {
+                if (idx < ma->nlabels) cm_text_puts(o, f->blocks[ma->labels[idx]]->label);
+            } else if (idx < ma->nops) asm_emit_op(f, o, &ma->ops[idx], force);
+            continue;
+        }
+        cm_text_putc(o, '%');
+        if (m) { cm_text_putc(o, m); p++; }
+    }
+    cm_text_putc(o, '\n');
+}
+
+// GNU extended inline asm in the text (-S) path.
+static void emit_inline_asm(const cm_mir_func *f, cm_bytes *out, const cm_mir_inst *in) {
+    const cm_mir_asm *ma = (const cm_mir_asm *)in->aux;
+    if (!ma) return;
+    cm_x86_inline_asm_text(f, ma, out);
+}
+
 static void emit_inst(const cm_mir_func *f, cm_bytes *out, const cm_mir_inst *in) {
     switch (in->op) {
         case X86_MOV:     emit_two(f, out, "mov", in); break;
@@ -377,6 +452,9 @@ static void emit_inst(const cm_mir_func *f, cm_bytes *out, const cm_mir_inst *in
             cm_text_putc(out, '\n');
             break;
         }
+        case X86_INLINEASM:
+            emit_inline_asm(f, out, in);
+            break;
         case X86_RET:
             // handled by epilogue; explicit ret printed by caller wrapper.
             break;

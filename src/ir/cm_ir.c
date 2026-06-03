@@ -231,6 +231,7 @@ const char *cm_opcode_name(cm_opcode op) {
         case CM_OP_CONDBR:         return "condbr";
         case CM_OP_SWITCH:         return "switch";
         case CM_OP_UNREACHABLE:    return "unreachable";
+        case CM_OP_INLINE_ASM:     return "inlineasm";
         case CM_OP__COUNT:         break;
     }
     return "<?>";
