@@ -3089,6 +3089,28 @@ static const cm_value *fold_global_scalar(cm_lower_ctx *c, cm_ast_node *e,
                 obj->u.f.fp == CM_FP_F80 ? CM_APFLOAT_X87_F80  :
                 obj->u.f.fp == CM_FP_F128 ? CM_APFLOAT_BINARY128 :
                                             CM_APFLOAT_BINARY64;
+            // The scanner leaves lit.v.f64 == 0 (value pending decode); decode the
+            // raw spelling here, as the runtime float-literal path does. Reading
+            // v.f64 directly produced a 0.0-initialized scalar global.
+            const cm_literal *lit = &e->u.lit;
+            size_t rlen = 0;
+            const char *raw = lit->raw ? cm_intern_str(c->in, lit->raw, &rlen)
+                                       : nullptr;
+            if (raw && rlen) {
+                size_t scan = rlen;
+                while (scan > 0) {
+                    char ch = raw[scan - 1];
+                    if (ch == 'f' || ch == 'F' || ch == 'l' || ch == 'L' ||
+                        ch == 'd' || ch == 'D') scan--;
+                    else break;
+                }
+                cm_apfloat f; cm_status st;
+                if (lit->flags & CM_LITF_HEX)
+                    st = cm_apfloat_from_hex(raw, scan, fmt, CM_RM_NEAREST_EVEN, &f);
+                else
+                    st = cm_apfloat_from_decimal(raw, scan, fmt, CM_RM_NEAREST_EVEN, &f);
+                if (st == CM_OK) return cm_const_fp(c->module, obj, f);
+            }
             return cm_const_fp(c->module, obj,
                                cm_apfloat_from_double(c, e->u.lit.v.f64, fmt));
         }
@@ -3149,11 +3171,43 @@ static bool serialize_scalar(cm_lower_ctx *c, cm_ast_node *e, cm_fe_type *fe,
                      (p->kind == CM_AST_INIT_LIST && p->kid_count == 1)))
             p = p->kids[p->kid_count - 1];
         if (!p || p->kind != CM_AST_FLOAT_LIT) return false;
+        // The scanner leaves lit.v.f64 == 0 (value pending decode), so we must
+        // decode the raw spelling here exactly as the runtime float-literal path
+        // (case CM_AST_FLOAT_LIT in lower_expr) does. Reading v.f64 directly
+        // serialized every FP initializer as 0.0 — which silently zeroed every
+        // static const double table (e.g. pow10_pos's), a fatal self-host bug.
+        const cm_literal *lit = &p->u.lit;
+        cm_apfloat_format fmt = (esz == 4) ? CM_APFLOAT_BINARY32
+                                           : CM_APFLOAT_BINARY64;
+        double dv;
+        size_t rlen = 0;
+        const char *raw = lit->raw ? cm_intern_str(c->in, lit->raw, &rlen)
+                                   : nullptr;
+        if (raw && rlen) {
+            size_t scan = rlen;
+            while (scan > 0) {
+                char ch = raw[scan - 1];
+                if (ch == 'f' || ch == 'F' || ch == 'l' || ch == 'L' ||
+                    ch == 'd' || ch == 'D') scan--;
+                else break;
+            }
+            cm_apfloat f; cm_status st;
+            if (lit->flags & CM_LITF_HEX)
+                st = cm_apfloat_from_hex(raw, scan, fmt, CM_RM_NEAREST_EVEN, &f);
+            else
+                st = cm_apfloat_from_decimal(raw, scan, fmt, CM_RM_NEAREST_EVEN, &f);
+            if (st != CM_OK) return false;
+            // Re-interpret the apfloat datum as a host double for byte emission.
+            uint64_t fbits = f.bits64;
+            memcpy(&dv, &fbits, 8);
+        } else {
+            dv = lit->v.f64;
+        }
         if (esz == 4) {
-            float f = (float)p->u.lit.v.f64; uint32_t fb; memcpy(&fb, &f, 4);
+            float f = (float)dv; uint32_t fb; memcpy(&fb, &f, 4);
             for (int i = 0; i < 4; i++) buf[off + i] = (uint8_t)(fb >> (i * 8));
         } else {
-            double dv = p->u.lit.v.f64; uint64_t b; memcpy(&b, &dv, 8);
+            uint64_t b; memcpy(&b, &dv, 8);
             for (uint32_t i = 0; i < esz && i < 8; i++)
                 buf[off + i] = (uint8_t)(b >> (i * 8));
         }

@@ -229,15 +229,45 @@ static cm_type *int_lit_type(cm_sema *s, const cm_literal *lit) {
         uint32_t w = lit->bitint_width ? lit->bitint_width : 1;
         return cm_type_bitint(cm_sema_types(s), w, !u);
     }
-    if (f & CM_LITF_LL)
-        return builtin(s, u ? CM_TYPE_ULLONG : CM_TYPE_LLONG);
-    if (f & CM_LITF_L)
-        return builtin(s, u ? CM_TYPE_ULONG : CM_TYPE_LONG);
-    // No size suffix: the converter's chosen value already fits; LP64 means an
-    // unsuffixed decimal that overflows int widens to long/long long. We trust
-    // the converter's width hint via the value, but default to int/uint here and
-    // let the eval/decl areas re-widen if needed. Use unsigned when 'u'.
-    return builtin(s, u ? CM_TYPE_UINT : CM_TYPE_INT);
+    // An integer constant takes the first type in a candidate list (determined
+    // by suffix and base) that can represent its value (C23 6.4.4.1 p5/Table).
+    // We must consult the decoded value, not just the suffix: e.g. the hex
+    // constant 0xffffffffffffffffu does not fit in `unsigned int`, so it must
+    // widen to `unsigned long`/`unsigned long long`. Failing to do so truncated
+    // such masks to 32 bits (a fatal self-host miscompile of ~(uintptr_t)x).
+    const cm_target_layout *tl = cm_sema_target(s);
+    bool decimal = (f & (CM_LITF_HEX | CM_LITF_OCTAL | CM_LITF_BINARY)) == 0;
+    uint64_t value = lit->v.u64;
+
+    uint16_t int_w  = (uint16_t)(cm_target_size_of(tl, CM_TYPE_INT)   * 8u);
+    uint16_t long_w = (uint16_t)(cm_target_size_of(tl, CM_TYPE_LONG)  * 8u);
+    uint16_t ll_w   = (uint16_t)(cm_target_size_of(tl, CM_TYPE_LLONG) * 8u);
+
+    // Candidate rank floor from the size suffix.
+    uint16_t floor_w = int_w;
+    if (f & CM_LITF_LL) floor_w = ll_w;
+    else if (f & CM_LITF_L) floor_w = long_w;
+
+    cm_type_kind signed_kind[3] = { CM_TYPE_INT, CM_TYPE_LONG, CM_TYPE_LLONG };
+    cm_type_kind uns_kind[3]    = { CM_TYPE_UINT, CM_TYPE_ULONG, CM_TYPE_ULLONG };
+    uint16_t cand[3] = { int_w, long_w, ll_w };
+    for (uint32_t ci = 0; ci < 3; ++ci) {
+        uint16_t w = cand[ci];
+        if (w < floor_w) continue;
+        // Try signed (unless the 'u' suffix forces unsigned): fits if the value
+        // has the top bit clear at this width.
+        if (!u) {
+            if (w >= 64 || (value >> (w - 1u)) == 0)
+                return builtin(s, signed_kind[ci]);
+        }
+        // Try unsigned (always a candidate for hex/octal/binary, or with 'u').
+        if (u || !decimal) {
+            if (w >= 64 || (value >> w) == 0)
+                return builtin(s, uns_kind[ci]);
+        }
+    }
+    // Fallback: widest rank. Unsigned for hex/octal/binary or 'u'; else signed.
+    return builtin(s, (u || !decimal) ? CM_TYPE_ULLONG : CM_TYPE_LLONG);
 }
 
 static cm_type *float_lit_type(cm_sema *s, const cm_literal *lit) {
