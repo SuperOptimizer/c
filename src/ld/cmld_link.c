@@ -18,6 +18,36 @@
 #include "cm_reloc.h"
 #include "cm_sort.h"
 #include "cm_vector.h"
+#include "cmld_lto.h"   // M8f FULL LTO: merge CMIR + whole-program opt + codegen
+
+// CMIR-in-CMO framing (mirrors cm_cmo.h's cm_cmir_frame; not included to avoid
+// pulling the CMIR enum names into the object-side TU). 16-byte header:
+//   u32 magic "CMIR" | u16 container_version | u16 ir_version | u64 ir_byte_len
+#define CM_LD_CMIR_MAGIC 0x52494D43u
+#define CM_LD_CMIR_FRAME 16u
+
+// If `o` carries a serialized-CMIR section (CM_SEC_CMIR, an LTO object), point
+// *ir/*ir_len at the IR blob (past the 16-byte frame) and return true. The blob
+// is owned by the object's arena (lives for the link). Returns false for plain
+// machine-code objects.
+static bool obj_cmir_blob(const cm_obj *o, const uint8_t **ir, size_t *ir_len) {
+    for (size_t s = 0; s < o->nsec; s++) {
+        const cm_section *sec = &o->secs[s];
+        if (sec->kind != CM_SEC_CMIR || !sec->data) continue;
+        if (sec->size < CM_LD_CMIR_FRAME) continue;
+        const uint8_t *p = sec->data;
+        uint32_t magic = (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+                         ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+        if (magic != CM_LD_CMIR_MAGIC) continue;
+        uint64_t len = 0;
+        for (int b = 0; b < 8; b++) len |= (uint64_t)p[8 + b] << (8 * b);
+        if (len > sec->size - CM_LD_CMIR_FRAME) continue;
+        *ir = p + CM_LD_CMIR_FRAME;
+        *ir_len = (size_t)len;
+        return true;
+    }
+    return false;
+}
 
 // ---------------------------------------------------------------------------
 // Default layout constants (docs/09 §5.3). A conventional Linux static base.
@@ -454,6 +484,13 @@ cm_status cm_ld_link(const cm_ld_options *opts) {
     c.got_base = 0;
     bool arch_known = opts->arch_set;
 
+    // M8f FULL LTO: CMIR-bearing inputs are collected here (in stable input/
+    // archive order) instead of being ingested as machine code. After the input
+    // pass we merge them, run the whole-program pipeline, codegen one native
+    // object, and ingest THAT. Mixed links (some LTO, some native .o) just work:
+    // the native objects ingest normally; the LTO part becomes one more object.
+    cm_vec lto_inputs; cm_vec_init(&lto_inputs, sizeof(cm_lto_input), arena);
+
     // ---- (1) input resolution + archive selection ------------------------
     for (size_t i = 0; i < opts->n_inputs; i++) {
         const char *path = opts->inputs[i];
@@ -509,7 +546,12 @@ cm_status cm_ld_link(const cm_ld_options *opts) {
                     }
                     if (!needed) continue;
                     if (!arch_known) { c.arch = o->arch; arch_known = true; }
-                    if (ingest_object(&c, o, ar.members[m].name,
+                    const uint8_t *ir; size_t irl;
+                    if (obj_cmir_blob(o, &ir, &irl)) {
+                        cm_lto_input li = { .ir = ir, .ir_len = irl,
+                                            .path = ar.members[m].name };
+                        cm_vec_push_value(&lto_inputs, &li);
+                    } else if (ingest_object(&c, o, ar.members[m].name,
                                       opts->allow_multiple_def) != CM_OK) {
                         cm_arena_destroy(arena); return CM_ERR_VERIFY;
                     }
@@ -556,9 +598,65 @@ cm_status cm_ld_link(const cm_ld_options *opts) {
                 cm_arena_destroy(arena); return CM_ERR_PARSE;
             }
             if (!arch_known) { c.arch = o->arch; arch_known = true; }
-            if (ingest_object(&c, o, path, opts->allow_multiple_def) != CM_OK) {
+            const uint8_t *ir; size_t irl;
+            if (obj_cmir_blob(o, &ir, &irl)) {
+                cm_lto_input li = { .ir = ir, .ir_len = irl, .path = path };
+                cm_vec_push_value(&lto_inputs, &li);
+            } else if (ingest_object(&c, o, path, opts->allow_multiple_def) != CM_OK) {
                 cm_arena_destroy(arena); return CM_ERR_VERIFY;
             }
+        }
+    }
+
+    // ---- (1b) FULL LTO: merge collected CMIR + whole-program opt + codegen --
+    // Produce one native relocatable object from all CMIR inputs and ingest it
+    // like any machine-code .o. Inputs are already in stable order (input/archive
+    // order); the merge + pipeline are single-threaded ⇒ byte-deterministic.
+    if (lto_inputs.len) {
+        if (!arch_known) { c.arch = opts->arch; arch_known = opts->arch_set; }
+        uint8_t opt = (uint8_t)(opts->lto_opt_level <= 3 ? opts->lto_opt_level : 3);
+
+        // Build the "keep externally visible" set for whole-program
+        // internalization: every symbol a NATIVE (non-LTO) input still leaves
+        // undefined (so the LTO part must export it), plus the link entry. For a
+        // shared-object output every defined symbol is part of the ABI, so we add
+        // nothing to internalize beyond decls (handled by passing the full def
+        // set as kept) — modelled here by leaving `keep` to subsume all names via
+        // a sentinel: for -shared we pass a NULL keep with n_keep encoding "keep
+        // all" is not expressible, so we instead add every LTO-defined external
+        // name. Simplest: for -shared, skip internalization by keeping nothing
+        // The "keep externally visible" set = every name a NATIVE input leaves
+        // undefined (the LTO part must export it) + the link entry.
+        cm_vec keep; cm_vec_init(&keep, sizeof(const char *), arena);
+        for (size_t u = 0; u < c.undef.len; u++) {
+            const char *nm = CM_VEC_AT(&c.undef, const char *, u);
+            cm_vec_push_value(&keep, &nm);
+        }
+        const char *entry = opts->entry ? opts->entry : "_start";
+        cm_vec_push_value(&keep, &entry);
+
+        const uint8_t *obj_data = nullptr; size_t obj_len = 0;
+        // For -shared/-pie every defined symbol is part of the ABI, so suppress
+        // internalization entirely via the n_keep==SIZE_MAX "keep all" sentinel
+        // (keepv unused then). Otherwise pass the undef+entry keep set. Both the
+        // pointer and the count are chosen once (cm rejects reassigning a
+        // const-qualified pointer, so no post-hoc mutation).
+        bool keep_all = (opts->shared || opts->pie);
+        const char *const *keepv = keep_all ? nullptr
+                                            : (const char *const *)keep.data;
+        size_t n_keep = keep_all ? (size_t)-1 : keep.len;
+        cm_status lst = cm_lto_codegen(arena, (uint8_t)c.arch, opt,
+                                       (const cm_lto_input *)lto_inputs.data,
+                                       lto_inputs.len, keepv, n_keep,
+                                       &obj_data, &obj_len);
+        if (lst != CM_OK) { cm_arena_destroy(arena); return lst; }
+        cm_obj *lo = nullptr;
+        if (cm_obj_read(obj_data, obj_len, arena, nullptr, &lo) != CM_OK || !lo) {
+            ld_err("LTO: synthesized object is malformed%s", "");
+            cm_arena_destroy(arena); return CM_ERR_PARSE;
+        }
+        if (ingest_object(&c, lo, "<lto>", opts->allow_multiple_def) != CM_OK) {
+            cm_arena_destroy(arena); return CM_ERR_VERIFY;
         }
     }
     if (!arch_known) { ld_err("no input objects%s", ""); cm_arena_destroy(arena); return CM_ERR_INVALID_ARG; }

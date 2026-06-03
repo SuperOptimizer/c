@@ -69,6 +69,7 @@ typedef struct cm_emit_section {
     bool           is_nobits;     // .bss-style
     bool           is_writable;
     bool           is_debug;      // non-ALLOC PROGBITS (.debug_*): flags = 0
+    bool           is_cmir;       // serialized-CMIR carrier (LTO): CM_SEC_CMIR
 } cm_emit_section;
 
 typedef struct cm_emit_symbol {

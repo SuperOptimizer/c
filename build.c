@@ -279,6 +279,8 @@ static const char *const IR_print_in[]     = { "src/ir/cm_irprint.c", nullptr };
 static const char *const IR_print_out[]    = { "out/cm_irprint.o", nullptr };
 static const char *const IR_verify_in[]    = { "src/ir/cm_irverify.c", nullptr };
 static const char *const IR_verify_out[]   = { "out/cm_irverify.o", nullptr };
+static const char *const IR_serial_in[]    = { "src/ir/cm_irserial.c", nullptr };
+static const char *const IR_serial_out[]   = { "out/cm_irserial.o", nullptr };
 static const char *const CG_lower_in[]      = { "src/codegen/cm_lower.c", nullptr };
 static const char *const CG_lower_out[]     = { "out/cm_lower.o", nullptr };
 // codegen: shared target-neutral MIR + generic regalloc + x86-64 backend (M4).
@@ -342,6 +344,8 @@ static const char *const LD_dynamic_in[]  = { "src/ld/cmld_dynamic.c", nullptr }
 static const char *const LD_dynamic_out[] = { "out/cmld_dynamic.o", nullptr };
 static const char *const LD_main_in[]     = { "src/ld/cmld_main.c", nullptr };
 static const char *const LD_main_out[]    = { "out/cmld_main.o", nullptr };
+static const char *const LD_lto_in[]      = { "src/ld/cmld_lto.c", nullptr };
+static const char *const LD_lto_out[]     = { "out/cmld_lto.o", nullptr };
 static const char *const AR_main_in[]     = { "src/ar/cmar_main.c", nullptr };
 static const char *const AR_main_out[]    = { "out/cmar_main.o", nullptr };
 
@@ -463,6 +467,7 @@ static const char *const CMCC_in[] = {
     "out/cm_sema_const.o", "out/cm_sema_init.o",
     // M4: CMIR core + lowering + verifier/printer + both backends + integration.
     "out/cm_ir.o", "out/cm_irbuilder.o", "out/cm_irprint.o", "out/cm_irverify.o",
+    "out/cm_irserial.o",
     "out/cm_lower.o", "out/cm_compile.o",
     "out/cm_target.o", "out/cm_mir.o", "out/cm_regalloc.o",
     "out/cm_x86_isel.o", "out/cm_x86_emit.o",
@@ -494,6 +499,7 @@ static const char *const CMCC_argv[] = {
     "out/cm_sema_decl.o", "out/cm_sema_expr.o", "out/cm_sema_stmt.o",
     "out/cm_sema_const.o", "out/cm_sema_init.o",
     "out/cm_ir.o", "out/cm_irbuilder.o", "out/cm_irprint.o", "out/cm_irverify.o",
+    "out/cm_irserial.o",
     "out/cm_lower.o", "out/cm_compile.o",
     "out/cm_target.o", "out/cm_mir.o", "out/cm_regalloc.o",
     "out/cm_x86_isel.o", "out/cm_x86_emit.o",
@@ -532,15 +538,37 @@ static const char *const CMAS_argv[] = {
 #define M6_OBJ_LIB \
     "out/cm_object.o", "out/cm_reloc.o", "out/cm_elf.o", "out/cm_macho.o", "out/cm_coff.o", "out/cm_cmo.o", "out/cm_mc.o"
 
-// cmld — the static linker (M6). archive reader + linker core + driver.
+// M8f FULL LTO: cmld merges CMIR + whole-program-optimizes + codegens, so the
+// linker links the entire compiler BACKEND (IR + serializer + optimizer + isel/
+// regalloc/emit). NOT the frontend (cpp/parse/sema): LTO consumes serialized
+// CMIR, never source. This is the codegen/opt subset of CMCC_in.
+#define CMLD_LTO_OBJ \
+    "out/cmld_lto.o", \
+    "out/cm_ir.o", "out/cm_irbuilder.o", "out/cm_irprint.o", "out/cm_irverify.o", \
+    "out/cm_irserial.o", \
+    "out/cm_target.o", "out/cm_mir.o", "out/cm_regalloc.o", \
+    "out/cm_x86_isel.o", "out/cm_x86_emit.o", \
+    "out/cm_arm64_isel.o", "out/cm_arm64_emit.o", \
+    "out/cm_x86_encode.o", "out/cm_arm64_encode.o", \
+    "out/cm_objemit.o", "out/cm_objemit_build.o", "out/cm_dwarf.o", \
+    "out/cm_pass.o", "out/cm_analysis.o", "out/cm_pipeline.o", \
+    "out/cm_opt_util.o", "out/cm_valuenum.o", "out/cm_opt_cfg.o", \
+    "out/cm_mem2reg.o", "out/cm_sccp.o", "out/cm_instcombine.o", \
+    "out/cm_simplifycfg.o", "out/cm_dce.o", "out/cm_cse.o", "out/cm_gvn.o", \
+    "out/cm_licm.o", "out/cm_unroll.o", "out/cm_inline.o", "out/cm_globaldce.o"
+
+// cmld — the static linker (M6) + FULL LTO codegen (M8f). archive reader + linker
+// core + driver + LTO merge/opt/codegen backend.
 static const char *const CMLD_in[] = {
     "out/cmld_main.o", "out/cmld_link.o", "out/cmld_dynamic.o", "out/cm_archive.o",
+    CMLD_LTO_OBJ,
     M6_OBJ_LIB, "out/libcm_support.a", nullptr,
 };
 static const char *const CMLD_out[] = { "out/cmld", nullptr };
 static const char *const CMLD_argv[] = {
     CM_CC, CM_CSTD, CM_CWARN_0, CM_CWARN_1, CM_CWARN_2,
     "out/cmld_main.o", "out/cmld_link.o", "out/cmld_dynamic.o", "out/cm_archive.o",
+    CMLD_LTO_OBJ,
     M6_OBJ_LIB, "out/libcm_support.a", "-o", "out/cmld", nullptr,
 };
 
@@ -603,7 +631,7 @@ static const char *const SCONF_RUN_argv[] = {
 // or structural-only if the VM is absent), plus the CMIR round-trip + negative
 // verifier. Depends on cmcc and the ir_roundtrip binary.
 static const char *const CGCONF_RUN_in[] = {
-    "out/cmcc", "out/ir_roundtrip", nullptr,
+    "out/cmcc", "out/ir_roundtrip", "out/ir_serial_roundtrip", nullptr,
 };
 static const char *const CGCONF_RUN_argv[] = {
     "/bin/sh", "tests/codegen/run_codegen_conformance.sh", nullptr,
@@ -673,6 +701,20 @@ static const char *const DWARF_RUN_in[] = {
 };
 static const char *const DWARF_RUN_argv[] = {
     "/bin/sh", "tests/dwarf/run_dwarf_gate.sh", nullptr,
+};
+
+// lto-suite: the M8f FULL-LTO gate (docs/06 LTO entry; docs/08/09 CMO). A
+// multi-TU program (main/math/state/util) with cross-module calls, a shared
+// global, and two colliding file-local statics: built with `cmcc -flto` ->
+// cmld (detect/merge/whole-program-opt/codegen), asserting RUN-CORRECT (==
+// non-LTO, both arches), cross-module inline+internalize+dead-strip,
+// byte-determinism, and a mixed LTO+native link. Needs the cm toolchain +
+// (optionally) the VM; degrades to structural-only without run-elf.sh.
+static const char *const LTO_RUN_in[] = {
+    "out/cmcc", "out/cmas", "out/cmld", "out/cmnm", "out/cmsize", "out/cmreadelf", nullptr,
+};
+static const char *const LTO_RUN_argv[] = {
+    "/bin/sh", "tests/lto/run_lto_suite.sh", nullptr,
 };
 
 // parse-conformance: the M2 accept/reject golden + determinism suite (docs/12 M2
@@ -767,6 +809,7 @@ static const char *const TEST_smoke_argv[] = {
 static const char *const IRRT_in[] = {
     "tests/codegen/ir_roundtrip.c",
     "out/cm_ir.o", "out/cm_irbuilder.o", "out/cm_irprint.o", "out/cm_irverify.o",
+    "out/cm_irserial.o",
     "out/libcm_support.a", nullptr,
 };
 static const char *const IRRT_out[] = { "out/ir_roundtrip", nullptr };
@@ -775,7 +818,27 @@ static const char *const IRRT_argv[] = {
     "-Isrc/support", "-Isrc/diag", "-Isrc/ir",
     "tests/codegen/ir_roundtrip.c",
     "out/cm_ir.o", "out/cm_irbuilder.o", "out/cm_irprint.o", "out/cm_irverify.o",
+    "out/cm_irserial.o",
     "out/libcm_support.a", "-o", "out/ir_roundtrip", nullptr,
+};
+
+// ir_serial_roundtrip (M8f): CMIR BINARY serialize/deserialize gate. Builds a
+// module covering many node kinds, serializes -> deserializes -> reserializes,
+// asserting byte-stability + verifier acceptance + structural fidelity.
+static const char *const IRSRT_in[] = {
+    "tests/codegen/ir_serial_roundtrip.c",
+    "out/cm_ir.o", "out/cm_irbuilder.o", "out/cm_irprint.o", "out/cm_irverify.o",
+    "out/cm_irserial.o",
+    "out/libcm_support.a", nullptr,
+};
+static const char *const IRSRT_out[] = { "out/ir_serial_roundtrip", nullptr };
+static const char *const IRSRT_argv[] = {
+    CM_CC, CM_CSTD, CM_CWARN_0, CM_CWARN_1, CM_CWARN_2,
+    "-Isrc/support", "-Isrc/diag", "-Isrc/ir",
+    "tests/codegen/ir_serial_roundtrip.c",
+    "out/cm_ir.o", "out/cm_irbuilder.o", "out/cm_irprint.o", "out/cm_irverify.o",
+    "out/cm_irserial.o",
+    "out/libcm_support.a", "-o", "out/ir_serial_roundtrip", nullptr,
 };
 
 // Determinism harness (docs/02 §9, docs/11 §9): a standalone tool that runs a
@@ -805,7 +868,7 @@ static const char *const ALL_in[]  = {
 static const char *const TEST_in[] = {
     "out/test_support_smoke", "out/cm_determinism_check",
     "out/cpp_torture", "out/parse_conformance", "out/sema_conformance",
-    "out/ir_roundtrip", "out/csmith_gen", nullptr,
+    "out/ir_roundtrip", "out/ir_serial_roundtrip", "out/csmith_gen", nullptr,
 };
 
 // One compile step's argv. Each compile node owns its own argv array so the
@@ -908,6 +971,7 @@ CM_COMPILE_IR_ARGV(AV_ir_ir,      "src/ir/cm_ir.c",         "out/cm_ir.o");
 CM_COMPILE_IR_ARGV(AV_ir_builder, "src/ir/cm_irbuilder.c",  "out/cm_irbuilder.o");
 CM_COMPILE_IR_ARGV(AV_ir_print,   "src/ir/cm_irprint.c",    "out/cm_irprint.o");
 CM_COMPILE_IR_ARGV(AV_ir_verify,  "src/ir/cm_irverify.c",   "out/cm_irverify.o");
+CM_COMPILE_IR_ARGV(AV_ir_serial,  "src/ir/cm_irserial.c",   "out/cm_irserial.o");
 
 // codegen backend objects (M4): target-neutral MIR + generic regalloc + the
 // x86-64 SysV backend. Include surface is support + diag + ir + codegen; these
@@ -980,6 +1044,16 @@ CM_COMPILE_LD_ARGV(AV_ld_link,    "src/ld/cmld_link.c",  "out/cmld_link.o");
 CM_COMPILE_LD_ARGV(AV_ld_dynamic, "src/ld/cmld_dynamic.c", "out/cmld_dynamic.o");
 CM_COMPILE_LD_ARGV(AV_ld_main,    "src/ld/cmld_main.c",  "out/cmld_main.o");
 CM_COMPILE_LD_ARGV(AV_ar_main,    "src/ar/cmar_main.c",  "out/cmar_main.o");
+
+// M8f: the cmld FULL-LTO TU. The CMIR side of the linker's LTO seam — it includes
+// cm_ir.h + the optimizer + the integrated emitter's CMIR side, so its include
+// surface is ir + opt + codegen (NOT object: cm_object.h would clash with cm_ir).
+static const char *const AV_ld_lto[] = {
+    CM_CC, CM_CSTD, CM_CWARN_0, CM_CWARN_1, CM_CWARN_2,
+    "-Isrc/support", "-Isrc/diag", "-Isrc/ir", "-Isrc/opt", "-Isrc/codegen",
+    "-Isrc/object", "-Isrc/ld",   // -Isrc/object only for the neutral cm_reloc.h
+    "-c", "src/ld/cmld_lto.c", "-o", "out/cmld_lto.o", nullptr,
+};
 
 // binutils suite (src/binutils). Built on libcm_object; include support+object.
 #define CM_COMPILE_BU_ARGV(name, src, obj)                                    \
@@ -1123,6 +1197,7 @@ static const cm_step cm_graph[] = {
     { "ir/cm_irbuilder",   IR_builder_in,  IR_builder_out,  AV_ir_builder, 0 },
     { "ir/cm_irprint",     IR_print_in,    IR_print_out,    AV_ir_print,   0 },
     { "ir/cm_irverify",    IR_verify_in,   IR_verify_out,   AV_ir_verify,  0 },
+    { "ir/cm_irserial",    IR_serial_in,   IR_serial_out,   AV_ir_serial,  0 },
     // --- codegen lowering (M4) compile ---
     { "codegen/cm_lower",  CG_lower_in,    CG_lower_out,    AV_cg_lower,   0 },
     // --- codegen backend (M4): shared MIR/regalloc + x86-64 SysV ---
@@ -1158,6 +1233,7 @@ static const cm_step cm_graph[] = {
     { "ld/cmld_link",        LD_link_in,      LD_link_out,      AV_ld_link,    0 },
     { "ld/cmld_dynamic",     LD_dynamic_in,   LD_dynamic_out,   AV_ld_dynamic, 0 },
     { "ld/cmld_main",        LD_main_in,      LD_main_out,      AV_ld_main,    0 },
+    { "ld/cmld_lto",         LD_lto_in,       LD_lto_out,       AV_ld_lto,     0 },
     { "ar/cmar_main",        AR_main_in,      AR_main_out,      AV_ar_main,    0 },
     // --- M6: binutils suite ---
     { "binutils/cm_bintool", BU_bintool_in,   BU_bintool_out,   AV_bu_bintool, 0 },
@@ -1215,6 +1291,7 @@ static const cm_step cm_graph[] = {
     { "test/parse_conformance", PCONF_in,     PCONF_out,        PCONF_argv,  0 },
     { "test/sema_conformance", SCONF_in,      SCONF_out,        SCONF_argv,  0 },
     { "test/ir_roundtrip",   IRRT_in,         IRRT_out,         IRRT_argv,   0 },
+    { "test/ir_serial_roundtrip", IRSRT_in,   IRSRT_out,        IRSRT_argv,  0 },
     { "test/csmith_gen",     CSGEN_in,        CSGEN_out,        CSGEN_argv,  0 },
     // --- phony aggregates ---
     { "parse",               PARSE_ALL_in,    PHONY_none,       PHONY_none,  CM_STEP_PHONY },
@@ -1229,6 +1306,7 @@ static const cm_step cm_graph[] = {
     { "binutils-conformance", BUCONF_RUN_in,  PHONY_none,       BUCONF_RUN_argv, CM_STEP_ALWAYS },
     { "format-matrix",       FMTMX_RUN_in,    PHONY_none,       FMTMX_RUN_argv,  CM_STEP_ALWAYS },
     { "dwarf-gate",          DWARF_RUN_in,    PHONY_none,       DWARF_RUN_argv,  CM_STEP_ALWAYS },
+    { "lto-suite",           LTO_RUN_in,      PHONY_none,       LTO_RUN_argv,    CM_STEP_ALWAYS },
 };
 static constexpr size_t CM_GRAPH_N = sizeof cm_graph / sizeof cm_graph[0];
 

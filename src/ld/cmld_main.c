@@ -70,7 +70,7 @@ int main(int argc, char **argv) {
     cm_vec inputs; cm_vec_init(&inputs, sizeof(const char *), arena);
     cm_vec libpaths; cm_vec_init(&libpaths, sizeof(const char *), arena);
 
-    cm_ld_options opts = { .entry = nullptr };
+    cm_ld_options opts = { .entry = nullptr, .lto_opt_level = 2 };
     bool whole = false;
     bool static_link = false;
 
@@ -133,6 +133,14 @@ int main(int argc, char **argv) {
             if (strcmp(z, "muldefs") == 0) opts.allow_multiple_def = true;
             else if (strcmp(z, "now") == 0) opts.bind_now = true;
             /* other -z keywords accepted as no-ops in this slice */
+        } else if (strcmp(a, "-flto") == 0 || strcmp(a, "--lto") == 0) {
+            /* LTO is auto-detected from .cmir inputs; this just keeps the
+               default merged -O level. Accepted for driver/build symmetry. */
+        } else if (strncmp(a, "-flto=", 6) == 0) {
+            unsigned long v = strtoul(a + 6, nullptr, 10);
+            opts.lto_opt_level = (uint8_t)(v > 3 ? 3 : v);
+        } else if (strcmp(a, "-fno-lto") == 0) {
+            /* no-op: detection is driven by the .cmir section, not this flag */
         } else if (strcmp(a, "--gc-sections") == 0) {
             opts.gc_sections = true;
         } else if (strcmp(a, "--no-gc-sections") == 0) {

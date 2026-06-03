@@ -42,9 +42,10 @@ cm_status cm_emit_build_obj(cm_arena *arena, const cm_emit_unit *u, cm_obj **out
         const cm_emit_section *es = &u->secs[i];
         cm_section s; memset(&s, 0, sizeof s);
         s.name = es->name;
-        s.kind = es->is_nobits ? CM_SEC_NOBITS : CM_SEC_PROGBITS;
-        s.flags = es->is_debug
-                ? 0u   // .debug_*: non-ALLOC PROGBITS (no runtime memory)
+        s.kind = es->is_cmir   ? CM_SEC_CMIR
+               : es->is_nobits ? CM_SEC_NOBITS : CM_SEC_PROGBITS;
+        s.flags = (es->is_debug || es->is_cmir)
+                ? 0u   // .debug_* / .cmir: non-ALLOC (no runtime memory)
                 : (CM_SEC_F_ALLOC
                    | (es->is_code ? CM_SEC_F_EXEC : 0u)
                    | (es->is_writable ? CM_SEC_F_WRITE : 0u));

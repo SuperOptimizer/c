@@ -80,6 +80,11 @@ typedef struct cm_compile_opts {
     // `debug` enables it; the srcmgr resolves source locations to file:line:col,
     // and the path/dir fill the compile-unit DIE. All borrowed for the call.
     bool                debug;
+    // -flto (M8f FULL LTO): emit the serialized CMIR module into the object as a
+    // CM_SEC_CMIR sub-section (CMO container) so cmld can merge + whole-program
+    // optimize at link time. Implies CMO output (objfmt is forced to CMO when
+    // set). Opt-in; the default (non-LTO) path is unaffected.
+    bool                lto;
     const cm_srcmgr    *srcmgr;
     const char         *debug_main_file;  // primary source path (DW_AT_name)
     const char         *debug_comp_dir;   // DW_AT_comp_dir

@@ -110,6 +110,7 @@ typedef struct {
     cm_compile_objfmt objfmt;         // -fmt / target-implied object container
     bool              objfmt_set;     // explicit -fmt overrides target default
     bool              debug;          // -g : emit DWARF debug info (M8e)
+    bool              lto;            // -flto : embed serialized CMIR (M8f)
 } cm_opts;
 
 static void usage(FILE *f) {
@@ -245,6 +246,8 @@ int main(int argc, char **argv) {
         else if (strcmp(a, "-g") == 0 || strcmp(a, "-g2") == 0 ||
                  strcmp(a, "-ggdb") == 0) { opts.debug = true; }
         else if (strcmp(a, "-g0") == 0) { opts.debug = false; }
+        else if (strcmp(a, "-flto") == 0) { opts.lto = true; }
+        else if (strcmp(a, "-fno-lto") == 0) { opts.lto = false; }
         else if (strcmp(a, "-fverify-each") == 0) { opts.verify_each = true; }
         else if (strcmp(a, "-fno-verify-each") == 0) { opts.verify_each = false; }
         // -ffast-math: shorthand for the aggressive math assumption group.
@@ -450,8 +453,9 @@ int main(int argc, char **argv) {
                               .optlevel = opts.optlevel,
                               .ub_bits = ub_bits,
                               .verify_each = opts.verify_each,
-                              .objfmt = opts.objfmt,
+                              .objfmt = opts.lto ? CM_OBJFMT_CMO : opts.objfmt,
                               .debug = opts.debug && stage == CM_STAGE_OBJECT,
+                              .lto = opts.lto && stage == CM_STAGE_OBJECT,
                               .srcmgr = &d.sm,
                               .debug_main_file = opts.input,
                               .debug_comp_dir = comp_dir,

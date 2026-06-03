@@ -40,6 +40,13 @@ typedef struct cm_ld_options {
     const char  *dynamic_linker; // --dynamic-linker; default /lib/cmld.so.1
     const char **needed;       // explicit DT_NEEDED names (from shared inputs)
     size_t       n_needed;
+
+    // ---- M8f FULL LTO ----
+    // CMIR-bearing CMO inputs are merged into one module, whole-program optimized
+    // at this -O level, and codegenned to one native object before linking. The
+    // path is auto-detected per input (the .cmir section); this just selects the
+    // merged pipeline's optimization level (-flto[=N]; default 2).
+    uint8_t      lto_opt_level;        // 0..3; default 2
 } cm_ld_options;
 
 // Link per `opts`. Emits a static ELF executable to opts->output_path via

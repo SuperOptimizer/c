@@ -20,6 +20,13 @@
 #include "cm_bytesink.h"
 #include "cm_pipeline.h"   // cm_opt_run / cm_opt_level (CMIR-side: safe after the rename block)
 #include "cm_objemit.h"    // integrated emitter seam (neutral; no cm_object/cm_ir clash)
+#include "cm_irserial.h"   // CMIR binary serialize for -flto (M8f)
+
+// CMIR-in-CMO framing (mirrors cm_cmo.h's cm_cmir_frame; not included here to
+// avoid the cm_object/cm_ir enum clash across this TU's seam). 16-byte header:
+//   u32 magic "CMIR" | u16 container_version | u16 ir_version | u64 ir_byte_len
+#define CM_COMPILE_CMIR_MAGIC   0x52494D43u
+#define CM_COMPILE_CMIR_SECNAME ".cmir"
 
 static cm_opt_level cm_compile_map_optlevel(cm_compile_optlevel l) {
     switch (l) {
@@ -150,11 +157,43 @@ cm_status cm_compile_tu(cm_arena *arena, cm_ast_ctx *ast_ctx, cm_interner *in,
             .comp_dir = opts->debug_comp_dir,
             .producer = opts->debug_producer };
         CM_TRY(cm_emit_lower_module(arena, td, m, &unit, diag, &dbg));
-        const uint8_t *data = nullptr; size_t len = 0;
+
         cm_emit_format ef = (opts->objfmt == CM_OBJFMT_CMO)   ? CM_EMIT_FMT_CMO
                           : (opts->objfmt == CM_OBJFMT_MACHO) ? CM_EMIT_FMT_MACHO
                           : (opts->objfmt == CM_OBJFMT_COFF)  ? CM_EMIT_FMT_COFF
                                                               : CM_EMIT_FMT_ELF;
+
+        // -flto: serialize the (already verified+optimized) CMIR module and embed
+        // it as a CM_SEC_CMIR sub-section. The section carries a 16-byte CMIR
+        // frame header followed by the binary IR blob. LTO forces CMO output (the
+        // only container that round-trips a CM_SEC_CMIR section losslessly).
+        if (opts->lto) {
+            ef = CM_EMIT_FMT_CMO;
+            cm_bytes ir; cm_bytes_init(&ir, arena);
+            CM_TRY(cm_ir_serialize(m, &ir));
+            cm_bytes framed; cm_bytes_init(&framed, arena);
+            cm_put_u32le(&framed, CM_COMPILE_CMIR_MAGIC);
+            cm_put_u16le(&framed, 1u);                 // container_version
+            cm_put_u16le(&framed, CM_IRSERIAL_VERSION);
+            cm_put_u64le(&framed, (uint64_t)ir.len);
+            cm_bytes_write(&framed, ir.data, ir.len);
+
+            cm_emit_section cs;
+            memset(&cs, 0, sizeof cs);
+            cs.name = CM_COMPILE_CMIR_SECNAME;
+            cs.data = framed.data;
+            cs.size = framed.len;
+            cs.align = 8;
+            cs.is_cmir = true;
+            cm_emit_section *nsecs = cm_arena_alloc(
+                arena, (unit.nsec + 1) * sizeof(cm_emit_section), alignof(cm_emit_section));
+            if (unit.nsec) memcpy(nsecs, unit.secs, unit.nsec * sizeof(cm_emit_section));
+            nsecs[unit.nsec] = cs;
+            unit.secs = nsecs;
+            unit.nsec++;
+        }
+
+        const uint8_t *data = nullptr; size_t len = 0;
         CM_TRY(cm_emit_write_object(arena, &unit, ef, &data, &len));
         cm_bytes_write(out, data, len);
         return CM_OK;

@@ -105,6 +105,14 @@ else
   echo "WARN ir_roundtrip binary not found ($RT)"; fail=1
 fi
 
+# CMIR BINARY serialize/deserialize gate (M8f LTO Phase 1).
+SRT="${IR_SERIAL_ROUNDTRIP_BIN:-$ROOT/out/ir_serial_roundtrip}"
+if [ -x "$SRT" ]; then
+  if "$SRT"; then echo "CMIR-SERIAL-ROUNDTRIP OK"; else echo "CMIR-SERIAL-ROUNDTRIP FAIL"; fail=1; fi
+else
+  echo "WARN ir_serial_roundtrip binary not found ($SRT)"; fail=1
+fi
+
 echo "----"
 echo "executed=$exec_count structural-only=$struct_count"
 if [ "$fail" = "0" ]; then echo "codegen-conformance: OK"; else echo "codegen-conformance: FAIL"; fi
