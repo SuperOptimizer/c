@@ -29,6 +29,7 @@ typedef struct cm_interner      cm_interner;
 typedef struct cm_diag_engine   cm_diag_engine;
 typedef struct cm_ast_node      cm_ast_node;
 typedef struct cm_ast_ctx       cm_ast_ctx;
+typedef struct cm_srcmgr        cm_srcmgr;
 
 // Which co-equal target to compile for. Mirrors cm_target_layout's cm_target_id
 // but redeclared opaquely so this header need not pull in the frontend layout.
@@ -75,6 +76,14 @@ typedef struct cm_compile_opts {
     uint32_t            ub_bits;
     bool                verify_each;   // CM_VERIFY_EACH (verify between passes)
     cm_compile_objfmt   objfmt;        // CM_STAGE_OBJECT container (default ELF)
+    // -g (M8e): emit DWARF debug info into the object (CM_STAGE_OBJECT only).
+    // `debug` enables it; the srcmgr resolves source locations to file:line:col,
+    // and the path/dir fill the compile-unit DIE. All borrowed for the call.
+    bool                debug;
+    const cm_srcmgr    *srcmgr;
+    const char         *debug_main_file;  // primary source path (DW_AT_name)
+    const char         *debug_comp_dir;   // DW_AT_comp_dir
+    const char         *debug_producer;   // DW_AT_producer
 } cm_compile_opts;
 
 // Lower the verified typed-AST translation unit `tu` (created with `ast_ctx`,

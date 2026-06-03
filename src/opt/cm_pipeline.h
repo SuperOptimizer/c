@@ -57,8 +57,10 @@ typedef struct cm_opt_override {
 // this, pm->pipeline is the ordered list cm_pm_run will execute. Idempotent
 // registration: calling twice on a fresh pipeline is safe.
 // ===========================================================================
+// `debug` true selects a debug-friendly pipeline: at -O0 it runs no passes so
+// every source variable retains its alloca (DW_OP_fbreg location) for -g.
 [[nodiscard]] cm_status cm_opt_build_pipeline(cm_pass_manager *pm,
-                                              cm_opt_level lvl);
+                                              cm_opt_level lvl, bool debug);
 
 // ===========================================================================
 // THE DRIVER ENTRY POINT (docs/06 §9). Optimize `module` in place at `lvl`
@@ -73,7 +75,7 @@ typedef struct cm_opt_override {
 // ===========================================================================
 [[nodiscard]] cm_status cm_opt_run(cm_module *module, cm_opt_level lvl,
                                    cm_ub_set ub_set, cm_diag_engine *diag,
-                                   cm_verify_mode verify);
+                                   cm_verify_mode verify, bool debug);
 
 // Stable ASCII name for a level (for traces / --print-pipeline).
 [[nodiscard]] const char *cm_opt_level_name(cm_opt_level lvl);

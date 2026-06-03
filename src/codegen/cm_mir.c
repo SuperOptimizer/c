@@ -78,6 +78,7 @@
 [[nodiscard]] cm_mir_inst *cm_mir_emit(cm_mir_func *f, cm_mir_block *b,
                                        uint16_t op, uint16_t noperands) {
     cm_mir_inst *in = cm_mir_inst_alloc(f, op, noperands);
+    in->loc = f->cur_loc;   // stamp the isel-set source location (-g)
     in->prev = b->last;
     if (b->last) b->last->next = in; else b->first = in;
     b->last = in;

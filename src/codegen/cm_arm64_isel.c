@@ -48,6 +48,7 @@ typedef struct {
     cm_diag_engine       *diag;
 
     int32_t  *val_slot;     // [nvals] frame slot index per CMIR value id, -1 if none
+    int32_t  *val_objslot;  // [nvals] -g: ALLOCA result id -> object frame slot, -1
     uint32_t  nvals;
     cm_mir_block **blk_map; // [nblocks] CMIR block -> MIR block, by CMIR block id
     bool      failed;
@@ -327,6 +328,7 @@ static uint16_t binop_to_a64(cm_opcode op) {
 
 static void lower_inst(a64_ctx *c, cm_mir_block *b, cm_inst *ins) {
     const cm_target_desc *t = c->t;
+    c->mf->cur_loc = ins->loc;   // -g: stamp all emitted machine insts with this loc
     switch (ins->op) {
         // ---- integer / bitwise binops -------------------------------------
         case CM_OP_ADD: case CM_OP_SUB: case CM_OP_MUL:
@@ -404,6 +406,8 @@ static void lower_inst(a64_ctx *c, cm_mir_block *b, cm_inst *ins) {
             if (osz < 8) osz = 8;            // min frame slot
             uint32_t obj = cm_mir_new_slot(c->mf, (uint32_t)osz,
                 ins->x.alloca_.align ? ins->x.alloca_.align : (oal ? oal : 8));
+            if (ins->result && ins->result->id < c->nvals)
+                c->val_objslot[ins->result->id] = (int32_t)obj;  // -g
             // result = address of frame slot. A64_ADD with a FRAME operand is the
             // frame-LEA form the emitter expands to `add dst, x29, #-off`.
             cm_mir_inst *in = cm_mir_emit(c->mf, b, A64_ADD, 2);
@@ -831,7 +835,8 @@ static void lower_inst(a64_ctx *c, cm_mir_block *b, cm_inst *ins) {
         .nvals = fn->next_value_id, .failed = false,
     };
     c.val_slot = CM_ARENA_NEW_N(a, int32_t, c.nvals ? c.nvals : 1);
-    for (uint32_t i = 0; i < c.nvals; i++) c.val_slot[i] = -1;
+    c.val_objslot = CM_ARENA_NEW_N(a, int32_t, c.nvals ? c.nvals : 1);
+    for (uint32_t i = 0; i < c.nvals; i++) { c.val_slot[i] = -1; c.val_objslot[i] = -1; }
 
     // Map CMIR blocks -> MIR blocks (by CMIR block id, which is dense).
     uint32_t max_bid = 0;
@@ -1016,6 +1021,21 @@ static void lower_inst(a64_ctx *c, cm_mir_block *b, cm_inst *ins) {
                     it = nx;
                 }
             }
+        }
+    }
+
+    // -g: resolve the CMIR debug side table into MIR debug locals.
+    if (fn->n_dbg_locals) {
+        mf->dbg_locals = CM_ARENA_NEW_N(a, cm_mir_dbg_local, fn->n_dbg_locals);
+        mf->n_dbg_locals = 0;
+        for (uint32_t i = 0; i < fn->n_dbg_locals; i++) {
+            const cm_dbg_local *dl = &fn->dbg_locals[i];
+            if (!dl->alloca || dl->alloca->kind != CM_VAL_INST) continue;
+            uint32_t vid = dl->alloca->id;
+            if (vid >= c.nvals || c.val_objslot[vid] < 0) continue;
+            mf->dbg_locals[mf->n_dbg_locals++] = (cm_mir_dbg_local){
+                .name = dl->name, .type = dl->alloca->u.inst->x.alloca_.elt,
+                .slot = c.val_objslot[vid], .is_param = dl->is_param };
         }
     }
 

@@ -356,6 +356,7 @@ static cm_vreg addr_of(isel_ctx *c, cm_mir_block *b, const cm_value *ptr) {
 }
 
 static void isel_inst(isel_ctx *c, cm_mir_block *b, const cm_inst *in) {
+    c->mf->cur_loc = in->loc;   // -g: stamp all emitted machine insts with this loc
     switch (in->op) {
         case CM_OP_ALLOCA: {
             // Slot already created during the entry scan; nothing to emit.
@@ -1257,6 +1258,22 @@ static void isel_inst(isel_ctx *c, cm_mir_block *b, const cm_inst *in) {
                                                   : (oal ? oal : 8);
                 c.val2slot[in->result->id] = (int32_t)cm_mir_new_slot(mf, (uint32_t)osz, al);
             }
+        }
+    }
+
+    // -g: resolve the CMIR debug side table (name/alloca/is_param) into MIR debug
+    // locals (name/IR type/frame slot). The frame offset is read post-PEI.
+    if (fn->n_dbg_locals) {
+        mf->dbg_locals = CM_ARENA_NEW_N(a, cm_mir_dbg_local, fn->n_dbg_locals);
+        mf->n_dbg_locals = 0;
+        for (uint32_t i = 0; i < fn->n_dbg_locals; i++) {
+            const cm_dbg_local *dl = &fn->dbg_locals[i];
+            if (!dl->alloca || dl->alloca->kind != CM_VAL_INST) continue;
+            uint32_t vid = dl->alloca->id;
+            if (vid >= c.nvals || c.val2slot[vid] < 0) continue;
+            mf->dbg_locals[mf->n_dbg_locals++] = (cm_mir_dbg_local){
+                .name = dl->name, .type = dl->alloca->u.inst->x.alloca_.elt,
+                .slot = c.val2slot[vid], .is_param = dl->is_param };
         }
     }
 

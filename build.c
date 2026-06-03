@@ -306,6 +306,8 @@ static const char *const CG_arm64_encode_in[] = { "src/codegen/cm_arm64_encode.c
 static const char *const CG_arm64_encode_out[]= { "out/cm_arm64_encode.o", nullptr };
 static const char *const CG_objemit_in[]      = { "src/codegen/cm_objemit.c", nullptr };
 static const char *const CG_objemit_out[]     = { "out/cm_objemit.o", nullptr };
+static const char *const CG_dwarf_in[]         = { "src/codegen/cm_dwarf.c", nullptr };
+static const char *const CG_dwarf_out[]        = { "out/cm_dwarf.o", nullptr };
 static const char *const CG_objemit_build_in[] = { "src/codegen/cm_objemit_build.c", nullptr };
 static const char *const CG_objemit_build_out[]= { "out/cm_objemit_build.o", nullptr };
 
@@ -467,7 +469,7 @@ static const char *const CMCC_in[] = {
     "out/cm_arm64_isel.o", "out/cm_arm64_emit.o",
     // M6: shared MC encoders + integrated object emitter + libcm_object backends.
     "out/cm_x86_encode.o", "out/cm_arm64_encode.o",
-    "out/cm_objemit.o", "out/cm_objemit_build.o",
+    "out/cm_objemit.o", "out/cm_objemit_build.o", "out/cm_dwarf.o",
     "out/cm_object.o", "out/cm_reloc.o", "out/cm_elf.o", "out/cm_macho.o", "out/cm_coff.o", "out/cm_cmo.o", "out/cm_mc.o",
     // M5: optimizer pass manager + analyses + pipeline + the transform passes.
     "out/cm_pass.o", "out/cm_analysis.o", "out/cm_pipeline.o",
@@ -497,7 +499,7 @@ static const char *const CMCC_argv[] = {
     "out/cm_x86_isel.o", "out/cm_x86_emit.o",
     "out/cm_arm64_isel.o", "out/cm_arm64_emit.o",
     "out/cm_x86_encode.o", "out/cm_arm64_encode.o",
-    "out/cm_objemit.o", "out/cm_objemit_build.o",
+    "out/cm_objemit.o", "out/cm_objemit_build.o", "out/cm_dwarf.o",
     "out/cm_object.o", "out/cm_reloc.o", "out/cm_elf.o", "out/cm_macho.o", "out/cm_coff.o", "out/cm_cmo.o", "out/cm_mc.o",
     "out/cm_pass.o", "out/cm_analysis.o", "out/cm_pipeline.o",
     "out/cm_opt_util.o", "out/cm_valuenum.o", "out/cm_opt_cfg.o",
@@ -659,6 +661,18 @@ static const char *const FMTMX_RUN_in[] = {
 };
 static const char *const FMTMX_RUN_argv[] = {
     "/bin/sh", "tests/formats/run_format_matrix.sh", nullptr,
+};
+
+// dwarf-gate: the M8e EXIT GATE (docs/07 debug-info). cmcc -g -c on both arches:
+// llvm-dwarfdump --verify clean, cmaddr2line vs llvm-addr2line line-number
+// agreement, -g determinism, and (when the VM has gdb+gcc) a REAL debugger
+// breakpoint + parameter/local read + backtrace. Skips oracle/VM portions
+// gracefully on hosts lacking llvm tools or the VM.
+static const char *const DWARF_RUN_in[] = {
+    "out/cmcc", "out/cmaddr2line", nullptr,
+};
+static const char *const DWARF_RUN_argv[] = {
+    "/bin/sh", "tests/dwarf/run_dwarf_gate.sh", nullptr,
 };
 
 // parse-conformance: the M2 accept/reject golden + determinism suite (docs/12 M2
@@ -924,6 +938,7 @@ CM_COMPILE_CG_ARGV(AV_cg_arm64_emit, "src/codegen/cm_arm64_emit.c", "out/cm_arm6
 CM_COMPILE_CGOBJ_ARGV(AV_cg_x86_encode,   "src/codegen/cm_x86_encode.c",   "out/cm_x86_encode.o");
 CM_COMPILE_CGOBJ_ARGV(AV_cg_arm64_encode, "src/codegen/cm_arm64_encode.c", "out/cm_arm64_encode.o");
 CM_COMPILE_CGOBJ_ARGV(AV_cg_objemit,      "src/codegen/cm_objemit.c",      "out/cm_objemit.o");
+CM_COMPILE_CGOBJ_ARGV(AV_cg_dwarf,        "src/codegen/cm_dwarf.c",        "out/cm_dwarf.o");
 CM_COMPILE_CGOBJ_ARGV(AV_cg_objemit_build,"src/codegen/cm_objemit_build.c","out/cm_objemit_build.o");
 
 // The libcm_object model + backends (seam, src/object). Pure model/format code.
@@ -1125,6 +1140,7 @@ static const cm_step cm_graph[] = {
     { "codegen/cm_x86_encode",   CG_x86_encode_in,   CG_x86_encode_out,   AV_cg_x86_encode,   0 },
     { "codegen/cm_arm64_encode", CG_arm64_encode_in, CG_arm64_encode_out, AV_cg_arm64_encode, 0 },
     { "codegen/cm_objemit",      CG_objemit_in,      CG_objemit_out,      AV_cg_objemit,      0 },
+    { "codegen/cm_dwarf",        CG_dwarf_in,        CG_dwarf_out,        AV_cg_dwarf,        0 },
     { "codegen/cm_objemit_build",CG_objemit_build_in,CG_objemit_build_out,AV_cg_objemit_build,0 },
     // --- M6: libcm_object model + backends (seam) ---
     { "object/cm_object",    OBJ_object_in,   OBJ_object_out,   AV_obj_object, 0 },
@@ -1212,6 +1228,7 @@ static const cm_step cm_graph[] = {
     { "scaffold-check",      SCAFFOLD_RUN_in, PHONY_none,       SCAFFOLD_RUN_argv, CM_STEP_ALWAYS },
     { "binutils-conformance", BUCONF_RUN_in,  PHONY_none,       BUCONF_RUN_argv, CM_STEP_ALWAYS },
     { "format-matrix",       FMTMX_RUN_in,    PHONY_none,       FMTMX_RUN_argv,  CM_STEP_ALWAYS },
+    { "dwarf-gate",          DWARF_RUN_in,    PHONY_none,       DWARF_RUN_argv,  CM_STEP_ALWAYS },
 };
 static constexpr size_t CM_GRAPH_N = sizeof cm_graph / sizeof cm_graph[0];
 

@@ -109,6 +109,7 @@ typedef struct {
     bool              verify_each;    // -fverify-each (verify between passes)
     cm_compile_objfmt objfmt;         // -fmt / target-implied object container
     bool              objfmt_set;     // explicit -fmt overrides target default
+    bool              debug;          // -g : emit DWARF debug info (M8e)
 } cm_opts;
 
 static void usage(FILE *f) {
@@ -241,6 +242,9 @@ int main(int argc, char **argv) {
         else if (strcmp(a, "-Oz") == 0) { opts.optlevel = CM_COMPILE_OZ; }
         else if (strcmp(a, "-Ofast") == 0) { opts.optlevel = CM_COMPILE_OFAST; }
         // CI verify-between-passes (docs/06 §8). Hard-fail on malformed IR.
+        else if (strcmp(a, "-g") == 0 || strcmp(a, "-g2") == 0 ||
+                 strcmp(a, "-ggdb") == 0) { opts.debug = true; }
+        else if (strcmp(a, "-g0") == 0) { opts.debug = false; }
         else if (strcmp(a, "-fverify-each") == 0) { opts.verify_each = true; }
         else if (strcmp(a, "-fno-verify-each") == 0) { opts.verify_each = false; }
         // -ffast-math: shorthand for the aggressive math assumption group.
@@ -436,12 +440,22 @@ int main(int argc, char **argv) {
     uint32_t ub_bits = cm_compile_resolve_ub(
         opts.optlevel,
         (const cm_compile_ub_override *)ub_ovs.data, ub_ovs.len);
+    // comp_dir for DW_AT_comp_dir. Use $PWD (portable, available in cmlibc's
+    // getenv) and fall back to "." — avoids a getcwd dependency the self-host
+    // libc does not provide.
+    const char *comp_dir = getenv("PWD");
+    if (!comp_dir || !comp_dir[0]) comp_dir = ".";
     cm_compile_opts copts = { .target = opts.target, .stage = stage,
                               .verify_full = true,
                               .optlevel = opts.optlevel,
                               .ub_bits = ub_bits,
                               .verify_each = opts.verify_each,
-                              .objfmt = opts.objfmt };
+                              .objfmt = opts.objfmt,
+                              .debug = opts.debug && stage == CM_STAGE_OBJECT,
+                              .srcmgr = &d.sm,
+                              .debug_main_file = opts.input,
+                              .debug_comp_dir = comp_dir,
+                              .debug_producer = "cmcc (cm toolchain) -g" };
     cm_bytes cgbuf; cm_bytes_init(&cgbuf, arena);
     cm_status cst = cm_compile_tu(arena, ast_ctx, in, tu, &copts, &cgbuf, &eng);
     cm_diag_engine_flush(&eng);

@@ -19,8 +19,21 @@
 #include <stdint.h>
 
 #include "cm_arena.h"
+#include "cm_loc.h"   // cm_loc — per-instruction source location for -g (DWARF)
 
 typedef struct cm_target_desc cm_target_desc;
+typedef struct cm_type        cm_type;
+
+// -g support: one resolved source variable (param/local), produced by isel from
+// the CMIR function's debug side table. `slot` indexes cm_mir_func.slots; the
+// concrete frame offset is read from slots[slot].offset AFTER PEI has run. `type`
+// is the IR object type held in the slot (for the DWARF type DIE).
+typedef struct cm_mir_dbg_local {
+    const char    *name;
+    const cm_type *type;
+    int32_t        slot;        // index into cm_mir_func.slots (-1 if unresolved)
+    bool           is_param;
+} cm_mir_dbg_local;
 
 // ===========================================================================
 // §3.1 — virtual registers
@@ -96,6 +109,7 @@ typedef struct cm_mir_inst {
     bool      is_terminator;      // ends a block
     bool      is_move;            // reg<-reg copy (coalescing/spill hint)
     const char *comment;          // optional trailing asm comment (nullable)
+    cm_loc    loc;                // originating source location (-g DWARF lines)
     struct cm_mir_inst *prev, *next;
 } cm_mir_inst;
 
@@ -128,6 +142,12 @@ typedef struct cm_mir_func {
     const char          *name;          // symbol name (arena string)
     bool                 is_global;     // external linkage => .globl
 
+    // -g support: the "current" source location, set by isel before lowering each
+    // CMIR instruction; cm_mir_emit() stamps it onto every machine inst it
+    // creates so no per-callsite change is needed. CM_LOC_NONE when not building
+    // debug info (the default), in which case it costs nothing.
+    cm_loc               cur_loc;
+
     cm_mir_block       **blocks; uint32_t nblocks; uint32_t cap_blocks;
 
     uint32_t             next_vreg;     // dense vreg id allocator
@@ -146,6 +166,11 @@ typedef struct cm_mir_func {
     // [%rsp + 0 .. outgoing_args)) for MEMORY-class (byval) outgoing call args.
     // PEI lays these below all locals so they sit exactly at the call-time rsp.
     uint32_t             outgoing_args;
+
+    // -g: resolved source params/locals (name, IR type, frame slot index). Filled
+    // by isel from the CMIR function's debug side table; empty when not building
+    // debug info. The concrete frame offset is slots[dbg_locals[i].slot].offset.
+    cm_mir_dbg_local    *dbg_locals; uint32_t n_dbg_locals;
 } cm_mir_func;
 
 // --- construction helpers (arena-backed) -----------------------------------

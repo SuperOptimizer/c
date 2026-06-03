@@ -372,8 +372,24 @@ struct cm_func {
     uint32_t       next_value_id;   // dense unnamed-value numbering
     uint32_t       next_block_id;
 
+    // -g debug info (M8e): source-level params/locals, recorded by the lowerer as
+    // it pushes name bindings. Each entry names the source variable and the
+    // entry-block ALLOCA value that holds it; the backend maps the alloca to its
+    // frame slot, the IR object type comes from the alloca's element type. Empty
+    // (null) unless lowering was asked to retain debug info — costs nothing
+    // otherwise and never affects emitted text (it is a side table).
+    struct cm_dbg_local {
+        const char     *name;       // source variable name (arena string)
+        const cm_value *alloca;     // the CM_OP_ALLOCA result holding the object
+        bool            is_param;   // formal parameter vs ordinary local
+        cm_loc          loc;        // declaration location
+    }             *dbg_locals;
+    uint32_t       n_dbg_locals;
+    uint32_t       cap_dbg_locals;
+
     cm_func       *next;            // module function list link
 };
+typedef struct cm_dbg_local cm_dbg_local;
 
 [[nodiscard]] static inline cm_block *cm_func_entry(const cm_func *f) {
     return f->nblocks ? f->blocks[0] : nullptr;

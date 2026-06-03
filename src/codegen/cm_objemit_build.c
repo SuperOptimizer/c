@@ -43,9 +43,11 @@ cm_status cm_emit_build_obj(cm_arena *arena, const cm_emit_unit *u, cm_obj **out
         cm_section s; memset(&s, 0, sizeof s);
         s.name = es->name;
         s.kind = es->is_nobits ? CM_SEC_NOBITS : CM_SEC_PROGBITS;
-        s.flags = CM_SEC_F_ALLOC
-                | (es->is_code ? CM_SEC_F_EXEC : 0u)
-                | (es->is_writable ? CM_SEC_F_WRITE : 0u);
+        s.flags = es->is_debug
+                ? 0u   // .debug_*: non-ALLOC PROGBITS (no runtime memory)
+                : (CM_SEC_F_ALLOC
+                   | (es->is_code ? CM_SEC_F_EXEC : 0u)
+                   | (es->is_writable ? CM_SEC_F_WRITE : 0u));
         s.align = es->align ? es->align : 1;
         s.size = es->size;
         s.data = es->is_nobits ? nullptr : es->data;
@@ -65,7 +67,8 @@ cm_status cm_emit_build_obj(cm_arena *arena, const cm_emit_unit *u, cm_obj **out
         y.value = ey->value;
         y.size = ey->size;
         y.bind = map_bind(ey->bind);
-        y.type = ey->is_func ? CM_SYM_FUNC : CM_SYM_NOTYPE;
+        y.type = ey->is_section ? CM_SYM_SECTION
+               : ey->is_func    ? CM_SYM_FUNC : CM_SYM_NOTYPE;
         y.vis = map_vis(ey->vis);
         if (!ey->is_defined || ey->section == CM_EMIT_UNDEF_SECTION) {
             y.section = CM_SHN_UNDEF;

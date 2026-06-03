@@ -31,6 +31,7 @@
 
 #include "cm_reloc.h"     // cm_reloc_kind (arch-neutral; no cm_mop in this header)
 #include "cm_status.h"
+#include "cm_loc.h"       // cm_loc — -g line-table row callback
 
 typedef struct cm_arena       cm_arena;
 typedef struct cm_mir_func    cm_mir_func;
@@ -62,6 +63,12 @@ typedef struct cm_mc_encode_env {
     // Byte offset of the current section at which this function's bytes begin;
     // the encoder adds it to function-relative fixups before calling emit_reloc.
     uint64_t               sec_base;
+    // -g (DWARF line table): optional per-instruction line-row hook. When set,
+    // the encoder calls it once per MIR instruction, BEFORE encoding it, with the
+    // section-relative byte offset of that instruction's first byte and its source
+    // loc. NULL (the default) => no line info collected, zero overhead.
+    void (*line_row)(void *line_ctx, uint64_t section_off, cm_loc loc);
+    void  *line_ctx;
 } cm_mc_encode_env;
 
 // ---------------------------------------------------------------------------

@@ -303,6 +303,31 @@ static const cm_value *cm_build_frem_unsupported(cm_lower_ctx *c, cm_ast_node *e
 // ---------------------------------------------------------------------------
 // Scoped binding table.
 // ---------------------------------------------------------------------------
+// Record a source-level debug local on the current function's side table (-g).
+// Only meaningful for objects living in an entry-block ALLOCA slot; module-level
+// (global) bindings are skipped. The IR object type is taken from the alloca's
+// element type at emit time. This never affects emitted IR/asm text.
+static void dbg_local_push(cm_lower_ctx *c, cm_strid name, const cm_value *slot,
+                           bool is_param) {
+    cm_func *f = c->func;
+    if (!f || !slot || slot->kind != CM_VAL_INST) return;
+    if (!slot->u.inst || slot->u.inst->op != CM_OP_ALLOCA) return;
+    size_t nlen = 0;
+    const char *nm = cm_intern_str(c->in, name, &nlen);
+    if (!nm) return;
+    if (f->n_dbg_locals == f->cap_dbg_locals) {
+        uint32_t ncap = f->cap_dbg_locals ? f->cap_dbg_locals * 2u : 8u;
+        cm_dbg_local *nl = cm_arena_alloc(c->arena, (size_t)ncap * sizeof *nl,
+                                          alignof(cm_dbg_local));
+        if (f->n_dbg_locals) memcpy(nl, f->dbg_locals,
+                                    (size_t)f->n_dbg_locals * sizeof *nl);
+        f->dbg_locals = nl; f->cap_dbg_locals = ncap;
+    }
+    f->dbg_locals[f->n_dbg_locals++] = (cm_dbg_local){
+        .name = cm_arena_strdup(c->arena, nm), .alloca = slot,
+        .is_param = is_param, .loc = slot->loc };
+}
+
 static void binds_push(cm_lower_ctx *c, cm_strid name, const cm_value *slot,
                        const cm_type *obj_ty, uint32_t align) {
     if (c->nbinds == c->cap_binds) {
@@ -2442,6 +2467,7 @@ static cm_status lower_var_decl(cm_lower_ctx *c, cm_ast_node *vd) {
     if (!slot) { lower_errf(c, vd, "alloca"); return CM_ERR_UNSUPPORTED; }
 
     binds_push(c, vd->u.decl.name, slot, obj, al);
+    dbg_local_push(c, vd->u.decl.name, slot, false);
 
     // Initializer: the var-decl's first kid is the initializer expression.
     // NOTE: sema (Area D) checks scalar initializers but does NOT type the value
@@ -2843,6 +2869,9 @@ static cm_status lower_return(cm_lower_ctx *c, cm_ast_node *s) {
 
 static cm_status lower_stmt(cm_lower_ctx *c, cm_ast_node *s) {
     if (!s) return CM_OK;
+    // -g: stamp every instruction this statement lowers to with the statement's
+    // start location, so the backend line table maps .text -> source line.
+    cm_builder_set_loc(c->b, s->range.begin);
     // Dead code after a terminator is skipped — EXCEPT a labeled statement,
     // which is a branch target (a forward goto/switch may reach it) and must
     // start its own (live) block.
@@ -2988,6 +3017,7 @@ static cm_status lower_function(cm_lower_ctx *c, cm_ast_node *fd) {
         cm_build_store(c->b, f->params[i], slot, al, 0);
         cm_strid pn = fc->u.func.params[i].name;
         binds_push(c, pn, slot, pty, al);
+        dbg_local_push(c, pn, slot, true);
     }
 
     if (body) CM_TRY(lower_compound(c, body));

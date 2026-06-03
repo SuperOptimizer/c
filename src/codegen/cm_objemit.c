@@ -16,6 +16,7 @@
 #include "cm_regalloc.h"
 #include "cm_mc_encode.h"
 #include "cm_target.h"
+#include "cm_dwarf.h"
 
 // ---- growable arrays (arena, deterministic) --------------------------------
 typedef struct {
@@ -23,7 +24,24 @@ typedef struct {
     cm_emit_symbol *syms; size_t nsym; size_t symcap;
     cm_emit_reloc  *relocs; size_t nreloc; size_t relcap;
     cm_arena *arena;
+    // -g line-row collection (only used when debug info is requested).
+    bool          dbg;
+    cm_dwarf_row *rows;  size_t nrow;  size_t rowcap;
+    cm_loc        last_loc;        // dedup consecutive identical locs
 } emit_ctx;
+
+static void dbg_row(void *vctx, uint64_t text_off, cm_loc loc) {
+    emit_ctx *c = vctx;
+    if (cm_loc_eq(loc, c->last_loc)) return;   // collapse runs of one line
+    if (c->nrow == c->rowcap) {
+        size_t nc = c->rowcap ? c->rowcap * 2 : 64;
+        cm_dwarf_row *nr = cm_arena_alloc(c->arena, nc * sizeof *nr, alignof(cm_dwarf_row));
+        if (c->nrow) memcpy(nr, c->rows, c->nrow * sizeof *nr);
+        c->rows = nr; c->rowcap = nc;
+    }
+    c->rows[c->nrow++] = (cm_dwarf_row){ .text_off = text_off, .loc = loc, .is_stmt = true };
+    c->last_loc = loc;
+}
 
 static void code_append(emit_ctx *c, const void *p, size_t n) {
     if (c->code_len + n > c->code_cap) {
@@ -119,22 +137,96 @@ static cm_emit_vis vis_of(cm_visibility v) {
     return CM_EMIT_VIS_DEFAULT;
 }
 
+// ---- DWARF producer sink (M8e) ---------------------------------------------
+// Bridges cm_dwarf.c to the emit_ctx: appends finished debug sections to the
+// growable section array, records relocations against ctx.relocs, and creates
+// STT_SECTION symbols on demand for .text and .debug_line reloc targets.
+typedef struct {
+    emit_ctx        *ec;
+    cm_emit_section *secs;   // growable section array (starts as the fixed one)
+    size_t           nsec;
+    size_t           base_nsec;
+    // Cache of section index -> section symbol index (UINT32_MAX = none yet).
+    uint32_t         secsym[64];
+    bool             secsym_init;
+} dwarf_emit_ctx;
+
+static void dwarf_relocrec(emit_ctx *c, uint32_t section, uint64_t off,
+                           uint32_t sym, cm_reloc_kind k, int64_t a) {
+    if (c->nreloc == c->relcap) {
+        size_t nc = c->relcap ? c->relcap * 2 : 16;
+        cm_emit_reloc *nr = cm_arena_alloc(c->arena, nc * sizeof *nr, alignof(cm_emit_reloc));
+        if (c->nreloc) memcpy(nr, c->relocs, c->nreloc * sizeof *nr);
+        c->relocs = nr; c->relcap = nc;
+    }
+    c->relocs[c->nreloc++] = (cm_emit_reloc){ .section = section, .offset = off,
+                                              .sym = sym, .kind = k, .addend = a };
+}
+
+static uint32_t dwarf_secsym(dwarf_emit_ctx *d, uint32_t section_index) {
+    if (!d->secsym_init) {
+        for (size_t i = 0; i < 64; i++) d->secsym[i] = CM_EMIT_UNDEF_SECTION;
+        d->secsym_init = true;
+    }
+    if (section_index < 64 && d->secsym[section_index] != CM_EMIT_UNDEF_SECTION)
+        return d->secsym[section_index];
+    cm_emit_symbol s; memset(&s, 0, sizeof s);
+    s.name = d->secs[section_index].name;   // section symbol shares the section name
+    s.section = section_index;
+    s.value = 0;
+    s.bind = CM_EMIT_BIND_LOCAL;
+    s.is_section = true;
+    s.is_defined = true;
+    uint32_t idx = sym_add(d->ec, &s);
+    if (section_index < 64) d->secsym[section_index] = idx;
+    return idx;
+}
+
+static uint32_t dwarf_sym_for_text(void *ctx) {
+    return dwarf_secsym((dwarf_emit_ctx *)ctx, 0 /* .text */);
+}
+static uint32_t dwarf_sym_for_section(void *ctx, uint32_t section_index) {
+    return dwarf_secsym((dwarf_emit_ctx *)ctx, section_index);
+}
+static uint32_t dwarf_add_section(void *ctx, const cm_emit_section *s) {
+    dwarf_emit_ctx *d = ctx;
+    cm_emit_section *ns = cm_arena_alloc(d->ec->arena, (d->nsec + 1) * sizeof *ns,
+                                         alignof(cm_emit_section));
+    memcpy(ns, d->secs, d->nsec * sizeof *ns);
+    ns[d->nsec] = *s;
+    ns[d->nsec].name = cm_arena_strdup(d->ec->arena, s->name);
+    d->secs = ns;
+    return (uint32_t)d->nsec++;
+}
+static void dwarf_add_reloc(void *ctx, uint32_t section, uint64_t offset,
+                            uint32_t sym, cm_reloc_kind kind, int64_t addend) {
+    dwarf_emit_ctx *d = ctx;
+    dwarf_relocrec(d->ec, section, offset, sym, kind, addend);
+}
+
 cm_status cm_emit_lower_module(cm_arena *arena, const cm_target_desc *t,
                                const cm_module *m, cm_emit_unit *out,
-                               cm_diag_engine *diag) {
+                               cm_diag_engine *diag, const cm_debug_opts *dbg) {
     if (!arena || !t || !m || !out) return CM_ERR_INVALID_ARG;
 
     cm_arch arch = t->arch;
+    bool want_dbg = dbg && dbg->enabled && dbg->srcmgr;
 
     emit_ctx ctx; memset(&ctx, 0, sizeof ctx);
     ctx.arena = arena;
+    ctx.dbg = want_dbg;
 
     cm_mc_sink sink = { .self = &ctx, .emit_bytes = sink_bytes, .emit_reloc = sink_reloc };
+
+    // -g: function ranges for subprogram DIEs (collected during the loop).
+    cm_dwarf_func *dfuncs = nullptr; size_t ndfunc = 0, dfcap = 0;
 
     for (const cm_func *fn = m->funcs; fn; fn = fn->next) {
         if (!fn->is_definition) continue;
 
         uint64_t start = ctx.code_len;
+        ctx.last_loc = CM_LOC_NONE;
+        size_t row_before = ctx.nrow;
 
         // Define (or promote) the function symbol at the current .text offset.
         uint32_t idx = sym_find(&ctx, fn->name);
@@ -155,7 +247,9 @@ cm_status cm_emit_lower_module(cm_arena *arena, const cm_target_desc *t,
         if (arch != CM_ARCH_AARCH64) CM_TRY(cm_regalloc_run(mf, diag));
 
         cm_mc_encode_env env = { .ctx = &ctx, .resolve_block = resolve_block,
-                                 .resolve_sym = resolve_sym, .sec_base = start };
+                                 .resolve_sym = resolve_sym, .sec_base = start,
+                                 .line_row = want_dbg ? dbg_row : nullptr,
+                                 .line_ctx = &ctx };
         cm_status es = (arch == CM_ARCH_AARCH64)
                            ? cm_arm64_encode_func(mf, &sink, &env)
                            : cm_x86_encode_func(mf, &sink, &env);
@@ -165,6 +259,45 @@ cm_status cm_emit_lower_module(cm_arena *arena, const cm_target_desc *t,
             if (ctx.syms[i].name && strcmp(ctx.syms[i].name, fn->name) == 0) {
                 ctx.syms[i].size = ctx.code_len - start; break;
             }
+
+        if (want_dbg) {
+            // decl_loc: first row's loc within this function (best available).
+            cm_loc decl = CM_LOC_NONE;
+            if (ctx.nrow > row_before) decl = ctx.rows[row_before].loc;
+            if (ndfunc == dfcap) {
+                size_t nc = dfcap ? dfcap * 2 : 16;
+                cm_dwarf_func *nf = cm_arena_alloc(arena, nc * sizeof *nf,
+                                                   alignof(cm_dwarf_func));
+                if (ndfunc) memcpy(nf, dfuncs, ndfunc * sizeof *nf);
+                dfuncs = nf; dfcap = nc;
+            }
+            // Resolve MIR debug locals -> frame-base-relative offsets. The frame
+            // slot offsets are final post-encode (PEI / layout_frame ran). On
+            // x86-64 slots are negative rbp-relative; on arm64 positive sp(=x29)-
+            // relative; in both cases the slot offset IS the DW_OP_fbreg operand
+            // because DW_AT_frame_base is that very register.
+            cm_dwarf_local *locs = nullptr;
+            size_t nloc = 0;
+            if (mf->n_dbg_locals) {
+                locs = cm_arena_alloc(arena, mf->n_dbg_locals * sizeof *locs,
+                                      alignof(cm_dwarf_local));
+                for (uint32_t i = 0; i < mf->n_dbg_locals; i++) {
+                    const cm_mir_dbg_local *dl = &mf->dbg_locals[i];
+                    if (dl->slot < 0 || (uint32_t)dl->slot >= mf->nslots) continue;
+                    locs[nloc++] = (cm_dwarf_local){
+                        .name = dl->name, .type = dl->type,
+                        .fb_offset = mf->slots[dl->slot].offset,
+                        .is_param = dl->is_param };
+                }
+            }
+            dfuncs[ndfunc++] = (cm_dwarf_func){
+                .name = cm_arena_strdup(arena, fn->name),
+                .text_off = start, .text_len = ctx.code_len - start,
+                .is_external = (bind_of(fn->linkage) == CM_EMIT_BIND_GLOBAL),
+                .decl_loc = decl,
+                .ret_type = fn->type ? fn->type->u.fn.ret : nullptr,
+                .locals = locs, .nlocal = nloc };
+        }
     }
 
     // ---- file-scope globals -> .data (initialized) / .bss (zero) ------------
@@ -319,6 +452,30 @@ cm_status cm_emit_lower_module(cm_arena *arena, const cm_target_desc *t,
         for (size_t i = 0; i < ctx.nsym; i++)
             if (ctx.syms[i].is_defined && ctx.syms[i].section == 2)
                 ctx.syms[i].section = 1;
+    }
+
+    // ---- -g: DWARF .debug_* sections + relocations --------------------------
+    if (want_dbg && ndfunc) {
+        dwarf_emit_ctx dctx = { .ec = &ctx, .secs = secs, .nsec = nsec, .base_nsec = nsec };
+        cm_dwarf_sink dsink = { .ctx = &dctx,
+                                .sym_for_text   = dwarf_sym_for_text,
+                                .add_section    = dwarf_add_section,
+                                .sym_for_section= dwarf_sym_for_section,
+                                .add_reloc      = dwarf_add_reloc };
+        cm_dwarf_info di = {
+            .srcmgr = dbg->srcmgr,
+            .main_file = dbg->main_file ? dbg->main_file : "<stdin>",
+            .comp_dir  = dbg->comp_dir  ? dbg->comp_dir  : ".",
+            .producer  = dbg->producer  ? dbg->producer  : "cmcc",
+            .arch = (uint8_t)arch,
+            // DW_AT_frame_base register: x86-64 rbp = DWARF reg 6; aarch64 x29 =
+            // DWARF reg 29 (== sp after the prologue's `mov x29,sp`).
+            .frame_base_reg = (arch == CM_ARCH_AARCH64) ? 29u : 6u,
+            .text_size = ctx.code_len,
+            .funcs = dfuncs, .nfunc = ndfunc,
+            .rows = ctx.rows, .nrow = ctx.nrow };
+        CM_TRY(cm_dwarf_emit(arena, &di, &dsink));
+        secs = dctx.secs; nsec = dctx.nsec;
     }
 
     out->arch = (uint8_t)arch;

@@ -110,7 +110,7 @@ cm_status cm_compile_tu(cm_arena *arena, cm_ast_ctx *ast_ctx, cm_interner *in,
         cm_ub_set ub = { .bits = opts->ub_bits };
         cm_verify_mode vmode = opts->verify_each ? CM_VERIFY_EACH
                                                  : CM_VERIFY_BOUNDARY;
-        cm_status ost = cm_opt_run(m, olvl, ub, diag, vmode);
+        cm_status ost = cm_opt_run(m, olvl, ub, diag, vmode, opts->debug);
         if (ost != CM_OK)
             return ost;
     }
@@ -143,7 +143,13 @@ cm_status cm_compile_tu(cm_arena *arena, cm_ast_ctx *ast_ctx, cm_interner *in,
     if (opts->stage == CM_STAGE_OBJECT) {
         cm_emit_unit unit;
         memset(&unit, 0, sizeof unit);
-        CM_TRY(cm_emit_lower_module(arena, td, m, &unit, diag));
+        cm_debug_opts dbg = {
+            .enabled = opts->debug,
+            .srcmgr = opts->srcmgr,
+            .main_file = opts->debug_main_file,
+            .comp_dir = opts->debug_comp_dir,
+            .producer = opts->debug_producer };
+        CM_TRY(cm_emit_lower_module(arena, td, m, &unit, diag, &dbg));
         const uint8_t *data = nullptr; size_t len = 0;
         cm_emit_format ef = (opts->objfmt == CM_OBJFMT_CMO)   ? CM_EMIT_FMT_CMO
                           : (opts->objfmt == CM_OBJFMT_MACHO) ? CM_EMIT_FMT_MACHO

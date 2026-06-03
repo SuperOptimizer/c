@@ -167,9 +167,15 @@ static cm_status append_seq(cm_pass_manager *pm, const char *const *names,
 // §9.2 — build the flat pipeline for a level. repeat(N){...} is expanded by
 // literally re-appending the group (docs/06 §4.7).
 // ===========================================================================
-cm_status cm_opt_build_pipeline(cm_pass_manager *pm, cm_opt_level lvl) {
+cm_status cm_opt_build_pipeline(cm_pass_manager *pm, cm_opt_level lvl, bool debug) {
     CM_TRY(register_all(pm));
     cm_pm_pipeline_clear(pm);
+
+    // -g at -O0: run NO passes so every source variable keeps its entry-block
+    // alloca (a stable frame home) and thus a DW_OP_fbreg location. mem2reg would
+    // promote scalars to SSA values that have no single storage slot — they would
+    // show as "optimized out". This mirrors the classic `-O0 -g` experience.
+    if (debug && lvl == CM_OPT_O0) return CM_OK;
 
     switch (lvl) {
         case CM_OPT_O0:
@@ -211,7 +217,7 @@ cm_status cm_opt_build_pipeline(cm_pass_manager *pm, cm_opt_level lvl) {
 // The driver entry point (docs/06 §9).
 // ===========================================================================
 cm_status cm_opt_run(cm_module *module, cm_opt_level lvl, cm_ub_set ub_set,
-                     cm_diag_engine *diag, cm_verify_mode verify) {
+                     cm_diag_engine *diag, cm_verify_mode verify, bool debug) {
     if (!module) return CM_ERR_INVALID_ARG;
 
     // Bake the resolved assumption set into the module (§5.4): cm_assume_active
@@ -220,7 +226,7 @@ cm_status cm_opt_run(cm_module *module, cm_opt_level lvl, cm_ub_set ub_set,
 
     cm_pass_manager pm;
     CM_TRY(cm_pm_init(&pm, module->arena));
-    CM_TRY(cm_opt_build_pipeline(&pm, lvl));
+    CM_TRY(cm_opt_build_pipeline(&pm, lvl, debug));
     return cm_pm_run(&pm, module, ub_set, verify, diag);
 }
 

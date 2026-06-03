@@ -201,6 +201,9 @@ cm_status cm_arm64_encode_func(const cm_mir_func *cf, const cm_mc_sink *sink,
         cm_mir_block *b = f->blocks[bi];
         e.block_off[bi] = (uint32_t)e.buf.len;
         for (cm_mir_inst *in = b->first; in; in = in->next) {
+            if (env->line_row && cm_loc_is_valid(in->loc))
+                env->line_row(env->line_ctx, env->sec_base + (uint64_t)e.buf.len * 4u,
+                              in->loc);
             cm_status s = CM_OK;
             uint32_t sf = in->noperands ? sfbit(&in->operands[0]) : 1u;
             switch (in->op) {

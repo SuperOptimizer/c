@@ -648,6 +648,8 @@ cm_status cm_x86_encode_func(const cm_mir_func *cf, const cm_mc_sink *sink,
         cm_mir_block *b = f->blocks[bi];
         e.block_off[bi] = (uint32_t)e.buf.len;
         for (cm_mir_inst *in = b->first; in; in = in->next) {
+            if (env->line_row && cm_loc_is_valid(in->loc))
+                env->line_row(env->line_ctx, env->sec_base + e.buf.len, in->loc);
             cm_status s = CM_OK;
             switch (in->op) {
                 case X86_MOV:    s = enc_mov(&e, in); break;

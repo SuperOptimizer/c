@@ -34,6 +34,20 @@ typedef struct cm_module      cm_module;
 typedef struct cm_obj         cm_obj;
 typedef struct cm_target_desc cm_target_desc;
 typedef struct cm_diag_engine cm_diag_engine;
+typedef struct cm_srcmgr      cm_srcmgr;
+
+// -g debug-info request (M8e). When `enabled`, the integrated emitter collects
+// per-instruction line rows + function ranges while encoding and runs the DWARF
+// producer (cm_dwarf.c), appending .debug_* sections + relocs to the unit. The
+// srcmgr resolves cm_loc -> file:line:col; main_file/comp_dir/producer fill the
+// compile-unit DIE. All pointers are arena/caller-owned for the call's lifetime.
+typedef struct cm_debug_opts {
+    bool             enabled;
+    const cm_srcmgr *srcmgr;
+    const char      *main_file;
+    const char      *comp_dir;
+    const char      *producer;
+} cm_debug_opts;
 
 // Neutral symbol-binding / visibility encodings (decoupled from BOTH cm_ir's
 // cm_linkage/cm_visibility AND cm_object's cm_bind/cm_vis). Mapped to cm_object
@@ -54,6 +68,7 @@ typedef struct cm_emit_section {
     bool           is_code;       // ALLOC|EXEC vs ALLOC(|WRITE)
     bool           is_nobits;     // .bss-style
     bool           is_writable;
+    bool           is_debug;      // non-ALLOC PROGBITS (.debug_*): flags = 0
 } cm_emit_section;
 
 typedef struct cm_emit_symbol {
@@ -64,6 +79,7 @@ typedef struct cm_emit_symbol {
     cm_emit_bind bind;
     cm_emit_vis  vis;
     bool         is_func;
+    bool         is_section;   // STT_SECTION (debug reloc targets)
     bool         is_defined;
 } cm_emit_symbol;
 
@@ -91,7 +107,8 @@ typedef struct cm_emit_unit {
 // hard status on any unencodable construct (verify-at-boundary).
 [[nodiscard]] cm_status cm_emit_lower_module(cm_arena *arena, const cm_target_desc *t,
                                              const cm_module *m, cm_emit_unit *out,
-                                             cm_diag_engine *diag);
+                                             cm_diag_engine *diag,
+                                             const cm_debug_opts *dbg);
 
 // (B) object side — implemented in cm_objemit_build.c. Includes cm_object.h.
 // Builds a relocatable cm_obj from a neutral unit, ready for cm_obj_canonicalize
