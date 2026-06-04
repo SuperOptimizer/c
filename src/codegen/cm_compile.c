@@ -79,6 +79,45 @@ uint32_t cm_compile_resolve_ub(cm_compile_optlevel lvl,
     return s.bits;
 }
 
+// Map one -fsanitize= check name to its CM_SAN_* mask, or 0 if unrecognized.
+static uint32_t cm_compile_san_name(const char *s, size_t len) {
+    static const struct { const char *name; uint32_t bits; } tbl[] = {
+        { "undefined",                CM_SAN_UNDEFINED },
+        { "all",                      CM_SAN_UNDEFINED },
+        { "signed-integer-overflow",  CM_SAN_SIGNED_OVERFLOW },
+        { "integer-overflow",         CM_SAN_SIGNED_OVERFLOW },
+        { "integer-divide-by-zero",   CM_SAN_DIVIDE },
+        { "divide",                   CM_SAN_DIVIDE },
+        { "shift",                    CM_SAN_SHIFT },
+        { "shift-exponent",           CM_SAN_SHIFT },
+        { "null",                     CM_SAN_NULL },
+        { "alignment",                CM_SAN_ALIGNMENT },
+        { "bounds",                   CM_SAN_BOUNDS },
+        { "array-bounds",             CM_SAN_BOUNDS },
+        { "unreachable",              CM_SAN_UNREACHABLE },
+        { "bool",                     CM_SAN_BOOL },
+        { "vla-bound",                CM_SAN_VLA_BOUND },
+        { "address",                  CM_SAN_ADDRESS },
+    };
+    for (size_t i = 0; i < sizeof tbl / sizeof tbl[0]; i++)
+        if (strlen(tbl[i].name) == len && memcmp(s, tbl[i].name, len) == 0)
+            return tbl[i].bits;
+    return 0;
+}
+
+uint32_t cm_compile_sanitize_apply(uint32_t cur, const char *list, bool on) {
+    if (!list) return cur;
+    const char *p = list;
+    while (*p) {
+        const char *q = p;
+        while (*q && *q != ',') q++;
+        uint32_t bits = cm_compile_san_name(p, (size_t)(q - p));
+        if (bits) cur = on ? (cur | bits) : (cur & ~bits);
+        p = (*q == ',') ? q + 1 : q;
+    }
+    return cur;
+}
+
 cm_status cm_compile_tu(cm_arena *arena, cm_ast_ctx *ast_ctx, cm_interner *in,
                         cm_ast_node *tu, const cm_compile_opts *opts,
                         cm_bytes *out, cm_diag_engine *diag) {
@@ -98,6 +137,7 @@ cm_status cm_compile_tu(cm_arena *arena, cm_ast_ctx *ast_ctx, cm_interner *in,
     // --- AST -> CMIR -----------------------------------------------------
     cm_module *m = nullptr;
     cm_lower_opts lo = cm_lower_opts_default();
+    lo.sanitize = opts->sanitize;
     cm_status st = cm_lower_tu(arena, types, in, &tgt, diag, tu, &lo, &m);
     if (st != CM_OK || !m)
         return st == CM_OK ? CM_ERR_INTERNAL : st;

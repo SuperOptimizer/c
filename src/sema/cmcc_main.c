@@ -112,6 +112,7 @@ typedef struct {
     bool              objfmt_set;     // explicit -fmt overrides target default
     bool              debug;          // -g : emit DWARF debug info (M8e)
     bool              lto;            // -flto : embed serialized CMIR (M8f)
+    uint32_t          sanitize;       // -fsanitize=... check bits (CM_SAN_*)
 } cm_opts;
 
 static void usage(FILE *f) {
@@ -136,6 +137,10 @@ static void usage(FILE *f) {
           "  -f<assume> / -fno-<assume>      UB-assumption override (§9.1)\n"
           "  -ffast-math / -fno-fast-math    aggressive math assumptions\n"
           "  -fverify-each     run the CMIR verifier between every opt pass\n"
+          "  -fsanitize=undefined   insert UBSan runtime checks (per-check names\n"
+          "                    too: signed-integer-overflow, divide, shift, null,\n"
+          "                    alignment, bounds, unreachable, vla-bound, bool)\n"
+          "  -fsanitize-trap   abort on the first sanitizer report (vs recover)\n"
           "  -o file           write output to file (default stdout for text)\n",
           f);
 }
@@ -325,6 +330,28 @@ int main(int argc, char **argv) {
             }
             cm_compile_ub_override ot = { "trapping-math", true };
             cm_vec_push_value(&ub_ovs, &ot);
+        }
+        // -fsanitize= / -fno-sanitize= : enable/disable UBSan check classes.
+        // Handled before the generic -f catch-all so the names are not mistaken
+        // for UB-assumption keys. Resolved to CM_SAN_* bits across the seam.
+        else if (strncmp(a, "-fsanitize=", 11) == 0) {
+            opts.sanitize = cm_compile_sanitize_apply(opts.sanitize, a + 11, true);
+        }
+        else if (strncmp(a, "-fno-sanitize=", 14) == 0) {
+            opts.sanitize = cm_compile_sanitize_apply(opts.sanitize, a + 14, false);
+        }
+        // Trap/recover mode. -fsanitize-trap[=...] / -fno-sanitize-recover ==> abort
+        // on the first report; -fsanitize-recover / -fno-sanitize-trap ==> continue.
+        else if (strcmp(a, "-fsanitize-trap") == 0 ||
+                 strncmp(a, "-fsanitize-trap=", 16) == 0 ||
+                 strcmp(a, "-fno-sanitize-recover") == 0 ||
+                 strncmp(a, "-fno-sanitize-recover=", 22) == 0) {
+            opts.sanitize |= CM_SAN_TRAP_FLAG;
+        }
+        else if (strcmp(a, "-fno-sanitize-trap") == 0 ||
+                 strcmp(a, "-fsanitize-recover") == 0 ||
+                 strncmp(a, "-fsanitize-recover=", 19) == 0) {
+            opts.sanitize &= ~CM_SAN_TRAP_FLAG;
         }
         // -fno-KEY / -fKEY UB-assumption overrides (resolved across the seam).
         else if (strncmp(a, "-fno-", 5) == 0 && a[5]) {
@@ -556,6 +583,7 @@ int main(int argc, char **argv) {
                               .objfmt = opts.lto ? CM_OBJFMT_CMO : opts.objfmt,
                               .debug = opts.debug && stage == CM_STAGE_OBJECT,
                               .lto = opts.lto && stage == CM_STAGE_OBJECT,
+                              .sanitize = opts.sanitize,
                               .srcmgr = &d.sm,
                               .debug_main_file = opts.input,
                               .debug_comp_dir = comp_dir,

@@ -58,7 +58,29 @@ static int size_to_class(size_t_ n){
     return -1;  // large
 }
 
+// ASan interception hooks (defined strong in asan.c when -fsanitize=address is
+// linked; weak-null otherwise). When non-null they own the allocation/free,
+// adding redzones + quarantine. The public malloc/free/realloc below consult
+// them; __cm_raw_* is the underlying binning allocator the hooks call back into
+// (and which the default, non-ASan build uses directly).
+__attribute__((weak)) void *__asan_malloc_hook(size_t_ n);
+__attribute__((weak)) int   __asan_free_hook(void *p);
+__attribute__((weak)) int   __asan_realloc_hook(void *p, size_t_ n, void **out);
+
+static void *__cm_raw_malloc(size_t_ n);
+static void  __cm_raw_free(void *p);
+
+// Bridges used by asan.c to reach the underlying allocator without re-entering
+// the hook (raw chunk carries our hdr already via __cm_raw_malloc).
+void *__asan_real_alloc(size_t_ total){ return __cm_raw_malloc(total); }
+void  __asan_real_free(void *raw){ __cm_raw_free(raw); }
+
 void *malloc(size_t_ n){
+    if(__asan_malloc_hook) return __asan_malloc_hook(n);
+    return __cm_raw_malloc(n);
+}
+
+static void *__cm_raw_malloc(size_t_ n){
     if(n==0) n=1;
     int cls = size_to_class(n);
     if(cls >= 0){
@@ -90,6 +112,12 @@ void *malloc(size_t_ n){
 
 void free(void *p){
     if(!p) return;
+    if(__asan_free_hook){ if(__asan_free_hook(p)) return; }
+    __cm_raw_free(p);
+}
+
+static void __cm_raw_free(void *p){
+    if(!p) return;
     hdr *h=(hdr*)((char*)p-HDR_SZ);
     if(h->magic!=HDR_MAGIC) return;  // not ours / double-ish; ignore safely
     h->magic=0;
@@ -98,6 +126,7 @@ void free(void *p){
 }
 
 void *realloc(void *p, size_t_ n){
+    if(__asan_realloc_hook){ void *out=0; if(__asan_realloc_hook(p,n,&out)) return out; }
     if(!p) return malloc(n);
     if(n==0){ free(p); return 0; }
     hdr *h=(hdr*)((char*)p-HDR_SZ);

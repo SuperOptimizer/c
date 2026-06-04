@@ -550,12 +550,22 @@ cm_status cm_emit_lower_module(cm_arena *arena, const cm_target_desc *t,
                 }
                 data[data_len++] = bi < sizeof buf ? buf[bi] : 0;
             }
+            // ASan global redzone: trailing zero bytes (poisoned at runtime).
+            for (uint32_t rz = 0; rz < g->redzone; rz++) {
+                if (data_len == data_cap) {
+                    size_t nc = data_cap ? data_cap * 2 : 64;
+                    uint8_t *nb = cm_arena_alloc(arena, nc, 16);
+                    if (data_len) memcpy(nb, data, data_len);
+                    data = nb; data_cap = nc;
+                }
+                data[data_len++] = 0;
+            }
         } else {
             // .bss: align, record offset, reserve `sz` zero bytes.
             while (bss_len % al != 0) bss_len++;
             if (al > bss_align) bss_align = al;
             ys.section = 2; ys.value = bss_len;
-            bss_len += sz;
+            bss_len += sz + g->redzone;   // +redzone (ASan); 0 by default
         }
 
         uint32_t ex = sym_find(&ctx, g->name);

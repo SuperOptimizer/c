@@ -14,6 +14,7 @@
 
 #include "cm_panic.h"
 #include "cm_irbuilder.h"
+#include "cm_source.h"   // cm_srcmgr_presumed: resolve a cm_loc for UBSan reports
 
 // Local diag ids (codegen/lowering range). The diag engine treats diag_id as an
 // opaque stable key; we only need distinct values within this TU.
@@ -79,6 +80,21 @@ typedef struct {
     uint32_t  n_addr_labels, cap_addr_labels;
 
     bool had_error;
+
+    // -fsanitize=undefined check bits (CM_SAN_* from cm_lower.h). 0 => no
+    // instrumentation; the lowering is byte-identical to the pre-sanitizer path.
+    uint32_t sanitize;
+
+    // ASan global registry: the names of redzoned data globals + their logical
+    // sizes, accumulated during pass 1a; flushed at module end into an
+    // asan_global[] + a constructor calling __asan_register_globals.
+    struct { const char *name; uint32_t size; } *asan_globals;
+    uint32_t n_asan_globals, cap_asan_globals;
+
+    // ASan per-function stack-redzone records: each is a (slot, objsize, rz) the
+    // entry poisons and every `ret` unpoisons. Reset per function.
+    struct { const cm_value *slot; uint32_t objsz; uint32_t rz; } *asan_stack;
+    uint32_t n_asan_stack, cap_asan_stack;
 } cm_lower_ctx;
 
 // Create a uniquely-named block: "<base>.<seq>". The numeric suffix guarantees
@@ -896,6 +912,27 @@ static bool fold_int_const(cm_ast_node *e, uint64_t *out);
 static const cm_value *to_i1(cm_lower_ctx *c, const cm_value *v);
 static bool cur_terminated(cm_lower_ctx *c);
 
+// UBSan (-fsanitize=undefined) instrumentation (defined after lower_string_global).
+static void ub_emit_check(cm_lower_ctx *c, const cm_value *fail,
+                          cm_ast_node *node, const char *handler);
+static void ub_check_arith(cm_lower_ctx *c, cm_ast_node *e, cm_tokkind op,
+                           const cm_value *l, const cm_value *r,
+                           const cm_value *res, bool sgn);
+static void ub_check_shift(cm_lower_ctx *c, cm_ast_node *e,
+                           const cm_value *l, const cm_value *r);
+static void ub_check_ptr_access(cm_lower_ctx *c, cm_ast_node *node,
+                                const cm_value *ptr, uint32_t align);
+// ASan (-fsanitize=address) shadow probe before a memory access (defined later).
+static void asan_check_access(cm_lower_ctx *c, const cm_value *ptr,
+                              uint32_t size, bool is_write);
+static void asan_check_typed(cm_lower_ctx *c, const cm_value *addr,
+                             const cm_type *oty, bool is_write);
+static void asan_emit_register_globals(cm_lower_ctx *c);
+static void asan_emit_init(cm_lower_ctx *c);
+static void asan_poison_stack_slot(cm_lower_ctx *c, const cm_value *slot,
+                                   uint32_t objsz, uint32_t rz);
+static void asan_unpoison_stack_all(cm_lower_ctx *c);
+
 // Get the CMIR type of an expression node from its (sema-filled) frontend type.
 static const cm_type *expr_cmty(cm_lower_ctx *c, cm_ast_node *e) {
     if (!e || !e->type) { lower_errf(c, e, "expression (untyped)"); return nullptr; }
@@ -1139,13 +1176,33 @@ static cm_ast_node *decl_init_kid(cm_ast_node *vd) {
 static const cm_value *apply_arith(cm_lower_ctx *c, cm_ast_node *e,
                                    cm_tokkind op, const cm_value *l,
                                    const cm_value *r, bool flt, bool sgn) {
+    // UBSan: for integer div/rem the check must run BEFORE the divide (a real
+    // divide-by-zero or INT_MIN/-1 traps the CPU). For add/sub/mul we check the
+    // computed result, so those checks are emitted just after the op below.
+    bool san_int = !flt && c->sanitize &&
+                   (c->sanitize & (CM_SAN_SIGNED_OVERFLOW | CM_SAN_DIVIDE));
+    if (san_int && (op == CM_TOK_SLASH || op == CM_TOK_PERCENT))
+        ub_check_arith(c, e, op, l, r, nullptr, sgn);
+
     switch (op) {
-        case CM_TOK_PLUS:  return flt ? cm_build_fadd(c->b, l, r, 0)
-                                      : cm_build_add(c->b, l, r, 0);
-        case CM_TOK_MINUS: return flt ? cm_build_fsub(c->b, l, r, 0)
-                                      : cm_build_sub(c->b, l, r, 0);
-        case CM_TOK_STAR:  return flt ? cm_build_fmul(c->b, l, r, 0)
-                                      : cm_build_mul(c->b, l, r, 0);
+        case CM_TOK_PLUS: {
+            if (flt) return cm_build_fadd(c->b, l, r, 0);
+            const cm_value *res = cm_build_add(c->b, l, r, 0);
+            if (san_int) ub_check_arith(c, e, op, l, r, res, sgn);
+            return res;
+        }
+        case CM_TOK_MINUS: {
+            if (flt) return cm_build_fsub(c->b, l, r, 0);
+            const cm_value *res = cm_build_sub(c->b, l, r, 0);
+            if (san_int) ub_check_arith(c, e, op, l, r, res, sgn);
+            return res;
+        }
+        case CM_TOK_STAR: {
+            if (flt) return cm_build_fmul(c->b, l, r, 0);
+            const cm_value *res = cm_build_mul(c->b, l, r, 0);
+            if (san_int) ub_check_arith(c, e, op, l, r, res, sgn);
+            return res;
+        }
         case CM_TOK_SLASH:
             return flt ? cm_build_fdiv(c->b, l, r, 0)
                        : (sgn ? cm_build_sdiv(c->b, l, r, 0)
@@ -1179,6 +1236,7 @@ static const cm_value *apply_arith(cm_lower_ctx *c, cm_ast_node *e,
                 else r = cm_build_cast(c->b, CM_OP_BITCAST, r, lt);
                 if (!r) return nullptr;
             }
+            ub_check_shift(c, e, l, r);
             if (op == CM_TOK_LSHIFT) return cm_build_shl(c->b, l, r, 0);
             return sgn ? cm_build_ashr(c->b, l, r, 0)
                        : cm_build_lshr(c->b, l, r, 0);
@@ -1485,6 +1543,7 @@ static const cm_value *lower_unary(cm_lower_ctx *c, cm_ast_node *e) {
             // never load a whole array/struct into an SSA value.
             if (oty->kind == CM_TY_ARRAY || oty->kind == CM_TY_STRUCT)
                 return addr;
+            asan_check_typed(c, addr, oty, false);
             return cm_build_load(c->b, oty, addr, al,
                                  lower_access_volatile(c, e));
         }
@@ -1494,7 +1553,20 @@ static const cm_value *lower_unary(cm_lower_ctx *c, cm_ast_node *e) {
             const cm_value *v = lower_rvalue(c, sub);
             if (!v) return nullptr;
             if (expr_is_float(c, sub)) return cm_build_fneg(c->b, v, 0);
-            return cm_build_sub(c->b, const_zero(c, cm_value_type(v)), v, 0);
+            const cm_type *vt = cm_value_type(v);
+            const cm_value *res = cm_build_sub(c->b, const_zero(c, vt), v, 0);
+            // UBSan: -INT_MIN overflows. For a signed N-bit value, negation
+            // overflows iff v == INT_MIN (the only value with no positive twin).
+            if ((c->sanitize & CM_SAN_SIGNED_OVERFLOW) &&
+                expr_is_signed(c, sub) && vt && vt->kind == CM_TY_INT &&
+                vt->u.i.bits >= 2 && vt->u.i.bits <= 64) {
+                uint32_t w = vt->u.i.bits;
+                uint64_t imin = (w >= 64) ? (1ull << 63) : (1ull << (w - 1));
+                const cm_value *cmin = cm_const_int_u64(c->module, vt, imin);
+                const cm_value *ov = cm_build_icmp(c->b, CM_ICMP_EQ, v, cmin);
+                ub_emit_check(c, ov, e, "__ubsan_handle_negate_overflow");
+            }
+            return res;
         }
         case CM_TOK_TILDE: {               // ~x : x ^ -1
             const cm_value *v = lower_rvalue(c, sub);
@@ -1730,7 +1802,15 @@ static const cm_value *lower_builtin(cm_lower_ctx *c, cm_ast_node *e,
     #define BIS(lit) (blen == sizeof(lit) - 1 && memcmp(b, lit, blen) == 0)
 
     // unreachable / trap: terminate the current block.
-    if (BIS("unreachable")) { cm_build_unreachable(c->b);
+    if (BIS("unreachable")) {
+        // UBSan: reaching this point is UB. Report unconditionally (the check's
+        // condition is a constant true), then keep the unreachable terminator.
+        if (c->sanitize & CM_SAN_UNREACHABLE) {
+            const cm_type *i1 = cm_ty_int(c->module, 1);
+            ub_emit_check(c, cm_const_int_u64(c->module, i1, 1), e,
+                          "__ubsan_handle_unreachable");
+        }
+        cm_build_unreachable(c->b);
         cm_builder_set_insert(c->b, mk_block(c, "unreach.after")); return nullptr; }
     if (BIS("trap")) {
         // Architecture-neutral trap: an unconditional indirect store to address 0
@@ -2192,11 +2272,15 @@ static const cm_value *lower_lvalue(cm_lower_ctx *c, cm_ast_node *e,
                 cm_ast_node *sub = kid(e, 0);
                 const cm_value *p = lower_rvalue(c, sub);
                 if (!p) return nullptr;
+                uint32_t al = e->type ? fe_align_of(c, e->type) : 1u;
                 if (out_obj_ty) {
                     const cm_type *ot = e->type ? map_type(c, e->type, e) : nullptr;
                     *out_obj_ty = ot;
                 }
-                if (out_align) *out_align = e->type ? fe_align_of(c, e->type) : 1u;
+                if (out_align) *out_align = al;
+                // UBSan: the access through *p is about to happen at this address.
+                if (c->sanitize & (CM_SAN_NULL | CM_SAN_ALIGNMENT))
+                    ub_check_ptr_access(c, e, p, al);
                 return p;
             }
             lower_errf(c, e, "lvalue (unary)");
@@ -2221,6 +2305,39 @@ static const cm_value *lower_lvalue(cm_lower_ctx *c, cm_ast_node *e,
             const cm_value *bp = lower_rvalue(c, ptr_n);
             const cm_value *iv = lower_rvalue(c, idx_n);
             if (!bp || !iv) return nullptr;
+            // UBSan bounds: when the base has a statically-known array extent,
+            // report a subscript outside [0, n). Only the array (not decayed
+            // pointer) case carries a usable bound. Compare on the index value's
+            // own integer type: idx < 0 (signed) OR idx >= n.
+            // Peel the array->pointer decay conv sema inserts on the base so we
+            // recover the original array type (and thus its static extent).
+            cm_ast_node *arr_base = ptr_n;
+            while (arr_base && arr_base->kind == CM_AST_IMPLICIT_CONV)
+                arr_base = kid(arr_base, 0);
+            cm_fe_type *pcanon = (arr_base && arr_base->type)
+                ? cm_type_canonical(c->types, arr_base->type) : nullptr;
+            int64_t arr_n = 0;
+            if ((c->sanitize & CM_SAN_BOUNDS) && pcanon &&
+                pcanon->kind == CM_TYPE_ARRAY && pcanon->u.array.length &&
+                lower_eval_iconst(c, pcanon->u.array.length, &arr_n) &&
+                arr_n > 0) {
+                const cm_type *it = cm_value_type(iv);
+                if (it && it->kind == CM_TY_INT) {
+                    uint64_t n = (uint64_t)arr_n;
+                    const cm_value *nc = cm_const_int_u64(c->module, it, n);
+                    const cm_value *ge = cm_build_icmp(c->b,
+                        fe_is_signed(c, idx_n->type) ? CM_ICMP_SGE : CM_ICMP_UGE,
+                        iv, nc);
+                    const cm_value *fail = ge;
+                    if (fe_is_signed(c, idx_n->type)) {
+                        const cm_value *zc = cm_const_int_u64(c->module, it, 0);
+                        const cm_value *lt0 =
+                            cm_build_icmp(c->b, CM_ICMP_SLT, iv, zc);
+                        fail = cm_build_or(c->b, ge, lt0);
+                    }
+                    ub_emit_check(c, fail, e, "__ubsan_handle_out_of_bounds");
+                }
+            }
             const cm_type *et = e->type ? map_type(c, e->type, e) : nullptr;
             if (!et) { lower_errf(c, e, "subscript (element type)"); return nullptr; }
             const cm_value *addr = cm_build_gep(c->b, et, bp, &iv, 1, 0);
@@ -2293,6 +2410,504 @@ static const cm_value *lower_string_global(cm_lower_ctx *c, const uint8_t *bytes
     g->init_len   = len;
     g->align      = 1u;
     return cm_global_ref(c->module, g);
+}
+
+// ===========================================================================
+// UBSan instrumentation (-fsanitize=undefined). Each check is a cheap hot-path
+// compare feeding a cold-path branch to a __ubsan_handle_<kind>(loc) call. The
+// `loc` argument is the address of a per-site constant { const char *file; u32
+// line; u32 col; } global; the handler (src/rt/cmlibc/ubsan.c) prints
+// "<file>:<line>:<col>: runtime error: <kind>" and recovers (or aborts under
+// -fsanitize-trap). OPT-IN: every entry point early-returns when the relevant
+// CM_SAN_* bit is clear, so a non-sanitized build is byte-identical.
+// ===========================================================================
+
+// Build (once per distinct file/line/col) a constant location-descriptor global
+// and return a pointer value to it. The filename is a deduplicated string global;
+// the descriptor's first pointer-sized slot is relocated to point at it.
+static const cm_value *ub_loc_desc(cm_lower_ctx *c, cm_ast_node *node) {
+    const char *file = "<unknown>";
+    uint32_t line = 0, col = 0;
+    if (node && c->diag && c->diag->srcmgr) {
+        cm_pos p = cm_srcmgr_presumed(c->diag->srcmgr, node->range.begin);
+        if (p.filename) file = p.filename;
+        line = p.line; col = p.col;
+    }
+    // Intern the filename as a NUL-terminated constant string global; remember
+    // its symbol name for the descriptor's relocation.
+    size_t flen = strlen(file) + 1;
+    const cm_value *fref = lower_string_global(c, (const uint8_t *)file, flen);
+    if (!fref || fref->kind != CM_VAL_GLOBAL) return nullptr;
+    const char *fname = fref->u.global->name;
+
+    // Descriptor layout (LP64): off 0 = char* file (reloc), off 8 = u32 line,
+    // off 12 = u32 col. 16 bytes, 8-aligned. Emitted as an i8[16] blob so it
+    // needs no record type; a single reloc fills the pointer slot.
+    uint8_t *blob = cm_arena_alloc(c->arena, 16, 8);
+    memset(blob, 0, 16);
+    blob[8]  = (uint8_t)(line & 0xffu);
+    blob[9]  = (uint8_t)((line >> 8) & 0xffu);
+    blob[10] = (uint8_t)((line >> 16) & 0xffu);
+    blob[11] = (uint8_t)((line >> 24) & 0xffu);
+    blob[12] = (uint8_t)(col & 0xffu);
+    blob[13] = (uint8_t)((col >> 8) & 0xffu);
+    blob[14] = (uint8_t)((col >> 16) & 0xffu);
+    blob[15] = (uint8_t)((col >> 24) & 0xffu);
+
+    char nm[28];
+    uint32_t seq = c->block_seq++;
+    size_t p2 = 0;
+    const char *pre = ".Lubloc.";
+    while (pre[p2]) { nm[p2] = pre[p2]; p2++; }
+    char tmp[12]; size_t tn = 0;
+    if (seq == 0) tmp[tn++] = '0';
+    while (seq) { tmp[tn++] = (char)('0' + seq % 10u); seq /= 10u; }
+    while (tn) nm[p2++] = tmp[--tn];
+    nm[p2] = '\0';
+
+    const cm_type *i8 = cm_ty_int(c->module, 8);
+    const cm_type *arrT = cm_ty_array(c->module, i8, 16);
+    cm_global *g = cm_global_create(c->module, cm_arena_strdup(c->arena, nm),
+                                    arrT, CM_LINK_INTERNAL, true);
+    if (!g) return nullptr;
+    g->init_bytes = blob;
+    g->init_len   = 16;
+    g->align      = 8u;
+    cm_global_reloc *r = cm_arena_alloc(c->arena, sizeof *r, alignof(cm_global_reloc));
+    r->offset = 0; r->target_name = fname; r->addend = 0;
+    g->init_relocs = r;
+    g->n_init_relocs = 1;
+    return cm_global_ref(c->module, g);
+}
+
+// Get-or-create the void(ptr) external handler `name`. Returns its callee ref
+// and writes the handler's CMIR function type to *out_fnty (needed by the call).
+static const cm_value *ub_handler_ref(cm_lower_ctx *c, const char *name,
+                                      const cm_type **out_fnty) {
+    cm_func *target = nullptr;
+    for (cm_func *f = c->module->funcs; f; f = f->next)
+        if (f->name && strcmp(f->name, name) == 0) { target = f; break; }
+    if (!target) {
+        const cm_type *vt = cm_ty_void(c->module);
+        const cm_type *pt = cm_ty_ptr(c->module, 0);
+        const cm_type *params[1] = { pt };
+        const cm_type *fnty = cm_ty_func(c->module, vt, params, 1, false);
+        target = cm_func_create(c->module, cm_arena_strdup(c->arena, name),
+                                fnty, CM_LINK_EXTERNAL, false);
+        if (!target) return nullptr;
+    }
+    if (out_fnty) *out_fnty = target->type;
+    return cm_func_ref(c, target);
+}
+
+// Emit, at the current insert point: `if (fail) { handler(loc); }  cont:`.
+// `fail` is an i1 that is true exactly when the operation is UB. Control falls
+// through to a fresh block where lowering of the (still-performed) operation
+// continues — UBSan REPORTS but does not change the program's value (recover
+// mode); under trap mode the handler aborts, so the fall-through is dead.
+static void ub_emit_check(cm_lower_ctx *c, const cm_value *fail,
+                          cm_ast_node *node, const char *handler) {
+    if (!fail) return;
+    const cm_value *loc = ub_loc_desc(c, node);
+    const cm_type  *fnty = nullptr;
+    const cm_value *fn  = ub_handler_ref(c, handler, &fnty);
+    if (!loc || !fn || !fnty) return;
+    cm_block *report = mk_block(c, "ubsan.report");
+    cm_block *cont   = mk_block(c, "ubsan.cont");
+    cm_build_condbr(c->b, fail, report, cont);
+    cm_builder_set_insert(c->b, report);
+    const cm_value *args[1] = { loc };
+    (void)cm_build_call(c->b, fnty, fn, args, 1, nullptr);
+    cm_build_br(c->b, cont);
+    cm_builder_set_insert(c->b, cont);
+}
+
+// Signed integer overflow + divide checks for a freshly-computed `res = l op r`.
+// `op` is the C operator; `sgn` is the operand signedness. Emits a report when:
+//   +  : (l^res) & (r^res) < 0          (operands agree in sign, result differs)
+//   -  : (l^r) & (l^res) < 0
+//   *  : recompute via a 2x-wide product and compare to a sign-extended res
+//   / %: divisor == 0, or (signed) l == INT_MIN && r == -1
+// All checks run only when the matching CM_SAN_* bit is set; res is used as-is
+// (recover mode keeps the program's defined-for-the-non-UB-case value).
+static void ub_check_arith(cm_lower_ctx *c, cm_ast_node *e, cm_tokkind op,
+                           const cm_value *l, const cm_value *r,
+                           const cm_value *res, bool sgn) {
+    const cm_type *t = cm_value_type(l);
+    if (!t || t->kind != CM_TY_INT) return;
+    uint32_t w = t->u.i.bits;
+    if (w < 2 || w > 64) return;
+    const cm_value *zero = cm_const_int_u64(c->module, t, 0);
+
+    // Divide-by-zero + INT_MIN/-1 (signed) overflow.
+    if ((op == CM_TOK_SLASH || op == CM_TOK_PERCENT)) {
+        if (c->sanitize & CM_SAN_DIVIDE) {
+            const cm_value *isz = cm_build_icmp(c->b, CM_ICMP_EQ, r, zero);
+            ub_emit_check(c, isz, e, "__ubsan_handle_divrem_zero");
+            if (sgn) {
+                uint64_t imin = (w >= 64) ? (1ull << 63) : (1ull << (w - 1));
+                const cm_value *cmin = cm_const_int_u64(c->module, t, imin);
+                const cm_value *cneg1 = cm_const_int_u64(c->module, t, ~0ull);
+                const cm_value *lmin = cm_build_icmp(c->b, CM_ICMP_EQ, l, cmin);
+                const cm_value *rm1  = cm_build_icmp(c->b, CM_ICMP_EQ, r, cneg1);
+                const cm_value *ov   = cm_build_and(c->b, lmin, rm1);
+                ub_emit_check(c, ov, e, "__ubsan_handle_divrem_overflow");
+            }
+        }
+        return;
+    }
+
+    if (!sgn || !(c->sanitize & CM_SAN_SIGNED_OVERFLOW)) return;
+    if (!res) return;
+
+    if (op == CM_TOK_PLUS || op == CM_TOK_MINUS) {
+        // overflow <=> sign bit of ((x^res)&(y^res)) or ((l^r)&(l^res)) is set.
+        const cm_value *a, *b;
+        if (op == CM_TOK_PLUS) {
+            a = cm_build_xor(c->b, l, res);
+            b = cm_build_xor(c->b, r, res);
+        } else {
+            a = cm_build_xor(c->b, l, r);
+            b = cm_build_xor(c->b, l, res);
+        }
+        const cm_value *m = cm_build_and(c->b, a, b);
+        const cm_value *ov = cm_build_icmp(c->b, CM_ICMP_SLT, m, zero);
+        ub_emit_check(c, ov, e,
+            op == CM_TOK_PLUS ? "__ubsan_handle_add_overflow"
+                              : "__ubsan_handle_sub_overflow");
+        return;
+    }
+
+    if (op == CM_TOK_STAR) {
+        // Recompute in 2x width and verify the result sign-extends to the wide
+        // product. Widths <= 32 use a 64-bit product (always exact). For 64-bit
+        // operands fall back to the divide check: r != 0 && res/r != l.
+        if (w <= 32) {
+            const cm_type *wt = cm_ty_int(c->module, w * 2u);
+            const cm_value *lw = cm_build_cast(c->b, CM_OP_SEXT, l, wt);
+            const cm_value *rw = cm_build_cast(c->b, CM_OP_SEXT, r, wt);
+            const cm_value *pw = cm_build_mul(c->b, lw, rw, 0);
+            const cm_value *rw2 = cm_build_cast(c->b, CM_OP_SEXT, res, wt);
+            const cm_value *ov = cm_build_icmp(c->b, CM_ICMP_NE, pw, rw2);
+            ub_emit_check(c, ov, e, "__ubsan_handle_mul_overflow");
+        } else {
+            const cm_value *rnz = cm_build_icmp(c->b, CM_ICMP_NE, r, zero);
+            const cm_value *q = cm_build_sdiv(c->b, res, r, 0);
+            const cm_value *bad = cm_build_icmp(c->b, CM_ICMP_NE, q, l);
+            const cm_value *ov = cm_build_and(c->b, rnz, bad);
+            ub_emit_check(c, ov, e, "__ubsan_handle_mul_overflow");
+        }
+    }
+}
+
+// Shift-amount check: report when the (post-coercion) count is negative or >=
+// the value's bit width. `l`,`r` share the value's int type (apply_arith already
+// coerced the count). Only fires under CM_SAN_SHIFT.
+static void ub_check_shift(cm_lower_ctx *c, cm_ast_node *e,
+                           const cm_value *l, const cm_value *r) {
+    if (!(c->sanitize & CM_SAN_SHIFT)) return;
+    const cm_type *t = cm_value_type(l);
+    if (!t || t->kind != CM_TY_INT) return;
+    uint32_t w = t->u.i.bits;
+    // count >= width  (unsigned compare also catches a negative count, whose
+    // unsigned reinterpretation is huge).
+    const cm_value *wc = cm_const_int_u64(c->module, cm_value_type(r), w);
+    const cm_value *bad = cm_build_icmp(c->b, CM_ICMP_UGE, r, wc);
+    ub_emit_check(c, bad, e, "__ubsan_handle_shift_oob");
+}
+
+// Null + alignment check for a pointer about to be loaded/stored through.
+// `align` is the access's required alignment (1 => no alignment constraint).
+static void ub_check_ptr_access(cm_lower_ctx *c, cm_ast_node *node,
+                                const cm_value *ptr, uint32_t align) {
+    if (!ptr) return;
+    const cm_type *pt = cm_value_type(ptr);
+    if (!pt || pt->kind != CM_TY_PTR) return;
+    const cm_type *i64 = cm_ty_int(c->module, 64);
+    const cm_value *pi = nullptr;
+    if (c->sanitize & CM_SAN_NULL) {
+        const cm_value *nul = cm_const_null(c->module, pt);
+        const cm_value *isn = cm_build_icmp(c->b, CM_ICMP_EQ, ptr, nul);
+        ub_emit_check(c, isn, node, "__ubsan_handle_null_deref");
+    }
+    if ((c->sanitize & CM_SAN_ALIGNMENT) && align > 1u) {
+        pi = cm_build_cast(c->b, CM_OP_PTRTOINT, ptr, i64);
+        const cm_value *mask = cm_const_int_u64(c->module, i64, align - 1u);
+        const cm_value *lowbits = cm_build_and(c->b, pi, mask);
+        const cm_value *z = cm_const_int_u64(c->module, i64, 0);
+        const cm_value *mis = cm_build_icmp(c->b, CM_ICMP_NE, lowbits, z);
+        ub_emit_check(c, mis, node, "__ubsan_handle_misaligned");
+    }
+}
+
+// ===========================================================================
+// ASan instrumentation (-fsanitize=address). Before every instrumented memory
+// access the lowerer emits an inline shadow probe:
+//
+//     si    = ptrtoint ptr
+//     shadr = (si >> 3) + 0x7fff8000
+//     sb    = load i8 [shadr]                       ; shadow byte (signed)
+//     if (sb != 0) {                                ; fast path: usually 0
+//        last = trunc_i8((si & 7) + size - 1)
+//        if (last >= sb)  __asan_report_{load,store}N(si)   ; cold
+//     }
+//
+// `sb` is interpreted as a signed i8: a negative poison code makes `last >= sb`
+// false only when last is also negative (never), so we OR in a `sb < 0` test to
+// catch full-granule poison. OPT-IN: guarded by CM_SAN_ADDRESS, so the default
+// path is untouched.
+// ===========================================================================
+#define CM_ASAN_SHADOW_OFFSET 0x7fff8000ull
+
+// Get-or-create the void(i64) report handler `__asan_report_<kind><size>`.
+static const cm_value *asan_report_ref(cm_lower_ctx *c, bool is_write,
+                                       uint32_t size, const cm_type **out_fnty) {
+    char nm[40];
+    const char *base = is_write ? "__asan_report_store" : "__asan_report_load";
+    size_t p = 0;
+    while (base[p]) { nm[p] = base[p]; p++; }
+    // size suffix (1/2/4/8/16) or "_n"
+    if (size == 1 || size == 2 || size == 4 || size == 8 || size == 16) {
+        char tmp[4]; size_t tn = 0; uint32_t s = size;
+        if (s == 0) tmp[tn++] = '0';
+        while (s) { tmp[tn++] = (char)('0' + s % 10u); s /= 10u; }
+        while (tn) nm[p++] = tmp[--tn];
+    } else { nm[p++] = '_'; nm[p++] = 'n'; }
+    nm[p] = '\0';
+
+    cm_func *target = nullptr;
+    for (cm_func *f = c->module->funcs; f; f = f->next)
+        if (f->name && strcmp(f->name, nm) == 0) { target = f; break; }
+    if (!target) {
+        const cm_type *vt = cm_ty_void(c->module);
+        const cm_type *i64 = cm_ty_int(c->module, 64);
+        const cm_type *params[1] = { i64 };
+        const cm_type *fnty = cm_ty_func(c->module, vt, params, 1, false);
+        target = cm_func_create(c->module, cm_arena_strdup(c->arena, nm),
+                                fnty, CM_LINK_EXTERNAL, false);
+        if (!target) return nullptr;
+    }
+    if (out_fnty) *out_fnty = target->type;
+    return cm_func_ref(c, target);
+}
+
+// Emit the shadow probe + cold report call before an access of `size` bytes at
+// `ptr`. Only fires under CM_SAN_ADDRESS.
+static void asan_check_access(cm_lower_ctx *c, const cm_value *ptr,
+                              uint32_t size, bool is_write) {
+    if (!(c->sanitize & CM_SAN_ADDRESS) || !ptr || size == 0) return;
+    const cm_type *pt = cm_value_type(ptr);
+    if (!pt || pt->kind != CM_TY_PTR) return;
+    const cm_type *i64 = cm_ty_int(c->module, 64);
+    const cm_type *i8  = cm_ty_int(c->module, 8);
+
+    const cm_value *si = cm_build_cast(c->b, CM_OP_PTRTOINT, ptr, i64);
+    // shadow address = (si >> 3) + OFFSET
+    const cm_value *three = cm_const_int_u64(c->module, i64, 3);
+    const cm_value *sh = cm_build_lshr(c->b, si, three, 0);
+    const cm_value *off = cm_const_int_u64(c->module, i64, CM_ASAN_SHADOW_OFFSET);
+    const cm_value *shadr_i = cm_build_add(c->b, sh, off, 0);
+    const cm_value *shadr = cm_build_cast(c->b, CM_OP_INTTOPTR, shadr_i, pt);
+    const cm_value *sb = cm_build_load(c->b, i8, shadr, 1, 0);   // signed i8
+
+    // Fast path: sb == 0 => fully addressable, skip the detailed test.
+    const cm_value *zero8 = cm_const_int_u64(c->module, i8, 0);
+    const cm_value *nz = cm_build_icmp(c->b, CM_ICMP_NE, sb, zero8);
+
+    cm_block *slow = mk_block(c, "asan.slow");
+    cm_block *cont = mk_block(c, "asan.cont");
+    cm_build_condbr(c->b, nz, slow, cont);
+
+    // slow: compute last accessed byte's granule offset and compare to sb.
+    cm_builder_set_insert(c->b, slow);
+    const cm_value *seven = cm_const_int_u64(c->module, i64, 7);
+    const cm_value *lowbits = cm_build_and(c->b, si, seven);
+    const cm_value *szm1 = cm_const_int_u64(c->module, i64, size - 1u);
+    const cm_value *last64 = cm_build_add(c->b, lowbits, szm1, 0);
+    const cm_value *last8 = cm_build_cast(c->b, CM_OP_TRUNC, last64, i8);
+    // poison if (sb < 0) || (last8 >= sb)   [signed]
+    const cm_value *sneg = cm_build_icmp(c->b, CM_ICMP_SLT, sb, zero8);
+    const cm_value *ge   = cm_build_icmp(c->b, CM_ICMP_SGE, last8, sb);
+    const cm_value *bad  = cm_build_or(c->b, sneg, ge);
+
+    cm_block *report = mk_block(c, "asan.report");
+    cm_build_condbr(c->b, bad, report, cont);
+    cm_builder_set_insert(c->b, report);
+    const cm_type *fnty = nullptr;
+    const cm_value *fn = asan_report_ref(c, is_write, size, &fnty);
+    if (fn && fnty) {
+        const cm_value *args[1] = { si };
+        (void)cm_build_call(c->b, fnty, fn, args, 1, nullptr);
+    }
+    cm_build_br(c->b, cont);
+    cm_builder_set_insert(c->b, cont);
+}
+
+// Convenience: ASan-check a scalar access to object type `oty` at `addr`. The
+// access size is the type's byte width clamped to the {1,2,4,8,16} fast classes
+// (anything else routes to the _n report). No-op unless CM_SAN_ADDRESS.
+static void asan_check_typed(cm_lower_ctx *c, const cm_value *addr,
+                             const cm_type *oty, bool is_write) {
+    if (!(c->sanitize & CM_SAN_ADDRESS) || !addr || !oty) return;
+    uint32_t sz = 0;
+    switch (oty->kind) {
+        case CM_TY_INT: sz = (oty->u.i.bits + 7u) / 8u; break;
+        case CM_TY_PTR: sz = 8u; break;
+        case CM_TY_FLOAT:
+            switch (oty->u.f.fp) {
+                case CM_FP_F16: case CM_FP_BF16: sz = 2u; break;
+                case CM_FP_F32: sz = 4u; break;
+                case CM_FP_F64: sz = 8u; break;
+                case CM_FP_F80: sz = 16u; break;   // 80-bit stored in 16 bytes
+                case CM_FP_F128: sz = 16u; break;
+            }
+            break;
+        default: return;   // aggregates/void/func: no scalar access here
+    }
+    if (sz == 0) return;
+    asan_check_access(c, addr, sz, is_write);
+}
+
+// Emit, at the current insert point (top of main), the global-redzone registry:
+// a constant asan_global[] (entries { u64 beg; u64 size; u64 size_rz; ptr name })
+// and a call __asan_register_globals(&arr, n). `beg` and `name` are filled by
+// relocations against the global's symbol.
+static void asan_emit_register_globals(cm_lower_ctx *c) {
+    uint32_t n = c->n_asan_globals;
+    if (n == 0) return;
+    const uint32_t RZ = 32u, ENT = 32u;   // entry size, redzone size
+    uint8_t *blob = cm_arena_alloc(c->arena, (size_t)n * ENT, 16);
+    memset(blob, 0, (size_t)n * ENT);
+    cm_global_reloc *rel = cm_arena_alloc(c->arena,
+        (size_t)n * 2u * sizeof *rel, alignof(cm_global_reloc));
+    uint32_t nrel = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        uint8_t *e = blob + (size_t)i * ENT;
+        uint64_t sz = c->asan_globals[i].size;
+        uint64_t szrz = sz + RZ;
+        // off 0: beg (reloc to symbol). off 8: size. off16: size_rz. off24: name.
+        for (int b = 0; b < 8; b++) e[8 + b]  = (uint8_t)(sz   >> (b * 8));
+        for (int b = 0; b < 8; b++) e[16 + b] = (uint8_t)(szrz >> (b * 8));
+        rel[nrel++] = (cm_global_reloc){ .offset = (uint64_t)i * ENT,
+            .target_name = c->asan_globals[i].name, .addend = 0 };
+    }
+    const cm_type *i8 = cm_ty_int(c->module, 8);
+    const cm_type *arrT = cm_ty_array(c->module, i8, (uint64_t)n * ENT);
+    cm_global *g = cm_global_create(c->module,
+        cm_arena_strdup(c->arena, ".Lasan.globals"), arrT, CM_LINK_INTERNAL, false);
+    if (!g) return;
+    g->init_bytes = blob; g->init_len = (uint64_t)n * ENT; g->align = 16u;
+    g->init_relocs = rel; g->n_init_relocs = nrel;
+    const cm_value *arr = cm_global_ref(c->module, g);
+
+    // void __asan_register_globals(ptr, i64)
+    cm_func *target = nullptr;
+    for (cm_func *f = c->module->funcs; f; f = f->next)
+        if (f->name && strcmp(f->name, "__asan_register_globals") == 0) {
+            target = f; break; }
+    if (!target) {
+        const cm_type *vt = cm_ty_void(c->module);
+        const cm_type *pt = cm_ty_ptr(c->module, 0);
+        const cm_type *i64 = cm_ty_int(c->module, 64);
+        const cm_type *params[2] = { pt, i64 };
+        const cm_type *fnty = cm_ty_func(c->module, vt, params, 2, false);
+        target = cm_func_create(c->module,
+            cm_arena_strdup(c->arena, "__asan_register_globals"), fnty,
+            CM_LINK_EXTERNAL, false);
+        if (!target) return;
+    }
+    const cm_value *fn = cm_func_ref(c, target);
+    const cm_type *i64 = cm_ty_int(c->module, 64);
+    const cm_value *nc = cm_const_int_u64(c->module, i64, n);
+    const cm_value *args[2] = { arr, nc };
+    (void)cm_build_call(c->b, target->type, fn, args, 2, nullptr);
+}
+
+// Emit a `__asan_init()` call (maps the shadow region). No-args external.
+static void asan_emit_init(cm_lower_ctx *c) {
+    cm_func *target = nullptr;
+    for (cm_func *f = c->module->funcs; f; f = f->next)
+        if (f->name && strcmp(f->name, "__asan_init") == 0) { target = f; break; }
+    if (!target) {
+        const cm_type *vt = cm_ty_void(c->module);
+        const cm_type *fnty = cm_ty_func(c->module, vt, nullptr, 0, false);
+        target = cm_func_create(c->module, cm_arena_strdup(c->arena, "__asan_init"),
+                                fnty, CM_LINK_EXTERNAL, false);
+        if (!target) return;
+    }
+    const cm_value *fn = cm_func_ref(c, target);
+    (void)cm_build_call(c->b, target->type, fn, nullptr, 0, nullptr);
+}
+
+// Get-or-create the void(i64,i64) stack poison/unpoison helper.
+static const cm_value *asan_stack_fn(cm_lower_ctx *c, bool poison,
+                                     const cm_type **out_fnty) {
+    const char *name = poison ? "__asan_poison_stack_memory"
+                              : "__asan_unpoison_stack_memory";
+    cm_func *target = nullptr;
+    for (cm_func *f = c->module->funcs; f; f = f->next)
+        if (f->name && strcmp(f->name, name) == 0) { target = f; break; }
+    if (!target) {
+        const cm_type *vt = cm_ty_void(c->module);
+        const cm_type *i64 = cm_ty_int(c->module, 64);
+        const cm_type *params[2] = { i64, i64 };
+        const cm_type *fnty = cm_ty_func(c->module, vt, params, 2, false);
+        target = cm_func_create(c->module, cm_arena_strdup(c->arena, name),
+                                fnty, CM_LINK_EXTERNAL, false);
+        if (!target) return nullptr;
+    }
+    if (out_fnty) *out_fnty = target->type;
+    return cm_func_ref(c, target);
+}
+
+// Record the slot and poison its trailing redzone [base+objsz_rounded, +rz).
+static void asan_poison_stack_slot(cm_lower_ctx *c, const cm_value *slot,
+                                   uint32_t objsz, uint32_t rz) {
+    if (!(c->sanitize & CM_SAN_ADDRESS) || !slot) return;
+    if (c->n_asan_stack == c->cap_asan_stack) {
+        uint32_t ncap = c->cap_asan_stack ? c->cap_asan_stack * 2u : 8u;
+        void *nb = cm_arena_alloc(c->arena, ncap * sizeof *c->asan_stack,
+                                  alignof(typeof(*c->asan_stack)));
+        if (c->asan_stack)
+            memcpy(nb, c->asan_stack, c->n_asan_stack * sizeof *c->asan_stack);
+        c->asan_stack = nb; c->cap_asan_stack = ncap;
+    }
+    c->asan_stack[c->n_asan_stack].slot = slot;
+    c->asan_stack[c->n_asan_stack].objsz = objsz;
+    c->asan_stack[c->n_asan_stack].rz = rz;
+    c->n_asan_stack++;
+
+    const cm_type *i64 = cm_ty_int(c->module, 64);
+    const cm_value *base = cm_build_cast(c->b, CM_OP_PTRTOINT, slot, i64);
+    uint32_t off = (objsz + 7u) & ~7u;
+    const cm_value *rzaddr = cm_build_add(c->b, base,
+        cm_const_int_u64(c->module, i64, off), 0);
+    const cm_type *fnty = nullptr;
+    const cm_value *fn = asan_stack_fn(c, true, &fnty);
+    if (fn && fnty) {
+        const cm_value *args[2] = { rzaddr,
+            cm_const_int_u64(c->module, i64, rz) };
+        (void)cm_build_call(c->b, fnty, fn, args, 2, nullptr);
+    }
+}
+
+// Before a `ret`, unpoison every recorded stack slot's whole buffer so the
+// reused stack memory is clean for the next frame (no stale-poison false pos).
+static void asan_unpoison_stack_all(cm_lower_ctx *c) {
+    if (!(c->sanitize & CM_SAN_ADDRESS) || c->n_asan_stack == 0) return;
+    const cm_type *i64 = cm_ty_int(c->module, 64);
+    const cm_type *fnty = nullptr;
+    const cm_value *fn = asan_stack_fn(c, false, &fnty);
+    if (!fn || !fnty) return;
+    for (uint32_t i = 0; i < c->n_asan_stack; i++) {
+        const cm_value *base = cm_build_cast(c->b, CM_OP_PTRTOINT,
+                                             c->asan_stack[i].slot, i64);
+        uint32_t total = ((c->asan_stack[i].objsz + 7u) & ~7u) +
+                         c->asan_stack[i].rz;
+        const cm_value *args[2] = { base,
+            cm_const_int_u64(c->module, i64, total) };
+        (void)cm_build_call(c->b, fnty, fn, args, 2, nullptr);
+    }
 }
 
 // ===========================================================================
@@ -2499,6 +3114,7 @@ static const cm_value *lower_rvalue(cm_lower_ctx *c, cm_ast_node *e) {
             // caller (struct assignment) wants its ADDRESS, not a scalar load.
             if (oty->kind == CM_TY_ARRAY || oty->kind == CM_TY_STRUCT)
                 return addr;
+            asan_check_typed(c, addr, oty, false);
             const cm_value *v = cm_build_load(c->b, oty, addr, al,
                                               lower_access_volatile(c, e));
             // Bit-field: extract the field's bits from the loaded storage unit,
@@ -2525,6 +3141,7 @@ static const cm_value *lower_rvalue(cm_lower_ctx *c, cm_ast_node *e) {
             // Aggregate element (array of structs / multidim): yield its address.
             if (oty->kind == CM_TY_ARRAY || oty->kind == CM_TY_STRUCT)
                 return addr;
+            asan_check_typed(c, addr, oty, false);
             return cm_build_load(c->b, oty, addr, al,
                                  lower_access_volatile(c, e));
         }
@@ -2609,6 +3226,7 @@ static const cm_value *lower_rvalue(cm_lower_ctx *c, cm_ast_node *e) {
                 }
                 const cm_value *val = lower_rvalue(c, rhs);
                 if (!val) return nullptr;
+                asan_check_typed(c, addr, oty, true);
                 cm_build_store(c->b, val, addr, al, vf);
                 return val;   // the value of an assignment expression
             }
@@ -2621,6 +3239,7 @@ static const cm_value *lower_rvalue(cm_lower_ctx *c, cm_ast_node *e) {
                 lower_errf(c, e, "compound assignment");
                 return nullptr;
             }
+            asan_check_typed(c, addr, oty, true);
             const cm_value *cur = cm_build_load(c->b, oty, addr, al, vf);
             const cm_value *rv  = lower_rvalue(c, rhs);
             if (!cur || !rv) return nullptr;
@@ -3350,11 +3969,31 @@ static cm_status lower_var_decl(cm_lower_ctx *c, cm_ast_node *vd) {
         return lower_static_local(c, vd, fe, obj, al,
                                   (vd->u.decl.flags & CM_DECLF_EXTERN) != 0);
 
-    const cm_value *slot = alloca_in_entry(c, obj, al);
-    if (!slot) { lower_errf(c, vd, "alloca"); return CM_ERR_UNSUPPORTED; }
+    // ASan stack redzone: for array locals (the realistic stack-overflow target)
+    // allocate the object slot inside a larger byte buffer with a trailing
+    // redzone, poison [end,end+RZ) on entry, and unpoison the whole buffer at
+    // every return. The slot itself is the buffer's base (opaque pointer), so
+    // typed access through `obj` is unchanged; only the extra tail is poisoned.
+    bool asan_stack = (c->sanitize & CM_SAN_ADDRESS) && obj->kind == CM_TY_ARRAY;
+    const cm_value *slot;
+    uint32_t asan_objsz = 0;
+    if (asan_stack) {
+        asan_objsz = fe_size_of(c, fe);
+        const uint32_t RZ = 32u;
+        uint32_t total = ((asan_objsz + 7u) & ~7u) + RZ;
+        const cm_type *i8 = cm_ty_int(c->module, 8);
+        const cm_type *bufT = cm_ty_array(c->module, i8, total);
+        slot = alloca_in_entry(c, bufT, al < 8u ? 8u : al);
+        if (!slot) { lower_errf(c, vd, "alloca"); return CM_ERR_UNSUPPORTED; }
+    } else {
+        slot = alloca_in_entry(c, obj, al);
+        if (!slot) { lower_errf(c, vd, "alloca"); return CM_ERR_UNSUPPORTED; }
+    }
 
     binds_push(c, vd->u.decl.name, slot, obj, al);
     dbg_local_push(c, vd->u.decl.name, slot, false);
+
+    if (asan_stack) asan_poison_stack_slot(c, slot, asan_objsz, 32u);
 
     // Initializer: the var-decl's first kid is the initializer expression.
     // NOTE: sema (Area D) checks scalar initializers but does NOT type the value
@@ -3752,9 +4391,10 @@ static cm_status lower_switch(cm_lower_ctx *c, cm_ast_node *s) {
 
 static cm_status lower_return(cm_lower_ctx *c, cm_ast_node *s) {
     cm_ast_node *val = kid(s, 0);
-    if (!val) { cm_build_ret(c->b, nullptr); return CM_OK; }
+    if (!val) { asan_unpoison_stack_all(c); cm_build_ret(c->b, nullptr); return CM_OK; }
     const cm_value *v = lower_rvalue(c, val);
     if (!v) return CM_ERR_UNSUPPORTED;
+    asan_unpoison_stack_all(c);   // ASan: clean the frame's redzones before ret
     cm_build_ret(c->b, v);
     return CM_OK;
 }
@@ -4027,6 +4667,7 @@ static cm_status lower_function(cm_lower_ctx *c, cm_ast_node *fd) {
     c->break_target = nullptr; c->continue_target = nullptr;
     c->nlabels = 0;   // C labels are function-scoped; reset per function.
     c->n_addr_labels = 0;   // address-taken-label set is per-function.
+    c->n_asan_stack = 0;   // ASan stack-redzone records are per-function.
     scan_addr_labels(c, body);   // enumerate all &&label before lowering.
     uint32_t mark = c->nbinds;
 
@@ -4048,6 +4689,16 @@ static cm_status lower_function(cm_lower_ctx *c, cm_ast_node *fd) {
         dbg_local_push(c, pn, slot, true);
     }
 
+    // ASan: register data globals at the top of main (no .init_array support, so
+    // main is the registration site). Builds the asan_global[] descriptor blob
+    // (each entry { u64 beg; u64 size; u64 size_rz; ptr name } with a reloc on
+    // `beg` to the global's symbol) and calls __asan_register_globals(arr, n).
+    if ((c->sanitize & CM_SAN_ADDRESS) && f->name &&
+        strcmp(f->name, "main") == 0) {
+        asan_emit_init(c);                  // map the shadow before anything else
+        if (c->n_asan_globals > 0) asan_emit_register_globals(c);
+    }
+
     if (body) CM_TRY(lower_compound(c, body));
 
     // Implicit return for a falling-off-the-end function (C: main returns 0; any
@@ -4055,6 +4706,7 @@ static cm_status lower_function(cm_lower_ctx *c, cm_ast_node *fd) {
     // the block to satisfy the verifier — emit a defined ret of zero/undef).
     if (!cur_terminated(c)) {
         const cm_type *rt = fnty->u.fn.ret;
+        asan_unpoison_stack_all(c);   // ASan: clean redzones before implicit ret
         if (rt->kind == CM_TY_VOID) {
             cm_build_ret(c->b, nullptr);
         } else if (rt->kind == CM_TY_INT) {
@@ -4515,6 +5167,29 @@ static void lower_global_var(cm_lower_ctx *c, cm_ast_node *vd) {
             }
         }
     }
+
+    // ASan: give every defined data global a trailing redzone and register it so
+    // the runtime poisons [end, end+redzone). Skip section-attributed globals
+    // (custom layout) and the tiny scalar locals are covered separately.
+    if ((c->sanitize & CM_SAN_ADDRESS) && !g->is_declaration && !g->section &&
+        obj->kind != CM_TY_FUNC) {
+        uint32_t lsz = fe_size_of(c, fe);
+        if (lsz > 0) {
+            g->redzone = 32u;
+            if (c->n_asan_globals == c->cap_asan_globals) {
+                uint32_t nc = c->cap_asan_globals ? c->cap_asan_globals * 2u : 8u;
+                void *nb = cm_arena_alloc(c->arena, nc * sizeof *c->asan_globals,
+                                          alignof(typeof(*c->asan_globals)));
+                if (c->asan_globals)
+                    memcpy(nb, c->asan_globals,
+                           c->n_asan_globals * sizeof *c->asan_globals);
+                c->asan_globals = nb; c->cap_asan_globals = nc;
+            }
+            c->asan_globals[c->n_asan_globals].name = g->name;
+            c->asan_globals[c->n_asan_globals].size = lsz;
+            c->n_asan_globals++;
+        }
+    }
 }
 
 // ===========================================================================
@@ -4547,8 +5222,39 @@ cm_status cm_lower_tu(cm_arena *arena, cm_type_ctx *types, cm_interner *in,
 
     cm_lower_ctx c = {
         .arena = arena, .types = types, .in = in, .target = target,
-        .diag = diag, .module = m,
+        .diag = diag, .module = m, .sanitize = o.sanitize,
     };
+
+    // -fsanitize-trap / -fno-sanitize-recover: emit a strong definition of the
+    // runtime's (weak) `int __ubsan_abort_on_error = 1;` so handlers abort on the
+    // first report. Recover mode (the default) leaves the weak zero in place.
+    if (o.sanitize & CM_SAN_TRAP) {
+        const cm_type *i32 = cm_ty_int(m, 32);
+        cm_global *g = cm_global_create(m, "__ubsan_abort_on_error", i32,
+                                        CM_LINK_EXTERNAL, false);
+        if (g) {
+            uint8_t *bb = cm_arena_alloc(arena, 4, 4);
+            bb[0] = 1; bb[1] = 0; bb[2] = 0; bb[3] = 0;
+            g->init_bytes = bb; g->init_len = 4; g->align = 4u;
+            g->is_declaration = false;
+        }
+    }
+
+    // -fsanitize=address: emit a strong `int __asan_active = 1;` overriding the
+    // runtime's WEAK 0, so the cmlibc malloc/free/realloc hooks switch on the
+    // redzoned+quarantined allocator and the shadow gets mapped. A non-ASan
+    // program leaves the weak zero in place => hooks are passthroughs.
+    if (o.sanitize & CM_SAN_ADDRESS) {
+        const cm_type *i32 = cm_ty_int(m, 32);
+        cm_global *g = cm_global_create(m, "__asan_active", i32,
+                                        CM_LINK_EXTERNAL, false);
+        if (g) {
+            uint8_t *bb = cm_arena_alloc(arena, 4, 4);
+            bb[0] = 1; bb[1] = 0; bb[2] = 0; bb[3] = 0;
+            g->init_bytes = bb; g->init_len = 4; g->align = 4u;
+            g->is_declaration = false;
+        }
+    }
 
     if (tu->kind != CM_AST_TU) {
         lower_errf(&c, tu, "translation unit (root)");

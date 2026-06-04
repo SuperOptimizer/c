@@ -453,6 +453,11 @@ struct cm_global {
     const uint8_t  *init_bytes;     // nullable raw initializer bytes (string lit data)
     uint64_t        init_len;       // length of init_bytes (when non-null)
     bool           is_declaration;  // true: external decl only (no storage here)
+    // ASan global redzone: extra trailing zero bytes reserved after the object's
+    // logical size (the symbol size stays the logical size). 0 in the default
+    // (non-ASan) path => emitted storage is byte-identical. The runtime poisons
+    // [beg+size, beg+size+redzone) so a global-buffer-overflow is caught.
+    uint32_t        redzone;
     // Data relocations for an aggregate `init_bytes` blob: at byte `offset` the
     // (pointer-sized) slot holds the address of global `target_name` + `addend`.
     // Used for pointer-to-string-literal members of a static aggregate.

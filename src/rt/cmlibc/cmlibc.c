@@ -36,3 +36,5 @@
 #include "wchar.c"
 #include "complex.c"
 #include "startup.c"
+#include "ubsan.c"
+#include "asan.c"

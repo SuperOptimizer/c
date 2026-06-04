@@ -85,6 +85,9 @@ typedef struct cm_compile_opts {
     // optimize at link time. Implies CMO output (objfmt is forced to CMO when
     // set). Opt-in; the default (non-LTO) path is unaffected.
     bool                lto;
+    // -fsanitize=undefined check bits (CM_SAN_* in cm_lower.h). Opt-in; 0 means
+    // no instrumentation (the default path is byte-identical to pre-sanitizer).
+    uint32_t            sanitize;
     const cm_srcmgr    *srcmgr;
     const char         *debug_main_file;  // primary source path (DW_AT_name)
     const char         *debug_comp_dir;   // DW_AT_comp_dir
@@ -115,6 +118,11 @@ typedef struct cm_compile_opts {
 // default set for `lvl` (docs/06 §5.4). Returns the resolved cm_ub_set.bits.
 // Unknown keys are ignored (the driver reports/accepts them; this is the GCC-
 // compatible permissive behavior for -f flags it does not model).
+// Trap-mode bit within cm_compile_opts.sanitize (mirrors CM_SAN_TRAP in
+// cm_lower.h). Set when -fsanitize-trap / -fno-sanitize-recover is in effect:
+// the runtime aborts on the first report instead of recovering.
+#define CM_SAN_TRAP_FLAG (1u << 30)
+
 typedef struct cm_compile_ub_override {
     const char *key;   // CLI key WITHOUT the -f / -fno- prefix
     bool        on;    // -fKEY => true ; -fno-KEY => false
@@ -123,5 +131,18 @@ typedef struct cm_compile_ub_override {
 [[nodiscard]] uint32_t cm_compile_resolve_ub(cm_compile_optlevel lvl,
                                              const cm_compile_ub_override *ov,
                                              size_t n);
+
+// ---------------------------------------------------------------------------
+// -fsanitize= parsing (exposed across the seam so the driver — which cannot pull
+// in cm_lower.h — can map a comma-separated check list to the CM_SAN_* bit mask
+// that cm_compile_opts.sanitize expects). Recognizes "undefined" (the full set),
+// the per-check spellings ("signed-integer-overflow", "shift", "null",
+// "alignment", "bounds", "unreachable", "bool", "vla-bound", "integer-divide-by-
+// zero" / "divide"), and "all". `on` selects -fsanitize= (add) vs -fno-sanitize=
+// (remove). Returns the resolved mask after applying the list to `cur`; unknown
+// names leave `cur` unchanged (GCC-permissive). Comma- and the leading list may
+// be passed whole (e.g. "undefined,bounds").
+[[nodiscard]] uint32_t cm_compile_sanitize_apply(uint32_t cur,
+                                                 const char *list, bool on);
 
 #endif // CM_CODEGEN_CM_COMPILE_H

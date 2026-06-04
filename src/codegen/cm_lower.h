@@ -47,12 +47,35 @@
 
 #include "cm_ir.h"
 
+// -fsanitize=undefined check bits. Each names a class of UB whose check the
+// lowerer inserts (a cheap hot-path compare + a cold-path __ubsan_handle_* call).
+// OPT-IN: a zero mask reproduces the exact pre-sanitizer lowering, so the
+// default (non-sanitized) path — and self-host byte-identity — is unchanged.
+enum {
+    CM_SAN_SIGNED_OVERFLOW = 1u << 0,  // add/sub/mul/negate signed overflow
+    CM_SAN_DIVIDE          = 1u << 1,  // div/rem by zero + INT_MIN / -1
+    CM_SAN_SHIFT           = 1u << 2,  // shift count >= width or negative
+    CM_SAN_NULL            = 1u << 3,  // null pointer load/store
+    CM_SAN_ALIGNMENT       = 1u << 4,  // misaligned load/store
+    CM_SAN_BOUNDS          = 1u << 5,  // constant-bound array subscript OOB
+    CM_SAN_UNREACHABLE     = 1u << 6,  // __builtin_unreachable reached
+    CM_SAN_BOOL            = 1u << 7,  // _Bool load not in {0,1}
+    CM_SAN_VLA_BOUND       = 1u << 8,  // VLA bound <= 0
+    CM_SAN_ADDRESS         = 1u << 9,  // -fsanitize=address (shadow-memory ASan)
+    CM_SAN_TRAP            = 1u << 30, // abort on the first report (trap mode)
+    CM_SAN_UNDEFINED       = CM_SAN_SIGNED_OVERFLOW | CM_SAN_DIVIDE |
+                             CM_SAN_SHIFT | CM_SAN_NULL | CM_SAN_ALIGNMENT |
+                             CM_SAN_BOUNDS | CM_SAN_UNREACHABLE |
+                             CM_SAN_VLA_BOUND,
+};
+
 // Options for a lowering run. `triple`/`datalayout` are copied into the module
 // (nullable: sensible LP64 Linux defaults are derived from `target`).
 typedef struct cm_lower_opts {
     const char         *triple;       // nullable
     const char         *datalayout;   // nullable
     cm_ub_set           assumptions;  // module baseline (M4: {0} == -O0, no UB use)
+    uint32_t            sanitize;     // -fsanitize=undefined check bits (CM_SAN_*)
 } cm_lower_opts;
 
 [[nodiscard]] cm_lower_opts cm_lower_opts_default(void);
