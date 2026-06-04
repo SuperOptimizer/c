@@ -1010,6 +1010,15 @@ static cm_status complete_record(cm_sema *s, cm_type *rec, cm_range r) {
     uint32_t max_size = 0;     // union: largest member
     uint32_t rec_align = 1;
 
+    // Bit-field packing cursor (struct only; little-endian SysV/GCC model).
+    // `bit_used` = bits already consumed in the current allocation unit, which
+    // begins at byte `offset`; `unit_size` = the size (bytes) of that unit's
+    // declared type. A run of consecutive bit-fields that fit are packed into
+    // the same unit; a non-bit-field, a width-0 field, or a field that does not
+    // fit starts a fresh unit. For a union each bit-field sits at bit 0.
+    uint32_t bit_used = 0;
+    uint32_t unit_size = 0;
+
     // GNU __attribute__((packed)): no inter-member padding and a record alignment
     // of 1 (unless an explicit aligned(N) raises it). __attribute__((aligned(N)))
     // on the record raises its alignment to at least N.
@@ -1019,8 +1028,72 @@ static cm_status complete_record(cm_sema *s, cm_type *rec, cm_range r) {
     for (uint32_t i = 0; i < n; ++i) {
         cm_member *m = &members[i];
         m->offset = CM_SIZE_UNKNOWN;
+        m->bit_offset = 0;
+        m->bit_width = 0;
         bool m_packed = rec_packed || attr_list_has(s, m->attrs, "packed");
         uint32_t m_force_align = attr_list_aligned(s, m->attrs);
+
+        // ------------------------------------------------------------------
+        // Bit-field member (little-endian SysV/GCC packing).
+        // ------------------------------------------------------------------
+        if (m->bitwidth && m->bitwidth->kind != CM_AST_ERROR) {
+            cm_apint wv;
+            uint32_t bw = 0;
+            if (sema_eval_iconst(s, m->bitwidth, &wv) && cm_apint_fits_u64(wv))
+                bw = (uint32_t)cm_apint_to_u64(wv);
+            uint32_t usz = 0, ual = 1;
+            (void)type_size_align(s, m->type, &usz, &ual);
+            if (usz == 0) usz = 4;
+            uint32_t unit_bits = usz * 8u;
+            if (bw > unit_bits) bw = unit_bits;   // already diagnosed if invalid
+            // The declared type's alignment still constrains the record.
+            uint32_t mal = ual;
+            if (m_packed) mal = 1;
+            if (m_force_align > mal) mal = m_force_align;
+            if (mal > rec_align) rec_align = mal;
+
+            if (is_union) {
+                m->offset = 0;
+                m->bit_offset = 0;
+                m->bit_width = bw;
+                if (usz > max_size) max_size = usz;
+                continue;
+            }
+
+            if (bw == 0) {
+                // Zero-width bit-field: terminate the current unit; the next
+                // bit-field starts on a fresh (type-aligned, packed=>byte)
+                // boundary. Carries no storage, no name.
+                if (bit_used > 0) {
+                    offset += unit_size;
+                    bit_used = 0; unit_size = 0;
+                }
+                if (!m_packed) offset = align_up(offset, ual);
+                m->bit_width = 0;
+                continue;
+            }
+
+            // Continue the current unit if the field fits and the unit's type
+            // matches in size (GCC coalesces same-size adjacent units); else
+            // open a new unit at the next aligned offset.
+            bool fits = (unit_size == usz) && (bit_used + bw <= unit_bits);
+            if (!fits) {
+                if (bit_used > 0) offset += unit_size;   // close previous unit
+                offset = align_up(offset, m_packed ? 1u : ual);
+                bit_used = 0; unit_size = usz;
+            }
+            m->offset = offset;
+            m->bit_offset = bit_used;
+            m->bit_width = bw;
+            bit_used += bw;
+            continue;
+        }
+
+        // A non-bit-field member terminates any open bit-field unit.
+        if (!is_union && bit_used > 0) {
+            offset += unit_size;
+            bit_used = 0; unit_size = 0;
+        }
 
         // Flexible array member: trailing unsized array contributes 0 size but
         // its element alignment still constrains the record.
@@ -1055,6 +1128,9 @@ static cm_status complete_record(cm_sema *s, cm_type *rec, cm_range r) {
             offset += msz;
         }
     }
+
+    // Close a trailing open bit-field unit.
+    if (!is_union && bit_used > 0) offset += unit_size;
 
     if (rec_force_align > rec_align) rec_align = rec_force_align;
     uint32_t total = is_union ? max_size : offset;

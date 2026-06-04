@@ -38,7 +38,43 @@ struct cm_parser {
     uint32_t             error_cap;  // cascading cap before we go quiet
     cm_loc               last_error_loc;
     bool                 had_error;  // any error => TU returns CM_ERR_PARSE
+
+    // Recursion-depth guard (docs/04 §6.9): recursive-descent over pathological
+    // nesting (e.g. 10^6-deep `(*` declarators or `(((` expressions) would blow
+    // the C stack. We bound the nesting of the recursive grammar productions
+    // (declarators, expressions, statements, initializers, struct/union nesting)
+    // and, on overflow, emit ONE fatal diagnostic and sticky-stop: every guarded
+    // production then unwinds immediately without recursing further. The limit is
+    // far above any real program (incl. cm's own source + the kernel).
+    uint32_t             depth;        // current guarded-recursion depth
+    bool                 depth_fatal;  // sticky: overflow hit; unwind everything
 };
+
+// Recursion-nesting cap. ~10000 deep (>= 5000 nested expressions) covers any hand-written or generated real
+// program while staying well within an 8MB stack at our per-frame cost; the
+// torture inputs nest 10^4..10^6 deep and trip this cleanly instead of crashing.
+enum { CM_PARSE_MAX_DEPTH = 10000 };
+
+// Enter a guarded recursive production. Returns false if the depth limit is
+// exceeded (or a prior overflow is still unwinding): on the first overflow it
+// emits a single fatal "nesting too deep" diagnostic at `range` and latches
+// `depth_fatal`. A caller that gets false MUST NOT recurse and should return an
+// error/best-effort node so the stack unwinds. Pair every true return with
+// exactly one cm_p_leave().
+[[nodiscard]] bool cm_p_enter(cm_parser *p, cm_range range);
+
+// Leave a guarded recursive production (decrements depth). Call only after a
+// matching cm_p_enter returned true.
+void cm_p_leave(cm_parser *p);
+
+// True if a recursion-depth overflow has latched (parsing is unwinding to stop).
+[[nodiscard]] bool cm_p_fatal(const cm_parser *p);
+
+// Force a depth overflow at `range`: latch `depth_fatal` and emit the single
+// fatal "nesting too deep" diagnostic (idempotent). Used by iterative producers
+// (e.g. a `*****` pointer run) that don't recurse but would still build a type
+// too deep for the recursive sema/codegen walkers.
+void cm_p_depth_overflow(cm_parser *p, cm_range range);
 
 // ---------------------------------------------------------------------------
 // Token cursor (cm_parser.c). All lookahead/consumption goes through these so

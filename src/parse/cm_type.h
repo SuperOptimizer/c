@@ -101,9 +101,16 @@ typedef struct {
     bool           is_anonymous; // anonymous struct/union (C11 flatten target)
     // Byte offset of this member within its enclosing record (filled by sema's
     // record layout; CM_SIZE_UNKNOWN until laid out). For union members this is 0.
-    // Bit-fields currently land at their allocation-unit byte offset (the bit
-    // position within the unit is not yet modeled — see record layout notes).
+    // For a bit-field, `offset` is the byte offset of the storage unit and
+    // `bit_offset` is the field's least-significant-bit position within the
+    // little-endian storage unit starting at `offset`.
     uint32_t       offset;
+    // Bit-field placement (filled by record layout). `bit_width` > 0 marks a
+    // named bit-field; `bit_offset` is the field's LSB within the byte at
+    // `offset`. For a zero-width (unnamed) bit-field these stay 0 and the member
+    // is not accessible. `bit_width == 0` => ordinary (non-bit-field) member.
+    uint32_t       bit_offset;
+    uint32_t       bit_width;
 } cm_member;
 
 // ---------------------------------------------------------------------------

@@ -669,19 +669,24 @@ static cm_type *resolve_record(cm_sema *s, cm_type *rec) {
 // Find a member by name in a (possibly anonymous-flattened) record. Conservative
 // flat search of the directly-declared members. Resolves an incomplete tag
 // reference to its completed definition first.
-static cm_type *find_member(cm_sema *s, cm_type *rec, cm_strid name) {
+static cm_type *find_member_full(cm_sema *s, cm_type *rec, cm_strid name,
+                                 cm_member **out_mem);
+
+// Like find_member but also yields the cm_member* (for bit-field width / the
+// integer-promotion rule on a bit-field rvalue). Mirrors find_member's
+// anonymous-member transparency.
+static cm_type *find_member_full(cm_sema *s, cm_type *rec, cm_strid name,
+                                 cm_member **out_mem) {
     rec = resolve_record(s, rec);
     if (!rec || !is_record(rec)) return nullptr;
     for (uint32_t i = 0; i < rec->u.record.member_count; ++i) {
         cm_member *m = &rec->u.record.members[i];
-        if (m->name == name) return m->type;
+        if (m->name == name) { if (out_mem) *out_mem = m; return m->type; }
     }
-    // C11 §6.7.2.1: a member of an anonymous struct/union is considered a member
-    // of the containing record — look up transparently into anonymous members.
     for (uint32_t i = 0; i < rec->u.record.member_count; ++i) {
         cm_member *m = &rec->u.record.members[i];
         if (m->is_anonymous) {
-            cm_type *t = find_member(s, m->type, name);
+            cm_type *t = find_member_full(s, m->type, name, out_mem);
             if (t) return t;
         }
     }
@@ -1338,7 +1343,26 @@ static cm_status type_expr(cm_sema *s, cm_ast_node *expr, cm_ast_node **out) {
                 else if (bt) sema_err(s, expr->range,
                             CM_SV("'.' base operand is not a struct or union"));
             }
-            cm_type *mt = rec ? find_member(s, rec, expr->u.member.member) : nullptr;
+            cm_member *mem = nullptr;
+            cm_type *mt = rec ? find_member_full(s, rec, expr->u.member.member,
+                                                 &mem) : nullptr;
+            // C integer promotion for a bit-field rvalue (C23 6.3.1.1): a
+            // bit-field whose value range fits in `int` promotes to `int`
+            // (signed), else to `unsigned int` if it fits, else keeps its
+            // declared type. `int` is 32 bits here. This makes `unsigned u:7`
+            // read back as a SIGNED int — the classic bitfld-1/bf-sign-2 case.
+            if (mt && mem && mem->bit_width > 0) {
+                uint32_t intw = cm_target_size_of(cm_sema_target(s),
+                                                  CM_TYPE_INT) * 8u;
+                cm_type *dmt = desugar(s, mt);
+                bool dsigned = dmt && cm_type_is_integer(dmt) &&
+                               cm_type_int_is_signed(cm_sema_types(s),
+                                                     cm_sema_target(s), dmt);
+                if (mem->bit_width < intw ||
+                    (mem->bit_width == intw && dsigned))
+                    mt = type_int(s);   // fits in (signed) int
+                // width == intw && unsigned, or width > intw: keep declared type.
+            }
             if (rec && !mt) {
                 size_t nlen = 0;
                 const char *nm = cm_intern_str(cm_sema_interner(s),

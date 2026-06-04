@@ -540,10 +540,38 @@ static void lower_layout_record(cm_lower_ctx *c, cm_fe_type *d) {
 
     bool is_union = (d->kind == CM_TYPE_UNION);
     uint32_t offset = 0, max_size = 0, rec_align = 1;
+    uint32_t bit_used = 0, unit_size = 0;   // bit-field packing cursor
     uint32_t n = d->u.record.member_count;
     for (uint32_t i = 0; i < n; i++) {
         cm_member *mem = &d->u.record.members[i];
         cm_fe_type *md = cm_type_canonical(c->types, mem->type);
+
+        // Bit-field: mirror sema's little-endian packing so size/align (and the
+        // member offset/bit_offset already filled by sema) stay consistent.
+        if (mem->bit_width > 0 || (mem->bitwidth && !mem->name)) {
+            uint32_t usz = fe_size_of(c, mem->type);
+            uint32_t ual = fe_align_of(c, mem->type);
+            if (usz == 0) usz = 4; if (ual == 0) ual = 1;
+            uint32_t unit_bits = usz * 8u;
+            uint32_t bw = mem->bit_width;
+            if (ual > rec_align) rec_align = ual;
+            if (is_union) { if (usz > max_size) max_size = usz; continue; }
+            if (bw == 0) {
+                if (bit_used > 0) { offset += unit_size; bit_used = 0; unit_size = 0; }
+                offset = lower_align_up(offset, ual);
+                continue;
+            }
+            bool fits = (unit_size == usz) && (bit_used + bw <= unit_bits);
+            if (!fits) {
+                if (bit_used > 0) offset += unit_size;
+                offset = lower_align_up(offset, ual);
+                bit_used = 0; unit_size = usz;
+            }
+            bit_used += bw;
+            continue;
+        }
+        if (!is_union && bit_used > 0) { offset += unit_size; bit_used = 0; unit_size = 0; }
+
         // Flexible array member: contributes element alignment, zero size.
         bool is_flex = md && md->kind == CM_TYPE_ARRAY && !md->u.array.length;
         uint32_t msz, mal;
@@ -563,6 +591,7 @@ static void lower_layout_record(cm_lower_ctx *c, cm_fe_type *d) {
             offset += msz;
         }
     }
+    if (!is_union && bit_used > 0) offset += unit_size;
     uint32_t total = is_union ? max_size : offset;
     total = lower_align_up(total, rec_align);
     d->align = rec_align;
@@ -880,7 +909,8 @@ static const cm_type *expr_cmty(cm_lower_ctx *c, cm_ast_node *e) {
 // offsets come from the PHASE 1 record layout (cm_member.offset). Returns null
 // if not found (sema already validated existence, so this is defensive).
 static cm_fe_type *member_offset(cm_lower_ctx *c, cm_fe_type *rec,
-                                 cm_strid name, uint32_t *acc_off) {
+                                 cm_strid name, uint32_t *acc_off,
+                                 cm_member **out_mem) {
     rec = cm_type_canonical(c->types, rec);
     if (!rec || (rec->kind != CM_TYPE_STRUCT && rec->kind != CM_TYPE_UNION))
         return nullptr;
@@ -888,6 +918,7 @@ static cm_fe_type *member_offset(cm_lower_ctx *c, cm_fe_type *rec,
         cm_member *m = &rec->u.record.members[i];
         if (m->name == name) {
             if (m->offset != CM_SIZE_UNKNOWN) *acc_off += m->offset;
+            if (out_mem) *out_mem = m;
             return m->type;
         }
     }
@@ -898,7 +929,7 @@ static cm_fe_type *member_offset(cm_lower_ctx *c, cm_fe_type *rec,
             uint32_t inner = (m->offset != CM_SIZE_UNKNOWN) ? m->offset : 0u;
             uint32_t save = *acc_off;
             *acc_off += inner;
-            cm_fe_type *t = member_offset(c, m->type, name, acc_off);
+            cm_fe_type *t = member_offset(c, m->type, name, acc_off, out_mem);
             if (t) return t;
             *acc_off = save;
         }
@@ -931,6 +962,50 @@ static void emit_mem_copy(cm_lower_ctx *c, const cm_value *dst,
     }
 }
 
+// ---------------------------------------------------------------------------
+// Bit-field extraction / insertion (little-endian SysV/GCC layout).
+// `unit` is the storage value loaded from the field's allocation unit (an
+// integer of the member's declared width). `bit_off`/`bit_w` locate the field's
+// bits; `is_signed` selects sign- vs zero-extension. We extract by shifting the
+// field's MSB to the unit's MSB, then a single (arithmetic|logical) shift right
+// back down — this both isolates and extends in two shifts.
+// ---------------------------------------------------------------------------
+static const cm_value *bitfield_extract(cm_lower_ctx *c, const cm_value *unit,
+                                        uint32_t bit_off, uint32_t bit_w,
+                                        bool is_signed) {
+    const cm_type *ut = cm_value_type(unit);
+    uint32_t uw = (ut && ut->kind == CM_TY_INT) ? ut->u.i.bits : 0u;
+    if (uw == 0 || bit_w == 0 || bit_w >= uw) return unit;
+    uint32_t left = uw - (bit_off + bit_w);     // bits above the field
+    uint32_t right = left + bit_off;            // total to shift back down
+    const cm_value *shl_amt = cm_const_int_u64(c->module, ut, left);
+    const cm_value *shr_amt = cm_const_int_u64(c->module, ut, right);
+    const cm_value *hi = cm_build_shl(c->b, unit, shl_amt, 0);
+    if (!hi) return nullptr;
+    return is_signed ? cm_build_ashr(c->b, hi, shr_amt, 0)
+                     : cm_build_lshr(c->b, hi, shr_amt, 0);
+}
+
+// Insert the low `bit_w` bits of `val` into `unit` at `bit_off`, returning the
+// new unit value: (unit & ~(mask<<off)) | ((val & mask) << off).
+static const cm_value *bitfield_insert(cm_lower_ctx *c, const cm_value *unit,
+                                       const cm_value *val, uint32_t bit_off,
+                                       uint32_t bit_w) {
+    const cm_type *ut = cm_value_type(unit);
+    uint32_t uw = (ut && ut->kind == CM_TY_INT) ? ut->u.i.bits : 0u;
+    if (uw == 0 || bit_w == 0) return unit;
+    uint64_t maskv = (bit_w >= 64) ? ~0ull : ((1ull << bit_w) - 1ull);
+    uint64_t mshift = (bit_off >= 64) ? 0ull : (maskv << bit_off);
+    const cm_value *clear = cm_const_int_u64(c->module, ut, ~mshift);
+    const cm_value *kept = cm_build_and(c->b, unit, clear);
+    const cm_value *fmask = cm_const_int_u64(c->module, ut, maskv);
+    const cm_value *vlow = cm_build_and(c->b, val, fmask);
+    const cm_value *off = cm_const_int_u64(c->module, ut, bit_off);
+    const cm_value *vshift = cm_build_shl(c->b, vlow, off, 0);
+    if (!kept || !vshift) return nullptr;
+    return cm_build_or(c->b, kept, vshift);
+}
+
 // Lower a member access `base.field` / `base->field` to the field's ADDRESS plus
 // its CMIR object type and alignment. Used by both lvalue and rvalue paths. The
 // record storage is an opaque i8[] blob (see map_type); the field address is
@@ -938,7 +1013,8 @@ static void emit_mem_copy(cm_lower_ctx *c, const cm_value *dst,
 // address we take; for `->` the base is a pointer rvalue.
 static const cm_value *lower_member_addr(cm_lower_ctx *c, cm_ast_node *e,
                                          const cm_type **out_obj_ty,
-                                         uint32_t *out_align) {
+                                         uint32_t *out_align,
+                                         cm_member **out_mem) {
     cm_ast_node *base = kid(e, 0);
     if (!base) { lower_errf(c, e, "member (no base)"); return nullptr; }
     bool arrow = e->u.member.arrow;
@@ -983,8 +1059,10 @@ static const cm_value *lower_member_addr(cm_lower_ctx *c, cm_ast_node *e,
     }
 
     uint32_t off = 0;
-    cm_fe_type *mt = member_offset(c, rec_fe, e->u.member.member, &off);
+    cm_member *mem = nullptr;
+    cm_fe_type *mt = member_offset(c, rec_fe, e->u.member.member, &off, &mem);
     if (!mt) { lower_errf(c, e, "member (not found)"); return nullptr; }
+    if (out_mem) *out_mem = mem;
 
     // Field address = gep i8, rec_addr, [off]. (off may be 0 for the first
     // member / a union member: GEP with a zero index is still well-formed.)
@@ -1448,6 +1526,33 @@ static const cm_value *lower_unary(cm_lower_ctx *c, cm_ast_node *e) {
             // floats), store the result back. The expression value is the OLD
             // contents for the postfix form and the NEW contents for prefix.
             const cm_type *oty; uint32_t al;
+            // Bit-field ++/--: read-modify-write the field within its storage
+            // unit, keeping packed neighbors intact.
+            if (sub->kind == CM_AST_MEMBER) {
+                cm_member *im = nullptr;
+                const cm_value *ia = lower_member_addr(c, sub, &oty, &al, &im);
+                if (ia && im && im->bit_width > 0 && oty &&
+                    oty->kind == CM_TY_INT) {
+                    uint32_t ivf = lower_access_volatile(c, sub);
+                    bool isgn = fe_is_signed(c, im->type);
+                    const cm_value *unit = cm_build_load(c->b, oty, ia, al, ivf);
+                    if (!unit) return nullptr;
+                    const cm_value *old = bitfield_extract(
+                        c, unit, im->bit_offset, im->bit_width, isgn);
+                    const cm_value *step = cm_const_int_u64(c->module, oty, 1u);
+                    const cm_value *nv = (op == CM_TOK_MINUSMINUS)
+                        ? cm_build_sub(c->b, old, step, 0)
+                        : cm_build_add(c->b, old, step, 0);
+                    if (!old || !nv) return nullptr;
+                    const cm_value *nu = bitfield_insert(
+                        c, unit, nv, im->bit_offset, im->bit_width);
+                    if (!nu) return nullptr;
+                    cm_build_store(c->b, nu, ia, al, ivf);
+                    const cm_value *newf = bitfield_extract(
+                        c, nu, im->bit_offset, im->bit_width, isgn);
+                    return e->u.unary.is_postfix ? old : newf;
+                }
+            }
             const cm_value *addr = lower_lvalue(c, sub, &oty, &al);
             if (!addr || !oty) return nullptr;
             uint32_t vf = lower_access_volatile(c, sub);
@@ -2097,7 +2202,7 @@ static const cm_value *lower_lvalue(cm_lower_ctx *c, cm_ast_node *e,
             lower_errf(c, e, "lvalue (unary)");
             return nullptr;
         case CM_AST_MEMBER:
-            return lower_member_addr(c, e, out_obj_ty, out_align);
+            return lower_member_addr(c, e, out_obj_ty, out_align, nullptr);
         case CM_AST_ARRAY_SUB: {
             // a[i] == *(a + i). sema decays an array base to a pointer rvalue, so
             // lower_rvalue(base) yields the element-base pointer (for an array
@@ -2386,16 +2491,32 @@ static const cm_value *lower_rvalue(cm_lower_ctx *c, cm_ast_node *e) {
             return lower_conv(c, e, v, sub->type, e->type);
         }
         case CM_AST_MEMBER: {
-            const cm_type *oty; uint32_t al;
-            const cm_value *addr = lower_member_addr(c, e, &oty, &al);
+            const cm_type *oty; uint32_t al; cm_member *mem = nullptr;
+            const cm_value *addr = lower_member_addr(c, e, &oty, &al, &mem);
             if (!addr || !oty) return nullptr;
             // Aggregate-typed member as an rvalue: at -O0 within a single
             // function this only arises when the whole aggregate is copied; the
             // caller (struct assignment) wants its ADDRESS, not a scalar load.
             if (oty->kind == CM_TY_ARRAY || oty->kind == CM_TY_STRUCT)
                 return addr;
-            return cm_build_load(c->b, oty, addr, al,
-                                 lower_access_volatile(c, e));
+            const cm_value *v = cm_build_load(c->b, oty, addr, al,
+                                              lower_access_volatile(c, e));
+            // Bit-field: extract the field's bits from the loaded storage unit,
+            // sign- or zero-extending to the unit width, then narrow/widen to the
+            // expression's (integer-promoted) type — a bit-field of a wide type
+            // (e.g. `long long:12`) promotes to `int`, so the extracted i64 must
+            // be truncated to i32 to match the node type used by callers.
+            if (v && mem && mem->bit_width > 0) {
+                v = bitfield_extract(c, v, mem->bit_offset, mem->bit_width,
+                                     fe_is_signed(c, mem->type));
+                if (v && e->type) {
+                    const cm_type *et = map_type(c, e->type, e);
+                    if (et && et->kind == CM_TY_INT && cm_value_type(v) != et)
+                        v = lower_conv_cmir(c, e, v, et,
+                                            fe_is_signed(c, mem->type));
+                }
+            }
+            return v;
         }
         case CM_AST_ARRAY_SUB: {
             const cm_type *oty; uint32_t al;
@@ -2416,6 +2537,53 @@ static const cm_value *lower_rvalue(cm_lower_ctx *c, cm_ast_node *e) {
         case CM_AST_ASSIGN: {
             cm_ast_node *lhs = kid(e, 0), *rhs = kid(e, 1);
             const cm_type *oty; uint32_t al;
+            // Bit-field destination: load the storage unit, splice the new field
+            // value in (read-modify-write), store the unit back. Handles both `=`
+            // and compound `OP=` (which first reads the current field value).
+            cm_member *bfm = nullptr;
+            const cm_value *bfaddr = (lhs->kind == CM_AST_MEMBER)
+                ? lower_member_addr(c, lhs, &oty, &al, &bfm) : nullptr;
+            if (bfaddr && bfm && bfm->bit_width > 0 && oty &&
+                oty->kind == CM_TY_INT) {
+                uint32_t vfb = lower_access_volatile(c, lhs);
+                const cm_value *unit = cm_build_load(c->b, oty, bfaddr, al, vfb);
+                if (!unit) return nullptr;
+                bool sgn = fe_is_signed(c, bfm->type);
+                const cm_value *newfield;
+                if (e->u.binop.op == CM_TOK_EQ) {
+                    const cm_value *rv = lower_rvalue(c, rhs);
+                    if (!rv) return nullptr;
+                    if (cm_value_type(rv) != oty)
+                        rv = lower_conv_cmir(c, rhs, rv, oty,
+                                             expr_is_signed(c, rhs));
+                    if (!rv) return nullptr;
+                    newfield = rv;
+                } else {
+                    cm_tokkind bop;
+                    if (!compound_base_op(e->u.binop.op, &bop)) {
+                        lower_errf(c, e, "bit-field compound assignment");
+                        return nullptr;
+                    }
+                    const cm_value *cur = bitfield_extract(
+                        c, unit, bfm->bit_offset, bfm->bit_width, sgn);
+                    const cm_value *rv = lower_rvalue(c, rhs);
+                    if (!cur || !rv) return nullptr;
+                    if (cm_value_type(rv) != oty)
+                        rv = lower_conv_cmir(c, rhs, rv, oty,
+                                             expr_is_signed(c, rhs));
+                    if (!rv) return nullptr;
+                    newfield = apply_arith(c, e, bop, cur, rv, false, sgn);
+                    if (!newfield) return nullptr;
+                }
+                const cm_value *nu = bitfield_insert(
+                    c, unit, newfield, bfm->bit_offset, bfm->bit_width);
+                if (!nu) return nullptr;
+                cm_build_store(c->b, nu, bfaddr, al, vfb);
+                // Value of the assignment is the stored field, re-extracted so
+                // truncation/sign-extension matches a subsequent read.
+                return bitfield_extract(c, nu, bfm->bit_offset, bfm->bit_width,
+                                        sgn);
+            }
             const cm_value *addr = lower_lvalue(c, lhs, &oty, &al);
             if (!addr || !oty) return nullptr;
             // Volatile MMIO destination: every load/store this assignment emits
@@ -2868,9 +3036,41 @@ static cm_status lower_aggregate_init(cm_lower_ctx *c, const cm_value *base,
                 }
                 el = val;
             }
+            // Skip unnamed (padding) bit-fields: they consume no initializer.
+            while (pos < nm && d->u.record.members[pos].bit_width > 0 &&
+                   d->u.record.members[pos].name == CM_STRID_NONE)
+                pos++;
             if (pos >= nm) break;
             cm_member *m = &d->u.record.members[pos];
             uint32_t off = (m->offset != CM_SIZE_UNKNOWN) ? m->offset : 0u;
+            // Bit-field member: read-modify-write the field's bits into the
+            // already-zero-filled storage unit (so packed neighbors are kept).
+            if (m->bit_width > 0) {
+                const cm_type *uoty = map_type(c, m->type, init);
+                if (!uoty || uoty->kind != CM_TY_INT) return CM_ERR_UNSUPPORTED;
+                uint32_t mal = fe_align_of(c, m->type);
+                cm_ast_node *ve = el;
+                if (ve->kind == CM_AST_INIT_LIST && ve->kid_count == 1)
+                    ve = ve->kids[0];
+                const cm_value *rv = lower_rvalue(c, ve);
+                if (!rv) return CM_ERR_UNSUPPORTED;
+                if (cm_value_type(rv) != uoty)
+                    rv = lower_conv_cmir(c, ve, rv, uoty, expr_is_signed(c, ve));
+                if (!rv) return CM_ERR_UNSUPPORTED;
+                const cm_type *i8 = cm_ty_int(c->module, 8);
+                const cm_type *i64idx = cm_ty_int(c->module, 64);
+                const cm_value *idx = cm_const_int_u64(c->module, i64idx, off);
+                const cm_value *p = cm_build_gep(c->b, i8, base, &idx, 1, 0);
+                if (!p) return CM_ERR_UNSUPPORTED;
+                const cm_value *unit = cm_build_load(c->b, uoty, p, mal, 0);
+                const cm_value *nu = bitfield_insert(c, unit, rv, m->bit_offset,
+                                                     m->bit_width);
+                if (!unit || !nu) return CM_ERR_UNSUPPORTED;
+                cm_build_store(c->b, nu, p, mal, 0);
+                pos++;
+                if (d->kind == CM_TYPE_UNION) break;
+                continue;
+            }
             const cm_type *moty = map_type(c, m->type, init);
             if (!moty) return CM_ERR_UNSUPPORTED;
             uint32_t mal = fe_align_of(c, m->type);
@@ -4186,9 +4386,33 @@ static bool serialize_global_init(cm_lower_ctx *c, cm_ast_node *init,
             pos = found;
             el = el->kids[el->kid_count - 1];
         }
+        // Skip unnamed (padding) bit-fields: they consume no initializer.
+        while (pos < d->u.record.member_count &&
+               d->u.record.members[pos].bit_width > 0 &&
+               d->u.record.members[pos].name == CM_STRID_NONE)
+            pos++;
         if (pos >= d->u.record.member_count) break;
         cm_member *m = &d->u.record.members[pos];
         uint32_t moff = (m->offset != CM_SIZE_UNKNOWN) ? m->offset : 0u;
+        // Bit-field member: fold the value to an integer constant and OR its low
+        // bit_width bits into the storage unit at the right bit position. The
+        // unit bytes are already zeroed; ORing packs neighbors correctly.
+        if (m->bit_width > 0) {
+            cm_ast_node *ve = el;
+            if (ve->kind == CM_AST_INIT_LIST && ve->kid_count == 1)
+                ve = ve->kids[0];
+            int64_t fv;
+            if (!lower_eval_iconst(c, ve, &fv)) return false;
+            uint64_t maskv = (m->bit_width >= 64) ? ~0ull
+                                : ((1ull << m->bit_width) - 1ull);
+            uint64_t field = ((uint64_t)fv & maskv) << m->bit_offset;
+            uint32_t usz = fe_size_of(c, m->type); if (usz == 0) usz = 4;
+            for (uint32_t b = 0; b < usz; b++)
+                buf[off + moff + b] |= (uint8_t)((field >> (8u * b)) & 0xffu);
+            pos++;
+            if (d->kind == CM_TYPE_UNION) break;
+            continue;
+        }
         if (!serialize_global_init(c, el, m->type, buf, off + moff, ra))
             return false;
         pos++;

@@ -461,7 +461,20 @@ static cm_ast_node *parse_sizeof_alignof(cm_parser *p, bool is_alignof) {
 // Unary (docs/04 §6.8): prefix ++/--, & * + - ~ !, sizeof, _Alignof, casts,
 // GNU &&label, __real__/__imag__, __extension__.
 // ---------------------------------------------------------------------------
+static cm_ast_node *parse_unary_inner(cm_parser *p);
+
+// Recursion-depth guard wrapper: `*****x`, `----x`, casts and __extension__ all
+// re-enter parse_unary, so bound the chain here (docs/04 §6.9).
 static cm_ast_node *parse_unary(cm_parser *p) {
+    if (!cm_p_enter(p, cm_p_cur(p).range)) {
+        return cm_ast_error(p->ast, cm_p_cur(p).range);
+    }
+    cm_ast_node *n = parse_unary_inner(p);
+    cm_p_leave(p);
+    return n;
+}
+
+static cm_ast_node *parse_unary_inner(cm_parser *p) {
     cm_token t = cm_p_cur(p);
     switch (t.kind) {
         case CM_TOK_PLUSPLUS:
@@ -572,9 +585,16 @@ static cm_ast_node *parse_unary(cm_parser *p) {
 // at least `min_bp`. Handles binary, the conditional, and assignment.
 // ---------------------------------------------------------------------------
 cm_ast_node *cm_parse_expr_bp(cm_parser *p, int min_bp) {
+    // Recursion-depth guard: every nested sub-expression (parens, binary, cond,
+    // assignment, casts) re-enters here, so this is the chokepoint that bounds
+    // pathological `(((...` / deeply nested expression nesting (docs/04 §6.9).
+    if (!cm_p_enter(p, cm_p_cur(p).range)) {
+        return cm_ast_error(p->ast, cm_p_cur(p).range);
+    }
     cm_ast_node *lhs = parse_unary(p);
 
     for (;;) {
+        if (cm_p_fatal(p)) break;
         cm_token op = cm_p_cur(p);
         int lbp = infix_lbp(op.kind);
         if (lbp == BP_NONE || lbp < min_bp) break;
@@ -620,6 +640,7 @@ cm_ast_node *cm_parse_expr_bp(cm_parser *p, int min_bp) {
         n->u.binop.op = op.kind;
         lhs = n;
     }
+    cm_p_leave(p);
     return lhs;
 }
 

@@ -114,6 +114,20 @@ static cm_vreg vreg_of(isel_ctx *c, const cm_value *v) {
     return c->val2vreg[id];
 }
 
+// Resolve the frame slot of a CM_OP_ALLOCA pointer value. The pre-scan keys
+// val2slot by the alloca instruction's RESULT value id; a use of that alloca may
+// arrive through a distinct cm_value object with a different dense id (e.g. an
+// asm output address captured separately), so look up by the canonical result id
+// rather than the operand value's id. Returns -1 only if genuinely unscanned.
+static int32_t alloca_slot(isel_ctx *c, const cm_value *ptr) {
+    int32_t slot = (ptr->id < c->nvals) ? c->val2slot[ptr->id] : -1;
+    if (slot < 0 && ptr->u.inst && ptr->u.inst->result) {
+        uint32_t rid = ptr->u.inst->result->id;
+        if (rid < c->nvals) slot = c->val2slot[rid];
+    }
+    return slot;
+}
+
 // Materialize `v` into a fresh-or-existing vreg in block `b`, returning it.
 // Constants are loaded with mov/movabs; SSA values return their mapped vreg.
 static cm_vreg materialize(isel_ctx *c, cm_mir_block *b, const cm_value *v) {
@@ -189,7 +203,7 @@ static cm_vreg materialize(isel_ctx *c, cm_mir_block *b, const cm_value *v) {
             // this path.
             if (v->u.inst->op == CM_OP_ALLOCA) {
                 cm_vreg r = vreg_of(c, v);
-                int32_t slot = c->val2slot[v->id];
+                int32_t slot = alloca_slot(c, v);
                 cm_mir_inst *in = cm_mir_emit(c->mf, b, X86_LEA, 2);
                 in->operands[0] = cm_mop_vreg(r, true, false, 8);
                 cm_mop fm = { .kind = CM_MOP_FRAME, .is_use = true, .size = 8 };
@@ -242,7 +256,7 @@ static cm_x86_cc icmp_cc(cm_icmp_pred p) {
 // Build a memory operand from a pointer value (alloca slot or general ptr vreg).
 static cm_mop ptr_mem(isel_ctx *c, cm_mir_block *b, const cm_value *ptr, uint8_t sz) {
     if (ptr->kind == CM_VAL_INST && ptr->u.inst->op == CM_OP_ALLOCA) {
-        int32_t slot = c->val2slot[ptr->id];
+        int32_t slot = alloca_slot(c, ptr);
         cm_mem mem = { .base = CM_VREG_NONE, .index = CM_VREG_NONE,
                        .disp = 0, .scale = 1 };
         cm_mop m = { .kind = CM_MOP_MEM, .is_use = true, .size = sz, .u.mem = mem };
@@ -332,7 +346,7 @@ static void block_copy(isel_ctx *c, cm_mir_block *b, cm_vreg dst, int32_t doff,
 static cm_vreg addr_of(isel_ctx *c, cm_mir_block *b, const cm_value *ptr) {
     if (ptr->kind == CM_VAL_INST && ptr->u.inst->op == CM_OP_ALLOCA) {
         cm_vreg r = cm_mir_new_vreg(c->mf, CLS_GR);
-        int32_t slot = c->val2slot[ptr->id];
+        int32_t slot = alloca_slot(c, ptr);
         cm_mir_inst *in = cm_mir_emit(c->mf, b, X86_LEA, 2);
         in->operands[0] = cm_mop_vreg(r, true, false, 8);
         cm_mop fm = { .kind = CM_MOP_FRAME, .is_use = true, .size = 8 };

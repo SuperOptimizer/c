@@ -26,15 +26,31 @@ uint32_t cm_optcfg_succs(const cm_block *b, cm_block **out, uint32_t cap) {
         default:   // ret / unreachable / non-terminator (defensive)
             break;
     }
+    // GNU `asm goto`: label targets are extra successors not on the terminator
+    // (the asm sits mid-block). Include them so CFG transforms keep those edges
+    // and never prune a label-only-reachable block out from under the asm.
+    for (const cm_inst *in = b->first; in; in = in->next) {
+        if (cm_inst_op(in) != CM_OP_INLINE_ASM || !in->x.asm_) continue;
+        const cm_ir_asm *a = in->x.asm_;
+        for (uint32_t li = 0; li < a->nlabels; li++)
+            if (a->labels[li] && n < cap) out[n++] = a->labels[li];
+    }
     return n;
 }
 
 uint32_t cm_optcfg_max_succs(const cm_func *f) {
     uint32_t m = 2;   // br/condbr upper bound
     for (uint32_t i = 0; i < f->nblocks; i++) {
-        const cm_inst *t = cm_block_terminator(f->blocks[i]);
+        const cm_block *b = f->blocks[i];
+        const cm_inst *t = cm_block_terminator(b);
         if (t && cm_inst_op(t) == CM_OP_SWITCH && t->x.sw.ncases + 1u > m)
             m = t->x.sw.ncases + 1u;
+        // asm-goto label edges add to a block's successor count.
+        uint32_t extra = 0;
+        for (const cm_inst *in = b->first; in; in = in->next)
+            if (cm_inst_op(in) == CM_OP_INLINE_ASM && in->x.asm_)
+                extra += in->x.asm_->nlabels;
+        if (extra + 2u > m) m = extra + 2u;
     }
     return m;
 }

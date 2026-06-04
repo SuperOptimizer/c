@@ -29,3 +29,4 @@ atomics 42
 volatile_mmio 42
 gnu_bitbuiltins 42
 gnu_builtins2 42
+bitfield 42

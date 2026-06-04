@@ -507,10 +507,16 @@ static cm_type *parse_struct_or_union(cm_parser *p, cm_type_kind su_kind) {
     cm_type *t = cm_type_record(P_TYPES(p), su_kind, tag);
 
     if (cm_p_at(p, CM_TOK_LBRACE)) {
+        // Recursion-depth guard: nested `struct { struct { ... } }` member bodies
+        // recurse here; bound the nesting so 10^6-deep inputs fail cleanly. On
+        // overflow we still consume the brace body best-effort (the member loop is
+        // itself guarded by forward-progress) but do not descend further.
+        bool entered = cm_p_enter(p, cm_p_cur(p).range);
         (void)cm_p_advance(p);
         cm_vec members;
         cm_vec_init(&members, sizeof(cm_member), p->arena);
-        parse_struct_decl_list(p, &members);
+        if (entered) parse_struct_decl_list(p, &members);
+        else cm_p_recover_to_sync(p);
         cm_token rb;
         (void)cm_p_expect(p, CM_TOK_RBRACE, &rb);
 
@@ -535,6 +541,7 @@ static cm_type *parse_struct_or_union(cm_parser *p, cm_type_kind su_kind) {
             cm_ast_set_kids(p->ast, attrs, (cm_ast_node *const *)all.data,
                             (uint32_t)all.len);
         }
+        if (entered) cm_p_leave(p);
     }
     // Record the attribute list on the type so sema's layout can honor
     // packed/aligned (docs/04 §6.6, §7.5).
@@ -546,6 +553,7 @@ static cm_type *parse_struct_or_union(cm_parser *p, cm_type_kind su_kind) {
 // (or an anonymous struct/union, or a static_assert member).
 static void parse_struct_decl_list(cm_parser *p, cm_vec *members) {
     while (!cm_p_at(p, CM_TOK_RBRACE) && !cm_p_at(p, CM_TOK_EOF)) {
+        if (cm_p_fatal(p)) break;   // latched nesting overflow: unwind, do not loop
         // member static_assert (C11): consumed but not added as a field.
         if (cm_p_at(p, CM_TOK_KW_STATIC_ASSERT) ||
             cm_p_at(p, CM_TOK_KW_STATIC_ASSERT_)) {
@@ -869,10 +877,26 @@ static cm_status parse_declarator_ops(cm_parser *p, bool allow_abstract,
     cm_range start = cur_range(p);
     if (out_attrs != nullptr) *out_attrs = nullptr;
 
+    // Recursion-depth guard: `(*(*(*...` parenthesized declarators recurse here;
+    // bound the nesting so 10^6-deep inputs fail cleanly (docs/04 §6.9).
+    if (!cm_p_enter(p, start)) {
+        if (out_name != nullptr)       *out_name = CM_STRID_NONE;
+        if (out_name_range != nullptr) *out_name_range = start;
+        return CM_ERR_PARSE;
+    }
+
     // --- prefix pointers (collected; applied LAST at this level) ---
+    // The `*` run is iterative (no C-stack recursion), but a 10^4+-deep pointer
+    // type would later overflow the recursive type walkers in sema/codegen. Bound
+    // it with the same nesting cap so absurd `int **...** x;` fails cleanly here.
     cm_vec ptr_quals;
     cm_vec_init(&ptr_quals, sizeof(uint8_t), p->arena);
     while (cm_p_at(p, CM_TOK_STAR)) {
+        if (ptr_quals.len >= CM_PARSE_MAX_DEPTH) {
+            cm_p_depth_overflow(p, cur_range(p));   // latch + one fatal diagnostic
+            cm_p_leave(p);   // balance the guard entry from this function
+            return CM_ERR_PARSE;
+        }
         (void)cm_p_advance(p);
         uint8_t q = parse_pointer_quals(p);
         CM_VEC_PUSH(&ptr_quals, uint8_t, q);
@@ -908,6 +932,7 @@ static cm_status parse_declarator_ops(cm_parser *p, bool allow_abstract,
             if (st != CM_OK) {
                 if (out_name != nullptr) *out_name = CM_STRID_NONE;
                 if (out_name_range != nullptr) *out_name_range = start;
+                cm_p_leave(p);
                 return CM_ERR_PARSE;
             }
             name = inner_name;
@@ -921,6 +946,7 @@ static cm_status parse_declarator_ops(cm_parser *p, bool allow_abstract,
         cm_p_error(p, cur_range(p), "expected a declarator name");
         if (out_name != nullptr) *out_name = CM_STRID_NONE;
         if (out_name_range != nullptr) *out_name_range = start;
+        cm_p_leave(p);
         return CM_ERR_PARSE;
     }
 
@@ -949,6 +975,7 @@ static cm_status parse_declarator_ops(cm_parser *p, bool allow_abstract,
 
     if (out_name != nullptr)       *out_name = name;
     if (out_name_range != nullptr) *out_name_range = name_range;
+    cm_p_leave(p);
     return CM_OK;
 }
 

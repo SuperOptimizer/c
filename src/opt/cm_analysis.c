@@ -58,6 +58,18 @@ static void for_each_succ(const cm_block *b, succ_visitor visit, void *ctx) {
         for (uint32_t c = 0; c < t->x.sw.ncases; c++)
             visit(t->x.sw.cases[c].dest->id, ctx);
     }
+    // GNU `asm goto`: an INLINE_ASM with label operands branches to each label
+    // block. These edges are NOT on the block terminator (the asm sits mid-block
+    // ahead of the fall-through br), so without this the label-only-reachable
+    // blocks look unreachable and a CFG-simplifying pass would prune them — later
+    // leaving the asm's label list dangling (a backend crash). Mirror the codegen
+    // CFG (cm_lower.c): treat every asm-goto label target as a successor.
+    for (const cm_inst *in = b->first; in; in = in->next) {
+        if (cm_inst_op(in) != CM_OP_INLINE_ASM || !in->x.asm_) continue;
+        const cm_ir_asm *a = in->x.asm_;
+        for (uint32_t li = 0; li < a->nlabels; li++)
+            if (a->labels[li]) visit(a->labels[li]->id, ctx);
+    }
 }
 
 // ===========================================================================
@@ -118,12 +130,16 @@ static void compute_rpo(rpo_ctx *r, cm_arena *a) {
         dfs_frame *fr = &stack[sp - 1];
         uint32_t bid = fr->bid;
         if (!succ_done[bid]) {
-            for_each_succ(r->by_id[bid], succ_collect, &succ[bid]);
+            if (r->by_id[bid]) for_each_succ(r->by_id[bid], succ_collect, &succ[bid]);
             succ_done[bid] = true;
         }
         if (fr->succ_i < succ[bid].n) {
             uint32_t s = succ[bid].ids[fr->succ_i++];
-            if (r->state[s] == 0) {
+            // A successor id must be a live block (in-range and mapped). An
+            // asm-goto label edge can name a block id outside the current
+            // id-space or one already removed; skip such stale edges rather than
+            // index out of bounds.
+            if (s < dim && r->by_id[s] && r->state[s] == 0) {
                 r->state[s] = 1;
                 stack[sp++] = (dfs_frame){ .bid = s, .succ_i = 0 };
             }
@@ -224,7 +240,10 @@ cm_analysis_result *cm_compute_domtree(cm_pass_ctx *ctx, const cm_func *f) {
         cm_block *b = f->blocks[i];
         succ_buf sb = { .a = a };
         for_each_succ(b, succ_collect, &sb);
-        for (uint32_t s = 0; s < sb.n; s++) npred[sb.ids[s]]++;
+        for (uint32_t s = 0; s < sb.n; s++) {
+            uint32_t t = sb.ids[s];
+            if (t <= maxid && by_id[t]) npred[t]++;   // skip stale asm-goto edges
+        }
     }
     uint32_t **preds = CM_ARENA_NEW_N(a, uint32_t *, maxid + 1);
     uint32_t *pfill = CM_ARENA_NEW_N(a, uint32_t, maxid + 1);
@@ -237,7 +256,7 @@ cm_analysis_result *cm_compute_domtree(cm_pass_ctx *ctx, const cm_func *f) {
         for_each_succ(b, succ_collect, &sb);
         for (uint32_t s = 0; s < sb.n; s++) {
             uint32_t t = sb.ids[s];
-            preds[t][pfill[t]++] = b->id;
+            if (t <= maxid && by_id[t]) preds[t][pfill[t]++] = b->id;
         }
     }
 
@@ -305,7 +324,10 @@ cm_analysis_result *cm_compute_loopinfo(cm_pass_ctx *ctx, const cm_func *f) {
     for (uint32_t i = 0; i < f->nblocks; i++) {
         succ_buf sb = { .a = a };
         for_each_succ(f->blocks[i], succ_collect, &sb);
-        for (uint32_t s = 0; s < sb.n; s++) npred[sb.ids[s]]++;
+        for (uint32_t s = 0; s < sb.n; s++) {
+            uint32_t t = sb.ids[s];
+            if (t < maxid && by_id[t]) npred[t]++;   // skip stale asm-goto edges
+        }
     }
     uint32_t **preds = CM_ARENA_NEW_N(a, uint32_t *, maxid);
     uint32_t *pfill = CM_ARENA_NEW_N(a, uint32_t, maxid);
@@ -318,7 +340,7 @@ cm_analysis_result *cm_compute_loopinfo(cm_pass_ctx *ctx, const cm_func *f) {
         for_each_succ(b, succ_collect, &sb);
         for (uint32_t s = 0; s < sb.n; s++) {
             uint32_t t = sb.ids[s];
-            preds[t][pfill[t]++] = b->id;
+            if (t < maxid && by_id[t]) preds[t][pfill[t]++] = b->id;
         }
     }
 
@@ -333,7 +355,8 @@ cm_analysis_result *cm_compute_loopinfo(cm_pass_ctx *ctx, const cm_func *f) {
         for_each_succ(b, succ_collect, &sb);
         for (uint32_t s = 0; s < sb.n; s++) {
             uint32_t h = sb.ids[s];
-            if (cm_dom_dominates(dt, h, b->id)) is_header[h] = true;
+            if (h < maxid && by_id[h] && cm_dom_dominates(dt, h, b->id))
+                is_header[h] = true;
         }
     }
 

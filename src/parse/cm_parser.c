@@ -17,6 +17,7 @@ enum {
     CM_DIAG_PARSE_ERROR = 4500,   // generic recovery diagnostic
     CM_DIAG_PARSE_LIMIT,          // "too many errors" summary note
     CM_DIAG_PARSE_WARN,           // generic grouped parser warning
+    CM_DIAG_PARSE_NESTING,        // recursion-depth (nesting) fatal
 };
 enum { CM_PARSE_WGROUP_NONE = 0 };
 
@@ -174,6 +175,41 @@ void cm_p_warn_group(cm_parser *p, cm_range range, uint32_t group, const char *m
     (void)cm_diag_engine_emit(p->dg, &b);
 }
 
+// ---------------------------------------------------------------------------
+// Recursion-depth guard (cm_parser_internal.h): bound the nesting of the
+// recursive grammar productions so pathological inputs (10^6-deep `(*` or `(((`)
+// fail with a clean fatal diagnostic instead of a C-stack overflow.
+// ---------------------------------------------------------------------------
+void cm_p_depth_overflow(cm_parser *p, cm_range range) {
+    if (p->depth_fatal) return;                 // already latched (idempotent)
+    p->depth_fatal = true;
+    p->had_error = true;
+    if (p->dg != nullptr) {
+        cm_diag_builder b = cm_diag_engine_begin(
+            p->dg, CM_SEV_FATAL, CM_DIAG_PARSE_NESTING, CM_PARSE_WGROUP_NONE,
+            false, range.begin,
+            CM_SV("expression/declarator nesting too deep"));
+        cm_diag_span_primary(&b, range, CM_SV(""));
+        (void)cm_diag_engine_emit(p->dg, &b);
+    }
+}
+
+bool cm_p_enter(cm_parser *p, cm_range range) {
+    if (p->depth_fatal) return false;           // already unwinding
+    if (p->depth >= CM_PARSE_MAX_DEPTH) {
+        cm_p_depth_overflow(p, range);          // latch + one fatal diagnostic
+        return false;
+    }
+    p->depth++;
+    return true;
+}
+
+void cm_p_leave(cm_parser *p) {
+    if (p->depth > 0) p->depth--;
+}
+
+bool cm_p_fatal(const cm_parser *p) { return p->depth_fatal; }
+
 bool cm_p_ident_is_typedef(cm_parser *p, cm_token tok) {
     if (tok.kind != CM_TOK_IDENT) return false;
     return cm_scope_is_typedef_name(p->scope, tok.ident);
@@ -190,6 +226,9 @@ cm_status cm_parse_translation_unit(cm_parser *p, cm_ast_node **out_tu) {
     cm_vec_init(&decls, sizeof(cm_ast_node *), p->arena);
 
     while (!cm_p_at(p, CM_TOK_EOF)) {
+        // A latched recursion-depth overflow is unrecoverable: stop parsing the TU
+        // rather than grind token-by-token through the (huge) remaining input.
+        if (p->depth_fatal) break;
         uint64_t before = p->consumed;
         cm_ast_node *d = cm_parse_declaration(p, /*is_external=*/true);
         if (d != nullptr) {

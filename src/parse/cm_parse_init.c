@@ -108,12 +108,15 @@ cm_ast_node *cm_parse_initializer(cm_parser *p) {
     }
 
     cm_token open = cm_p_cur(p);
+    // Recursion-depth guard: nested brace-initializers `{{{...}}}` recurse here.
+    // On overflow, skip the body best-effort instead of descending (docs/04 §6.9).
+    bool entered = cm_p_enter(p, open.range);
     (void)cm_p_advance(p);  // '{'
 
     cm_vec elems;
     cm_vec_init(&elems, sizeof(cm_ast_node *), p->arena);
 
-    while (!cm_p_at(p, CM_TOK_RBRACE) && !cm_p_at(p, CM_TOK_EOF)) {
+    while (entered && !cm_p_at(p, CM_TOK_RBRACE) && !cm_p_at(p, CM_TOK_EOF)) {
         uint64_t before = cm_p_consumed(p);
 
         cm_ast_node *e = parse_init_element(p);
@@ -129,6 +132,8 @@ cm_ast_node *cm_parse_initializer(cm_parser *p) {
             (void)cm_p_advance(p);
         }
     }
+
+    if (entered) cm_p_leave(p);
 
     cm_token close = cm_p_cur(p);
     if (!cm_p_expect(p, CM_TOK_RBRACE, nullptr)) cm_p_recover_to_sync(p);

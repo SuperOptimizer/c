@@ -51,6 +51,7 @@ typedef struct {
     int32_t  *val_objslot;  // [nvals] -g: ALLOCA result id -> object frame slot, -1
     uint32_t  nvals;
     cm_mir_block **blk_map; // [nblocks] CMIR block -> MIR block, by CMIR block id
+    uint32_t       max_bid; // highest CMIR block id (blk_map is sized max_bid+1)
     bool      failed;
 
     // AAPCS incoming-aggregate-param register assignment, computed once.
@@ -401,7 +402,13 @@ static void isel_a64_inline_asm(a64_ctx *c, cm_mir_block *b, const cm_inst *in) 
             (size_t)ia->nlabels*sizeof(const char*), alignof(const char*));
         ma->nlabels = ia->nlabels;
         for (uint32_t i = 0; i < ia->nlabels; i++) {
-            uint32_t bi = c->blk_map[ia->labels[i]->id]->index;
+            // Defensive: a label target block should always be mapped (the
+            // optimizer keeps asm-goto edges live), but never deref a null
+            // mapping — fall back to this block's index so we degrade to a
+            // self-edge instead of crashing the backend.
+            cm_mir_block *tgt = (ia->labels[i] && ia->labels[i]->id <= c->max_bid)
+                                    ? c->blk_map[ia->labels[i]->id] : nullptr;
+            uint32_t bi = tgt ? tgt->index : b->index;
             ma->labels[i] = bi;
             ma->labelnames[i] = ia->labelnames ? ia->labelnames[i] : nullptr;
             cm_mir_add_succ(c->mf, b, bi);
@@ -953,6 +960,7 @@ static void lower_inst(a64_ctx *c, cm_mir_block *b, cm_inst *ins) {
     uint32_t max_bid = 0;
     for (uint32_t i = 0; i < fn->nblocks; i++)
         if (fn->blocks[i]->id > max_bid) max_bid = fn->blocks[i]->id;
+    c.max_bid = max_bid;
     c.blk_map = CM_ARENA_NEW_N(a, cm_mir_block *, max_bid + 1);
     memset(c.blk_map, 0, (max_bid + 1) * sizeof(cm_mir_block *));
     for (uint32_t i = 0; i < fn->nblocks; i++) {

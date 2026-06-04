@@ -195,8 +195,15 @@ static cm_status enc_alu_rr(x86_enc *e, uint8_t op_rr, const cm_mir_inst *in,
     }
     if (src->kind == CM_MOP_PREG || src->kind == CM_MOP_VREG) {
         uint32_t rd = op_reg(e->f, dst), rs = op_reg(e->f, src);
-        rex(&e->buf, w, rs, 0, rd);
-        emit8(&e->buf, op_rr);
+        // Honor the operand width. The reg-reg ALU byte form is `op_rr - 1`
+        // (e.g. CMP 0x39 -> 0x38), word adds the 0x66 prefix. Emitting a narrow
+        // compare/and as 32-bit is a miscompile when only the low byte/word is
+        // meaningful (e.g. an 8-bit `(unsigned char)x != 0` test — pr20187-1).
+        uint8_t msz = dst->size ? dst->size : (w ? 8 : 4);
+        if (msz == 2) emit8(&e->buf, 0x66);
+        rex_byte(&e->buf, msz == 8, rs, 0, rd,
+                 msz == 1 && (byte_needs_rex(rs) || byte_needs_rex(rd)));
+        emit8(&e->buf, msz == 1 ? (uint8_t)(op_rr - 1) : op_rr);
         modrm(&e->buf, 3, rs, rd);
         return CM_OK;
     }
@@ -273,7 +280,11 @@ static cm_status enc_mov(x86_enc *e, const cm_mir_inst *in) {
         encode_mem_base(&e->buf, rd, base, src->u.mem.disp);
         return CM_OK;
     }
-    // reg <- reg
+    // reg <- reg. A reg-reg mov is emitted at 32/64-bit width even for a narrow
+    // logical value: copying the full register is harmless because every
+    // size-sensitive *reader* (an i8/i16 cmp, a narrow store) masks down to the
+    // meaningful low bits itself. (Emitting a true byte mov here regressed the
+    // self-hosted compiler, which relies on the wider copy — keep it wide.)
     uint32_t rd = op_reg(e->f, dst), rs = op_reg(e->f, src);
     rex(&e->buf, w, rs, 0, rd);
     emit8(&e->buf, 0x89);

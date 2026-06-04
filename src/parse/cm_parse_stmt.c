@@ -56,6 +56,7 @@ cm_ast_node *cm_parse_compound(cm_parser *p) {
     cm_vec_init(&items, sizeof(cm_ast_node *), p->arena);
 
     while (at_block_item(p)) {
+        if (cm_p_fatal(p)) break;   // latched nesting overflow: unwind, do not loop
         uint64_t before = cm_p_consumed(p);
 
         cm_ast_node *item;
@@ -451,7 +452,22 @@ static cm_ast_node *parse_label(cm_parser *p) {
 // ---------------------------------------------------------------------------
 // The dispatcher.
 // ---------------------------------------------------------------------------
+static cm_ast_node *parse_statement_inner(cm_parser *p);
+
+// Recursion-depth guard wrapper: nested labeled statements (`a: b: c: ...`),
+// nested if/while/for bodies, and compound blocks all re-enter the statement
+// parser, so bound the nesting here (docs/04 §6.9) — pathological inputs like
+// 10^6 nested case-labels fail cleanly instead of overflowing the C stack.
 cm_ast_node *cm_parse_statement(cm_parser *p) {
+    if (!cm_p_enter(p, cm_p_cur(p).range)) {
+        return cm_ast_error(p->ast, cm_p_cur(p).range);
+    }
+    cm_ast_node *n = parse_statement_inner(p);
+    cm_p_leave(p);
+    return n;
+}
+
+static cm_ast_node *parse_statement_inner(cm_parser *p) {
     // C23 statement attributes: [[...]] preceding a statement. Parse and attach
     // as a leading kid is out of scope for the seam payload; we parse-and-discard
     // into an ATTR_LIST kid by wrapping. For M2 we attach the attributes to the
