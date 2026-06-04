@@ -196,6 +196,7 @@ static bool is_null_pointer_constant(cm_sema *s, cm_ast_node *e) {
 // node passed in (when a decay/conversion wraps it).
 // ===========================================================================
 static cm_status type_expr(cm_sema *s, cm_ast_node *expr, cm_ast_node **out);
+static cm_status type_expr_body(cm_sema *s, cm_ast_node *expr, cm_ast_node **out);
 static bool sema_try_builtin(cm_sema *s, cm_ast_node *expr, cm_status *out);
 
 // Type a child in place: type kid[i], then store the (possibly wrapped) result
@@ -1095,6 +1096,34 @@ static cm_status type_expr(cm_sema *s, cm_ast_node *expr, cm_ast_node **out) {
     if (out) *out = expr;
     if (!expr) return CM_OK;
     if (expr->kind == CM_AST_ERROR) { expr->type = type_int(s); return CM_OK; }
+
+    // Recursion-depth guard: bound the walk so a pathological AST (e.g. a 20000-
+    // deep `1+1+...` chain) fails with one clean fatal diagnostic instead of
+    // overflowing the C stack. On overflow we type the node as int (a safe
+    // best-effort) and stop descending; the latch makes further calls cheap.
+    bool was_fatal = cm_sema_expr_fatal(s);
+    if (!cm_sema_expr_enter(s)) {
+        // Emit the fatal exactly once: only on the latching transition (it was not
+        // fatal before this call but is now). Every later unwinding frame that
+        // re-enters sees the latch already set and stays quiet.
+        if (!was_fatal && cm_sema_expr_fatal(s)) {
+            cm_diag_engine *dg = cm_sema_diag(s);
+            cm_diag_builder b = cm_diag_engine_begin(
+                dg, CM_SEV_FATAL, CM_DIAG_SEMA_EXPR, CM_SEMA_WGROUP_NONE, false,
+                expr->range.begin, CM_SV("expression nesting too deep"));
+            cm_diag_span_primary(&b, expr->range, CM_SV(""));
+            (void)cm_diag_engine_emit(dg, &b);
+        }
+        expr->type = type_int(s);
+        return CM_ERR_LIMIT;
+    }
+    cm_status grd_st = type_expr_body(s, expr, out);
+    cm_sema_expr_leave(s);
+    return grd_st;
+}
+
+static cm_status type_expr_body(cm_sema *s, cm_ast_node *expr, cm_ast_node **out) {
+    if (out) *out = expr;
 
     switch (expr->kind) {
         // --- literals ---

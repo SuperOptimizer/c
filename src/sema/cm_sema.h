@@ -126,6 +126,28 @@ void cm_sema_pop_scope(cm_sema *s);
 [[nodiscard]] uint32_t cm_sema_scope_depth(cm_sema *s);
 // Kind of the current (innermost) scope.
 [[nodiscard]] cm_sema_scope_kind cm_sema_scope_current_kind(cm_sema *s);
+
+// --- expression-recursion guard ---------------------------------------------
+// The recursive expression checker walks the AST a C frame per nesting level. A
+// pathological tree (e.g. a 20000-deep left-leaning `1+1+...` chain, which the
+// iterative parser builds without recursing) would overflow the C stack. Bound
+// the recursion with this cap (matched to the parser's nesting cap) so it fails
+// with a clean fatal diagnostic instead of a segfault. The expression checker's
+// cycle (type_expr -> type_binary -> type_child_rvalue -> type_expr) uses ~5
+// heavy C frames per nesting level; measured, ~650 nested levels overflow the
+// 8MB stack. We cap at 400 — comfortably below that empirical floor, yet ~4.5x
+// above the deepest expression nesting in cm's own source + the gcc-torture
+// corpus (measured max paren depth 88), so real code never trips it. This cap is
+// the binding one for the whole frontend: it is lower than the parser's nesting
+// cap, so a tree the parser accepts is always caught cleanly here if too deep.
+enum { CM_SEMA_MAX_EXPR_DEPTH = 400 };
+// Enter/leave a guarded recursive expression-check frame. Enter returns false
+// when the cap is exceeded (or a prior overflow latched): the caller must stop
+// recursing and unwind. Pair every true return with exactly one leave.
+[[nodiscard]] bool cm_sema_expr_enter(cm_sema *s);
+void               cm_sema_expr_leave(cm_sema *s);
+// True once an expression-recursion overflow has latched (descent is unwinding).
+[[nodiscard]] bool cm_sema_expr_fatal(cm_sema *s);
 // Declare/lookup in a name space. Declaration returns the (possibly merged)
 // symbol; conflicts are diagnosed by the decl checker, not here. Lookup searches
 // innermost-outward; `out_depth` (optional) gets the scope depth where found.

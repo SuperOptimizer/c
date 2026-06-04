@@ -31,6 +31,15 @@ struct cm_sema {
     cm_sema_scope           *scope;      // innermost
     uint32_t                 depth;      // file scope == 1
 
+    // Expression-recursion guard. The recursive expression checker (type_expr)
+    // walks the AST a frame per nesting level; a left-leaning `1+1+...+1` chain
+    // (tens of thousands deep, which the iterative Pratt parser builds happily)
+    // would overflow the C stack here. We bound it with the SAME nesting cap the
+    // parser uses (CM_PARSE_MAX_DEPTH) so a pathological tree fails with a clean
+    // fatal diagnostic instead of a segfault, then sticky-stops further descent.
+    uint32_t                 expr_depth;
+    bool                     expr_depth_fatal;
+
     // Current-function context (set by the stmt checker) lives here later; the
     // seam keeps it minimal.
     cm_ast_node             *cur_func;   // function whose body is being checked
@@ -120,6 +129,25 @@ cm_sema_sym *cm_sema_lookup(cm_sema *s, cm_name_space ns, cm_strid name,
 }
 
 uint32_t cm_sema_scope_depth(cm_sema *s) { return s->depth; }
+
+// Expression-recursion guard (see struct comment). Enter returns false once the
+// nesting cap is reached (or a prior overflow has latched), so the caller stops
+// recursing and unwinds; pair every true with cm_sema_expr_leave.
+bool cm_sema_expr_enter(cm_sema *s) {
+    if (s->expr_depth_fatal) return false;
+    if (s->expr_depth >= CM_SEMA_MAX_EXPR_DEPTH) {
+        s->expr_depth_fatal = true;
+        return false;
+    }
+    s->expr_depth += 1;
+    return true;
+}
+
+void cm_sema_expr_leave(cm_sema *s) {
+    if (s->expr_depth > 0) s->expr_depth -= 1;
+}
+
+bool cm_sema_expr_fatal(cm_sema *s) { return s->expr_depth_fatal; }
 
 cm_sema_scope_kind cm_sema_scope_current_kind(cm_sema *s) {
     return s->scope ? s->scope->kind : CM_SCOPE_FILE;

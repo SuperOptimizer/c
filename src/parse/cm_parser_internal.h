@@ -50,10 +50,17 @@ struct cm_parser {
     bool                 depth_fatal;  // sticky: overflow hit; unwind everything
 };
 
-// Recursion-nesting cap. ~10000 deep (>= 5000 nested expressions) covers any hand-written or generated real
-// program while staying well within an 8MB stack at our per-frame cost; the
-// torture inputs nest 10^4..10^6 deep and trip this cleanly instead of crashing.
-enum { CM_PARSE_MAX_DEPTH = 10000 };
+// Recursion-nesting cap. The recursive-descent expression/declarator/statement
+// path uses several C frames per nesting level (e.g. a `(` cycles
+// cm_parse_expr_bp -> parse_unary -> parse_primary -> cm_parse_expr, ~6 frames
+// AND bumps `depth` twice), so the native 8MB stack overflows well before a
+// naive "one count == one level" intuition would suggest: measured, ~2500
+// nested parens (guard depth ~5000) overflow the C stack. We therefore cap at
+// 2000, which fires at roughly HALF the empirical crash threshold (margin for
+// deeper-framed paths like statements/declarators) yet is ~20x above the
+// deepest nesting in cm's own source + the gcc-torture corpus (measured max
+// paren depth 88, in a fuzzer repro), so real code never trips it.
+enum { CM_PARSE_MAX_DEPTH = 2000 };
 
 // Enter a guarded recursive production. Returns false if the depth limit is
 // exceeded (or a prior overflow is still unwinding): on the first overflow it
