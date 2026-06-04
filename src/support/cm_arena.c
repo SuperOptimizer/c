@@ -108,6 +108,25 @@ static cm_arena_block *cm_arena_grow(cm_arena *a, size_t need) {
     size_t total = hs + payload;
     if (total < payload) cm_panic("block size overflow");
 
+    // RAM safety cap: a runaway/pathological compile (e.g. a fuzz-generated
+    // monster, or a real unbounded-allocation bug in a pass) must die cleanly
+    // here rather than mmap until the whole machine OOMs. The cap is a
+    // high-water bound on bytes reserved by THIS arena; override via
+    // CM_ARENA_MAX_MB (0 = unlimited). Default 3 GiB — far above any real TU
+    // (cm self-hosts well under this) but well below "take down the host".
+    {
+        static size_t cap_bytes = SIZE_MAX;   // computed once
+        if (cap_bytes == SIZE_MAX) {
+            const char *e = getenv("CM_ARENA_MAX_MB");
+            unsigned long mb = 3072;          // 3 GiB default
+            if (e && *e) { mb = 0; for (const char *p = e; *p >= '0' && *p <= '9'; p++) mb = mb*10 + (unsigned long)(*p-'0'); }
+            cap_bytes = (mb == 0) ? 0 : (size_t)mb * 1024u * 1024u;  // 0 => unlimited
+        }
+        if (cap_bytes && a->bytes_reserved + (uint64_t)total > (uint64_t)cap_bytes)
+            cm_panic("arena memory limit exceeded (CM_ARENA_MAX_MB) — likely a "
+                     "runaway/pathological compile");
+    }
+
     cm_arena_block *b = (cm_arena_block *)cm_os_alloc(total);
     if (!b) cm_panic("out of memory");
     b->next = a->head;
