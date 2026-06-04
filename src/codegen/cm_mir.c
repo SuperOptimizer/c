@@ -102,9 +102,16 @@ void cm_mir_insert_after(cm_mir_block *b, cm_mir_inst *at, cm_mir_inst *ni) {
 void cm_mir_add_succ(cm_mir_func *f, cm_mir_block *b, uint32_t succ_index) {
     for (uint32_t i = 0; i < b->nsuccs; i++)
         if (b->succs[i] == succ_index) return;
-    uint32_t *ns = CM_ARENA_NEW_N(f->arena, uint32_t, b->nsuccs + 1);
-    if (b->nsuccs) memcpy(ns, b->succs, b->nsuccs * sizeof(uint32_t));
-    ns[b->nsuccs] = succ_index;
-    b->succs = ns;
-    b->nsuccs++;
+    // Grow the successor array GEOMETRICALLY. The old code reallocated a fresh
+    // nsuccs+1 array on every append; since the arena never frees, a switch block
+    // with N successors leaked O(N^2) bytes (N + (N-1) + ... ) — the dominant RAM
+    // balloon for a dense switch. Doubling makes total allocation O(N).
+    if (b->nsuccs == b->cap_succs) {
+        uint32_t ncap = b->cap_succs ? b->cap_succs * 2u : 4u;
+        uint32_t *ns = CM_ARENA_NEW_N(f->arena, uint32_t, ncap);
+        if (b->nsuccs) memcpy(ns, b->succs, b->nsuccs * sizeof(uint32_t));
+        b->succs = ns;
+        b->cap_succs = ncap;
+    }
+    b->succs[b->nsuccs++] = succ_index;
 }

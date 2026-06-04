@@ -2,6 +2,7 @@
 #include "cm_irverify.h"
 
 #include <string.h>
+#include <stdlib.h>  // qsort
 
 typedef struct {
     cm_module      *m;
@@ -235,20 +236,26 @@ static void check_block(V *v, cm_func *f, cm_block *b) {
     else if (term != b->last) verr(v, term->loc, "terminator is not the last instruction");
 }
 
-// Index of block b within f->blocks[] (RPO order). UINT32_MAX if not found.
-static uint32_t block_index(cm_func *f, const cm_block *b) {
-    for (uint32_t i = 0; i < f->nblocks; i++)
-        if (f->blocks[i] == b) return i;
-    return UINT32_MAX;
+// Sorted (block-pointer -> layout-index) table for O(log n) lookups, replacing
+// the O(n) block_index() linear scan. Without this, a function with a huge dense
+// switch makes every per-edge / per-use index lookup O(n), giving O(n^2) time.
+typedef struct { uintptr_t key; uint32_t idx; } blk_ent;
+
+static int blk_ent_cmp(const void *pa, const void *pb) {
+    uintptr_t a = ((const blk_ent *)pa)->key, b = ((const blk_ent *)pb)->key;
+    return a < b ? -1 : (a > b ? 1 : 0);
 }
 
-// Append a successor index to a block's successor row in `succ`/`nsucc`.
-// `nsucc` is the per-block count ARRAY; `from` selects this block's row/count.
-static void add_succ(uint32_t *succ, uint32_t *nsucc, uint32_t from, uint32_t to,
-                     uint32_t maxedges) {
-    if (nsucc[from] < maxedges) { succ[from * maxedges + nsucc[from]] = to; nsucc[from]++; }
-    // else: overflow guard (degenerate switch); dominance stays sound (edge dropped
-    // only widens the dominator relation, never narrows it -> no false reject).
+static uint32_t blk_lookup(const blk_ent *tab, uint32_t n, const void *b) {
+    uintptr_t key = (uintptr_t)b;
+    uint32_t lo = 0, hi = n;
+    while (lo < hi) {
+        uint32_t mid = lo + (hi - lo) / 2;
+        if (tab[mid].key < key) lo = mid + 1;
+        else hi = mid;
+    }
+    if (lo < n && tab[lo].key == key) return tab[lo].idx;
+    return UINT32_MAX;
 }
 
 // §11.3 (FULL): single definition + def-dominates-use within a function via a
@@ -263,44 +270,65 @@ static void check_ssa(V *v, cm_func *f) {
     if (n == 0) return;
     cm_arena *a = f->module->arena;
 
-    // Bound successors per block: switch can have many cases; size to the max.
-    uint32_t maxedges = 2;
+    // Sorted block-pointer table for O(log n) index lookups (see blk_lookup).
+    blk_ent *btab = cm_arena_alloc(a, (size_t)n * sizeof(blk_ent), alignof(blk_ent));
+    for (uint32_t bi = 0; bi < n; bi++) { btab[bi].key = (uintptr_t)f->blocks[bi]; btab[bi].idx = bi; }
+    qsort(btab, n, sizeof(blk_ent), blk_ent_cmp);
+    #define BIDX(blk) blk_lookup(btab, n, (blk))
+
+    // Edge count for a block's terminator (upper bound on real, post-filter edges).
+    // The CFG is stored in CSR (compressed sparse row) form: succ_off[bi..bi+1)
+    // indexes into the flat succ[] edge array. This is O(total edges) memory,
+    // NOT O(n * maxedges) — a dense switch with C cases has ~C edges, not C^2,
+    // so a huge switch no longer balloons the verifier's working set.
+    uint32_t *succ_off = cm_arena_alloc(a, ((size_t)n + 1) * sizeof(uint32_t), alignof(uint32_t));
+    uint64_t total_edges = 0;
     for (uint32_t bi = 0; bi < n; bi++) {
         cm_inst *t = f->blocks[bi]->last;
-        if (t && t->op == CM_OP_SWITCH && t->x.sw.ncases + 1u > maxedges)
-            maxedges = t->x.sw.ncases + 1u;
+        uint32_t e = 0;
+        if (t) switch (t->op) {
+            case CM_OP_BR:     e = 1; break;
+            case CM_OP_CONDBR: e = 2; break;
+            case CM_OP_SWITCH: e = t->x.sw.ncases + 1u; break;
+            default:           e = 0; break;
+        }
+        succ_off[bi] = (uint32_t)total_edges;
+        total_edges += e;
     }
-    uint32_t *succ  = cm_arena_alloc(a, (size_t)n * maxedges * sizeof(uint32_t), alignof(uint32_t));
+    succ_off[n] = (uint32_t)total_edges;
+    uint32_t *succ_flat = cm_arena_alloc(a, (total_edges ? total_edges : 1) * sizeof(uint32_t), alignof(uint32_t));
     uint32_t *nsucc = cm_arena_alloc(a, (size_t)n * sizeof(uint32_t), alignof(uint32_t));
     for (uint32_t bi = 0; bi < n; bi++) nsucc[bi] = 0;
+
+    // Append helper into the CSR row for `from` (bounded by that row's capacity).
+    #define ADD_SUCC(from, to) do { \
+        uint32_t _f = (from), _t = (to); \
+        if (_t != UINT32_MAX && nsucc[_f] < succ_off[_f + 1] - succ_off[_f]) \
+            succ_flat[succ_off[_f] + nsucc[_f]++] = _t; \
+    } while (0)
 
     for (uint32_t bi = 0; bi < n; bi++) {
         cm_inst *t = f->blocks[bi]->last;
         if (!t) continue;
         switch (t->op) {
-            case CM_OP_BR: {
-                uint32_t d = block_index(f, t->x.br.dest);
-                if (d != UINT32_MAX) add_succ(succ, nsucc, bi, d, maxedges);
+            case CM_OP_BR:
+                ADD_SUCC(bi, BIDX(t->x.br.dest));
                 break;
-            }
-            case CM_OP_CONDBR: {
-                uint32_t dt = block_index(f, t->x.condbr.t), df = block_index(f, t->x.condbr.f);
-                if (dt != UINT32_MAX) add_succ(succ, nsucc, bi, dt, maxedges);
-                if (df != UINT32_MAX) add_succ(succ, nsucc, bi, df, maxedges);
+            case CM_OP_CONDBR:
+                ADD_SUCC(bi, BIDX(t->x.condbr.t));
+                ADD_SUCC(bi, BIDX(t->x.condbr.f));
                 break;
-            }
-            case CM_OP_SWITCH: {
-                uint32_t dd = block_index(f, t->x.sw.default_dest);
-                if (dd != UINT32_MAX) add_succ(succ, nsucc, bi, dd, maxedges);
-                for (uint32_t k = 0; k < t->x.sw.ncases; k++) {
-                    uint32_t dc = block_index(f, t->x.sw.cases[k].dest);
-                    if (dc != UINT32_MAX) add_succ(succ, nsucc, bi, dc, maxedges);
-                }
+            case CM_OP_SWITCH:
+                ADD_SUCC(bi, BIDX(t->x.sw.default_dest));
+                for (uint32_t k = 0; k < t->x.sw.ncases; k++)
+                    ADD_SUCC(bi, BIDX(t->x.sw.cases[k].dest));
                 break;
-            }
             default: break; // ret / unreachable: no successors
         }
     }
+
+    // CSR successor accessors over the flat array.
+    #define SUCC_AT(bi, s) succ_flat[succ_off[bi] + (s)]
 
     // Cooper/Harvey/Kennedy iterative dominators. The block LAYOUT in f->blocks[]
     // is NOT required to be RPO (the lowerer emits source order; only the
@@ -324,7 +352,7 @@ static void check_ssa(V *v, cm_func *f) {
     while (sp > 0) {
         uint32_t b = stk[sp - 1];
         if (sidx[sp - 1] < nsucc[b]) {
-            uint32_t s = succ[b * maxedges + sidx[sp - 1]];
+            uint32_t s = SUCC_AT(b, sidx[sp - 1]);
             sidx[sp - 1]++;
             if (s < n && vstate[s] == 0) { vstate[s] = 1; stk[sp] = s; sidx[sp] = 0; sp++; }
         } else {
@@ -338,6 +366,29 @@ static void check_ssa(V *v, cm_func *f) {
         rpo_num[blk] = i;
     }
     uint32_t nrpo = post_n;
+
+    // Precompute a CSR predecessor map (pred_off/pred_flat) from the successor
+    // CSR in O(total_edges). The old code rediscovered preds by scanning ALL n
+    // blocks * their successors PER target block inside the fixpoint, which is
+    // O(n^2 * maxedges) for a dense switch. With the pred map the fixpoint's
+    // pred loop is O(in-degree), so the whole pass is near-linear in edges.
+    uint32_t *pred_off = cm_arena_alloc(a, ((size_t)n + 1) * sizeof(uint32_t), alignof(uint32_t));
+    for (uint32_t i = 0; i <= n; i++) pred_off[i] = 0;
+    for (uint32_t p = 0; p < n; p++)
+        for (uint32_t s = 0; s < nsucc[p]; s++) {
+            uint32_t t = SUCC_AT(p, s);
+            if (t < n) pred_off[t + 1]++;
+        }
+    for (uint32_t i = 0; i < n; i++) pred_off[i + 1] += pred_off[i];
+    uint32_t pred_total = pred_off[n];
+    uint32_t *pred_flat = cm_arena_alloc(a, (pred_total ? pred_total : 1) * sizeof(uint32_t), alignof(uint32_t));
+    uint32_t *pred_fill = cm_arena_alloc(a, (size_t)n * sizeof(uint32_t), alignof(uint32_t));
+    for (uint32_t i = 0; i < n; i++) pred_fill[i] = pred_off[i];
+    for (uint32_t p = 0; p < n; p++)
+        for (uint32_t s = 0; s < nsucc[p]; s++) {
+            uint32_t t = SUCC_AT(p, s);
+            if (t < n) pred_flat[pred_fill[t]++] = p;
+        }
 
     // idom[] indexed by LAYOUT index; values are LAYOUT indices. Entry idoms
     // itself. The intersect walks compare by rpo_num (strictly monotone), so the
@@ -353,12 +404,10 @@ static void check_ssa(V *v, cm_func *f) {
         for (uint32_t ri = 1; ri < nrpo; ri++) {
             uint32_t b = rpo_order[ri];
             uint32_t newidom = UINT32_MAX;
-            for (uint32_t p = 0; p < n; p++) {
+            for (uint32_t pe = pred_off[b]; pe < pred_off[b + 1]; pe++) {
+                uint32_t p = pred_flat[pe];
                 if (rpo_num[p] == UINT32_MAX) continue;  // unreachable pred
-                bool is_pred = false;
-                for (uint32_t s = 0; s < nsucc[p]; s++)
-                    if (succ[p * maxedges + s] == b) { is_pred = true; break; }
-                if (!is_pred || idom[p] == UINT32_MAX) continue;
+                if (idom[p] == UINT32_MAX) continue;
                 if (newidom == UINT32_MAX) { newidom = p; continue; }
                 // intersect(p, newidom): walk up by ascending rpo_num.
                 uint32_t a1 = p, b1 = newidom;
@@ -376,6 +425,15 @@ static void check_ssa(V *v, cm_func *f) {
     // (inlined below)
     for (uint32_t bi = 0; bi < n; bi++) {
         cm_block *b = f->blocks[bi];
+        // Build a sorted (inst-pointer -> ordinal) table for this block ONCE so
+        // the same-block "def before use" check is O(log M) instead of the old
+        // O(M) rescan per operand (which made a single giant entry block, e.g. a
+        // large local array initializer, O(M^2) in TIME). O(M log M) per block.
+        uint32_t bcount = 0;
+        for (cm_inst *i = b->first; i; i = i->next) bcount++;
+        blk_ent *otab = bcount ? cm_arena_alloc(a, (size_t)bcount * sizeof(blk_ent), alignof(blk_ent)) : NULL;
+        { uint32_t oi = 0; for (cm_inst *i = b->first; i; i = i->next, oi++) { otab[oi].key = (uintptr_t)i; otab[oi].idx = oi; } }
+        if (bcount) qsort(otab, bcount, sizeof(blk_ent), blk_ent_cmp);
         uint32_t pos = 0;
         for (cm_inst *i = b->first; i; i = i->next, pos++) {
             bool is_phi = (i->op == CM_OP_PHI);
@@ -390,14 +448,14 @@ static void check_ssa(V *v, cm_func *f) {
                 }
                 if (is_phi) continue; // phi operands flow on predecessor edges
                 cm_block *defb = o->u.inst->parent;
-                uint32_t dbi = block_index(f, defb);
+                uint32_t dbi = BIDX(defb);
                 if (dbi == UINT32_MAX) { verr(v, i->loc, "use of value defined outside this function"); continue; }
                 if (dbi == bi) {
                     // same block: def must appear strictly before the use.
-                    bool seen = false;
-                    for (cm_inst *j = b->first; j && j != i; j = j->next)
-                        if (j == o->u.inst) { seen = true; break; }
-                    if (!seen) verr(v, i->loc, "use of value before its definition");
+                    // Compare ordinals via the sorted per-block table (O(log M)).
+                    uint32_t deford = blk_lookup(otab, bcount, o->u.inst);
+                    if (deford == UINT32_MAX || deford >= pos)
+                        verr(v, i->loc, "use of value before its definition");
                 } else if (rpo_num[bi] == UINT32_MAX) {
                     // Use block is unreachable from entry: its values are dead
                     // code; dominance is vacuously fine (idom undefined). Skip.
@@ -420,6 +478,9 @@ static void check_ssa(V *v, cm_func *f) {
             }
         }
     }
+    #undef BIDX
+    #undef ADD_SUCC
+    #undef SUCC_AT
 }
 
 cm_verify_result cm_ir_verify(cm_module *m, cm_verify_level lvl, cm_diag_engine *diag) {

@@ -119,9 +119,65 @@ static void ra_touch(ra_interval *iv, cm_vreg v, int32_t p, bool def, uint8_t cl
             blk_end[bi] = (int32_t)p - 1;   // -1 if empty
         }
     }
+    // Per-block use[] / def[] / live sets are bitsets over vregs. Sized densely
+    // as nb*ceil(V/64) they are O(blocks * vregs) = O(N^2) for a function with N
+    // blocks each minting its own vreg (e.g. a dense switch with thousands of
+    // `case k: return k;` arms): that allocation ballooned to >1GB and tripped the
+    // arena cap. The cure: a vreg confined to ONE block can never be live-in or
+    // live-out of any block, so it contributes NOTHING to the dataflow fixpoint
+    // nor to the cross-block interval extension. We therefore run the bitset
+    // dataflow over only the "global" vregs, compactly renumbered 0..nglobal.
+    // Block-local vregs keep their precise within-block interval from ra_touch
+    // above. A vreg is GLOBAL (must participate in cross-block liveness) iff:
+    //   (a) it is referenced from >= 2 distinct blocks, OR
+    //   (b) it is referenced from a block that is its OWN successor (a self-loop
+    //       / single-block loop): such a vreg is live across the back-edge even
+    //       though it appears in only one block, so it MUST be extended across the
+    //       loop body — excluding it would let the allocator reuse its register
+    //       inside the loop (a miscompile). This is meaning-preserving: any vreg
+    //       that can be live across an edge is retained; the excluded ones have
+    //       provably-zero live-in/live-out bits, so every assignment is identical
+    //       (self-host stays byte-identical).
+    bool *blk_selfloop = CM_ARENA_NEW_N(a, bool, nb ? nb : 1);
+    for (uint32_t bi = 0; bi < nb; bi++) {
+        blk_selfloop[bi] = false;
+        cm_mir_block *bb = f->blocks[bi];
+        for (uint32_t s = 0; s < bb->nsuccs; s++)
+            if (bb->succs[s] == bi) { blk_selfloop[bi] = true; break; }
+    }
+    uint32_t *gidx = CM_ARENA_NEW_N(a, uint32_t, f->next_vreg ? f->next_vreg : 1);
+    int32_t  *seen_blk = CM_ARENA_NEW_N(a, int32_t, f->next_vreg ? f->next_vreg : 1);
+    for (uint32_t v = 0; v < f->next_vreg; v++) { gidx[v] = UINT32_MAX; seen_blk[v] = -1; }
+    // Mark a vreg global the first time it is referenced from a second block, or
+    // when referenced from a self-looping block.
+    for (uint32_t bi = 0; bi < nb; bi++) {
+        for (cm_mir_inst *in = f->blocks[bi]->first; in; in = in->next) {
+            for (uint16_t o = 0; o < in->noperands; o++) {
+                cm_mop *m = &in->operands[o];
+                cm_vreg vs[3]; int nv = 0;
+                if (m->kind == CM_MOP_VREG) vs[nv++] = m->u.vreg;
+                else if (m->kind == CM_MOP_MEM) {
+                    if (!m->u.mem.base_is_preg && m->u.mem.base != CM_VREG_NONE) vs[nv++] = m->u.mem.base;
+                    if (!m->u.mem.index_is_preg && m->u.mem.index != CM_VREG_NONE) vs[nv++] = m->u.mem.index;
+                }
+                for (int j = 0; j < nv; j++) {
+                    cm_vreg v = vs[j];
+                    if (blk_selfloop[bi] && gidx[v] == UINT32_MAX) gidx[v] = 0;
+                    if (seen_blk[v] == -1) seen_blk[v] = (int32_t)bi;
+                    else if (seen_blk[v] != (int32_t)bi && gidx[v] == UINT32_MAX)
+                        gidx[v] = 0;  // provisional "is global" marker; renumbered next
+                }
+            }
+        }
+    }
+    uint32_t nglobal = 0;
+    for (uint32_t v = 0; v < f->next_vreg; v++)
+        if (gidx[v] == 0) gidx[v] = nglobal++;  // assign compact dense index
+    // (vregs still UINT32_MAX are block-local and excluded from the dataflow.)
+
     // Per-block use[] (upward-exposed: used before any def in the block) and
-    // def[] sets, as bitsets over vregs.
-    uint32_t nw = (f->next_vreg + 63u) / 64u; if (nw == 0) nw = 1;
+    // def[] sets, as bitsets over the COMPACT global-vreg index space.
+    uint32_t nw = (nglobal + 63u) / 64u; if (nw == 0) nw = 1;
     uint64_t *useb = CM_ARENA_NEW_N(a, uint64_t, (size_t)nb * nw);
     uint64_t *defb = CM_ARENA_NEW_N(a, uint64_t, (size_t)nb * nw);
     uint64_t *livein  = CM_ARENA_NEW_N(a, uint64_t, (size_t)nb * nw);
@@ -130,8 +186,10 @@ static void ra_touch(ra_interval *iv, cm_vreg v, int32_t p, bool def, uint8_t cl
     memset(defb, 0, (size_t)nb * nw * sizeof(uint64_t));
     memset(livein, 0, (size_t)nb * nw * sizeof(uint64_t));
     memset(liveout, 0, (size_t)nb * nw * sizeof(uint64_t));
-    #define RA_BIT_SET(arr, blk, v) ((arr)[(size_t)(blk)*nw + (v)/64u] |= (1ull << ((v)%64u)))
-    #define RA_BIT_TST(arr, blk, v) (((arr)[(size_t)(blk)*nw + (v)/64u] >> ((v)%64u)) & 1ull)
+    // Macros index by the COMPACT global index g (caller must have filtered out
+    // block-local vregs, gidx[v]==UINT32_MAX).
+    #define RA_BIT_SET(arr, blk, g) ((arr)[(size_t)(blk)*nw + (g)/64u] |= (1ull << ((g)%64u)))
+    #define RA_BIT_TST(arr, blk, g) (((arr)[(size_t)(blk)*nw + (g)/64u] >> ((g)%64u)) & 1ull)
     for (uint32_t bi = 0; bi < nb; bi++) {
         for (cm_mir_inst *in = f->blocks[bi]->first; in; in = in->next) {
             // uses first (upward-exposed iff not already defined in this block)
@@ -144,15 +202,21 @@ static void ra_touch(ra_interval *iv, cm_vreg v, int32_t p, bool def, uint8_t cl
                     if (!m->u.mem.base_is_preg && m->u.mem.base != CM_VREG_NONE) uses_v[nu++] = m->u.mem.base;
                     if (!m->u.mem.index_is_preg && m->u.mem.index != CM_VREG_NONE) uses_v[nu++] = m->u.mem.index;
                 }
-                for (int u = 0; u < nu; u++)
-                    if (!RA_BIT_TST(defb, bi, uses_v[u])) RA_BIT_SET(useb, bi, uses_v[u]);
+                for (int u = 0; u < nu; u++) {
+                    uint32_t g = gidx[uses_v[u]];
+                    if (g == UINT32_MAX) continue;  // block-local: never live across edges
+                    if (!RA_BIT_TST(defb, bi, g)) RA_BIT_SET(useb, bi, g);
+                }
             }
             // a VREG that is read AND written by the same inst (e.g. add dst,src
             // where dst is in/out) is an upward-exposed use too; handled above by
             // treating !is_def operands as uses. Now record defs.
             for (uint16_t o = 0; o < in->noperands; o++) {
                 cm_mop *m = &in->operands[o];
-                if (m->kind == CM_MOP_VREG && m->is_def) RA_BIT_SET(defb, bi, m->u.vreg);
+                if (m->kind == CM_MOP_VREG && m->is_def) {
+                    uint32_t g = gidx[m->u.vreg];
+                    if (g != UINT32_MAX) RA_BIT_SET(defb, bi, g);
+                }
             }
         }
     }
@@ -182,16 +246,23 @@ static void ra_touch(ra_interval *iv, cm_vreg v, int32_t p, bool def, uint8_t cl
             }
         }
     }
-    // Extend each vreg interval to span every block where it is live-in OR
+    // Extend each GLOBAL vreg interval to span every block where it is live-in OR
     // live-out (it is live through the whole block in either case for our
     // purposes), using the block's linear [start,end]. This closes the nested-
-    // loop hole while staying a sound over-approximation.
+    // loop hole while staying a sound over-approximation. Only global vregs can
+    // be live across a block boundary, so we iterate the compact global set
+    // (gvregs[g] = original vreg id) rather than all next_vreg vregs per block —
+    // keeping this loop O(blocks * globals) instead of O(blocks * vregs).
+    uint32_t *gvregs = CM_ARENA_NEW_N(a, uint32_t, nglobal ? nglobal : 1);
+    for (uint32_t v = 0; v < f->next_vreg; v++)
+        if (gidx[v] != UINT32_MAX) gvregs[gidx[v]] = v;
     for (uint32_t bi = 0; bi < nb; bi++) {
         if (blk_start[bi] < 0) continue;
-        for (uint32_t v = 0; v < f->next_vreg; v++) {
+        for (uint32_t g = 0; g < nglobal; g++) {
+            uint32_t v = gvregs[g];
             if (!iv[v].live) continue;
-            bool in_live  = RA_BIT_TST(livein, bi, v) != 0;
-            bool out_live = RA_BIT_TST(liveout, bi, v) != 0;
+            bool in_live  = RA_BIT_TST(livein, bi, g) != 0;
+            bool out_live = RA_BIT_TST(liveout, bi, g) != 0;
             if (!in_live && !out_live) continue;
             if (blk_start[bi] < iv[v].first) iv[v].first = blk_start[bi];
             if (blk_end[bi]   > iv[v].last)  iv[v].last  = blk_end[bi];

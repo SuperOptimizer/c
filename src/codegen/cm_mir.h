@@ -151,6 +151,7 @@ typedef struct cm_mir_block {
     const char  *label;           // emitted label (arena string, may be null)
     cm_mir_inst *first, *last;    // intrusive list
     uint32_t    *succs; uint32_t  nsuccs;   // successor block indices (CFG)
+    uint32_t     cap_succs;                 // capacity of succs[] (geometric growth)
 } cm_mir_block;
 
 // ===========================================================================

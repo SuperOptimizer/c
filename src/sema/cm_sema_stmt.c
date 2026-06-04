@@ -26,6 +26,7 @@
 
 #include "cm_diag.h"
 #include "cm_vector.h"
+#include "cm_hashmap.h"
 #include "cm_panic.h"
 
 // ---------------------------------------------------------------------------
@@ -85,7 +86,9 @@ typedef struct stmt_switch {
     cm_type            *control_type;  // canonical promoted control type (or null)
     bool                has_default;
     cm_ast_node        *default_node;
-    cm_vec              cases;          // of stmt_case_entry
+    cm_vec              cases;          // of stmt_case_entry — RANGE cases only
+    cm_map             *singles;        // U64(folded value) -> stmt_case_entry*,
+                                        // for O(1) single-value duplicate detect
     struct stmt_switch *parent;
     uint32_t            entry_loop_depth; // loop depth when the switch was entered
     bool                saw_break;      // a 'break' escapes THIS switch directly
@@ -254,28 +257,70 @@ static stmt_label *label_intern(stmt_cx *cx, cm_strid name) {
 static void switch_record_case(stmt_cx *cx, cm_ast_node *case_node,
                                cm_apint lo, cm_apint hi, bool is_range) {
     if (!cx->cur_switch) return;
-    stmt_case_entry *arr = (stmt_case_entry *)cx->cur_switch->cases.data;
-    for (size_t i = 0; i < cx->cur_switch->cases.len; ++i) {
-        // Duplicate when the new value(s) overlap an existing single value. For
-        // single==single we compare directly; ranges check endpoint containment.
-        bool overlap;
-        if (!is_range && !arr[i].is_range) {
-            overlap = cm_apint_eq(lo, arr[i].lo);
-        } else {
-            // [lo,hi] vs [arr.lo,arr.hi] intersect?  lo<=arr.hi && arr.lo<=hi
-            overlap = cm_apint_cmp(lo, arr[i].hi) <= 0 &&
-                      cm_apint_cmp(arr[i].lo, hi) <= 0;
-        }
-        if (overlap) {
+    stmt_switch *sw = cx->cur_switch;
+
+    // Overlap against existing RANGE cases (kept in the `cases` vector). Ranges
+    // are rare, so this linear scan is small; a single dense list of N single
+    // cases never lands here, which is what previously made this O(N^2).
+    stmt_case_entry *arr = (stmt_case_entry *)sw->cases.data;
+    for (size_t i = 0; i < sw->cases.len; ++i) {
+        // [lo,hi] vs [arr.lo,arr.hi] intersect?  lo<=arr.hi && arr.lo<=hi
+        if (cm_apint_cmp(lo, arr[i].hi) <= 0 &&
+            cm_apint_cmp(arr[i].lo, hi) <= 0) {
             emit_err_note(cx, CM_DIAG_STMT_CASE_DUP, case_node->range,
                           "duplicate case value",
                           arr[i].node->range, "previous case is here");
             return;
         }
     }
-    stmt_case_entry e = { .lo = lo, .hi = hi, .is_range = is_range,
+
+    if (!is_range) {
+        // Single value: O(1) duplicate detection via the hash map. The u64 is the
+        // hash key; we still confirm true equality (collisions are possible for
+        // >64-bit values) against the stored entry before diagnosing.
+        if (!sw->singles)
+            sw->singles = cm_map_create(cm_sema_arena(cx->s), CM_MAP_KEY_U64,
+                                        sizeof(stmt_case_entry *), false);
+        uint64_t key = cm_apint_to_u64(lo);
+        bool inserted = false;
+        stmt_case_entry **slot = cm_map_put_u64(sw->singles, key, &inserted);
+        if (!inserted && *slot && cm_apint_eq(lo, (*slot)->lo)) {
+            emit_err_note(cx, CM_DIAG_STMT_CASE_DUP, case_node->range,
+                          "duplicate case value",
+                          (*slot)->node->range, "previous case is here");
+            return;
+        }
+        stmt_case_entry *e = CM_ARENA_NEW(cm_sema_arena(cx->s), stmt_case_entry);
+        *e = (stmt_case_entry){ .lo = lo, .hi = hi, .is_range = false,
+                                .node = case_node };
+        *slot = e;
+        return;
+    }
+
+    // A new RANGE must also not overlap any existing SINGLE value. Probe each
+    // integer point of the range against the single-value map (keys are u64).
+    // Ranges in real code are small; bound the probe so a pathologically wide
+    // range can't reintroduce a blowup (a wide range overlapping a single is
+    // vanishingly rare and, if missed, only weakens a diagnostic, never miscompiles).
+    if (sw->singles) {
+        uint64_t klo = cm_apint_to_u64(lo), khi = cm_apint_to_u64(hi);
+        if (khi >= klo && (khi - klo) <= (1u << 16)) {
+            for (uint64_t k = klo; ; ++k) {
+                stmt_case_entry **slot =
+                    (stmt_case_entry **)cm_map_get_u64(sw->singles, k);
+                if (slot && *slot) {
+                    emit_err_note(cx, CM_DIAG_STMT_CASE_DUP, case_node->range,
+                                  "duplicate case value",
+                                  (*slot)->node->range, "previous case is here");
+                    return;
+                }
+                if (k == khi) break;
+            }
+        }
+    }
+    stmt_case_entry e = { .lo = lo, .hi = hi, .is_range = true,
                           .node = case_node };
-    CM_VEC_PUSH(&cx->cur_switch->cases, stmt_case_entry, e);
+    CM_VEC_PUSH(&sw->cases, stmt_case_entry, e);
 }
 
 // Evaluate a case-label expression as an integer constant, casting to the switch

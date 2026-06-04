@@ -320,6 +320,69 @@ static void drv_install_predefined(cm_cppdrv *d) {
     drv_define_object(d, "__ATOMIC_ACQ_REL", "4");
     drv_define_object(d, "__ATOMIC_SEQ_CST", "5");
 
+    // <float.h> / <limits.h>-float compiler builtin macros. GCC/Clang predefine
+    // the whole __*__ float-limits family; gcc's <float.h> is just `#define
+    // FLT_MAX __FLT_MAX__` etc., so a program is unbuildable without these.
+    // Values are IEEE-754 for the x86_64 SysV ABI: float = binary32, double =
+    // binary64, long double = 80-bit x87 extended precision. The spellings
+    // match gcc -dM exactly (including the F/L suffixes and decimal digits) so
+    // that printf("%a") and float comparisons agree with gcc.
+    drv_define_object(d, "__FLT_RADIX__", "2");
+    drv_define_object(d, "__FLT_EVAL_METHOD__", "0");
+    drv_define_object(d, "__FLT_EVAL_METHOD_TS_18661_3__", "0");
+    drv_define_object(d, "__DECIMAL_DIG__", "21");
+
+    // float (binary32)
+    drv_define_object(d, "__FLT_MANT_DIG__",   "24");
+    drv_define_object(d, "__FLT_DIG__",        "6");
+    drv_define_object(d, "__FLT_MIN_EXP__",    "(-125)");
+    drv_define_object(d, "__FLT_MIN_10_EXP__", "(-37)");
+    drv_define_object(d, "__FLT_MAX_EXP__",    "128");
+    drv_define_object(d, "__FLT_MAX_10_EXP__", "38");
+    drv_define_object(d, "__FLT_DECIMAL_DIG__","9");
+    drv_define_object(d, "__FLT_MAX__",        "3.40282346638528859811704183484516925e+38F");
+    drv_define_object(d, "__FLT_NORM_MAX__",   "3.40282346638528859811704183484516925e+38F");
+    drv_define_object(d, "__FLT_MIN__",        "1.17549435082228750796873653722224568e-38F");
+    drv_define_object(d, "__FLT_EPSILON__",    "1.19209289550781250000000000000000000e-7F");
+    drv_define_object(d, "__FLT_DENORM_MIN__", "1.40129846432481707092372958328991613e-45F");
+    drv_define_object(d, "__FLT_HAS_DENORM__", "1");
+    drv_define_object(d, "__FLT_HAS_INFINITY__", "1");
+    drv_define_object(d, "__FLT_HAS_QUIET_NAN__", "1");
+
+    // double (binary64)
+    drv_define_object(d, "__DBL_MANT_DIG__",   "53");
+    drv_define_object(d, "__DBL_DIG__",        "15");
+    drv_define_object(d, "__DBL_MIN_EXP__",    "(-1021)");
+    drv_define_object(d, "__DBL_MIN_10_EXP__", "(-307)");
+    drv_define_object(d, "__DBL_MAX_EXP__",    "1024");
+    drv_define_object(d, "__DBL_MAX_10_EXP__", "308");
+    drv_define_object(d, "__DBL_DECIMAL_DIG__","17");
+    drv_define_object(d, "__DBL_MAX__",        "((double)1.79769313486231570814527423731704357e+308L)");
+    drv_define_object(d, "__DBL_NORM_MAX__",   "((double)1.79769313486231570814527423731704357e+308L)");
+    drv_define_object(d, "__DBL_MIN__",        "((double)2.22507385850720138309023271733240406e-308L)");
+    drv_define_object(d, "__DBL_EPSILON__",    "((double)2.22044604925031308084726333618164062e-16L)");
+    drv_define_object(d, "__DBL_DENORM_MIN__", "((double)4.94065645841246544176568792868221372e-324L)");
+    drv_define_object(d, "__DBL_HAS_DENORM__", "1");
+    drv_define_object(d, "__DBL_HAS_INFINITY__", "1");
+    drv_define_object(d, "__DBL_HAS_QUIET_NAN__", "1");
+
+    // long double (80-bit x87 extended, x86_64 SysV)
+    drv_define_object(d, "__LDBL_MANT_DIG__",   "64");
+    drv_define_object(d, "__LDBL_DIG__",        "18");
+    drv_define_object(d, "__LDBL_MIN_EXP__",    "(-16381)");
+    drv_define_object(d, "__LDBL_MIN_10_EXP__", "(-4931)");
+    drv_define_object(d, "__LDBL_MAX_EXP__",    "16384");
+    drv_define_object(d, "__LDBL_MAX_10_EXP__", "4932");
+    drv_define_object(d, "__LDBL_DECIMAL_DIG__","21");
+    drv_define_object(d, "__LDBL_MAX__",        "1.18973149535723176502126385303097021e+4932L");
+    drv_define_object(d, "__LDBL_NORM_MAX__",   "1.18973149535723176502126385303097021e+4932L");
+    drv_define_object(d, "__LDBL_MIN__",        "3.36210314311209350626267781732175260e-4932L");
+    drv_define_object(d, "__LDBL_EPSILON__",    "1.08420217248550443400745280086994171e-19L");
+    drv_define_object(d, "__LDBL_DENORM_MIN__", "3.64519953188247460252840593361941982e-4951L");
+    drv_define_object(d, "__LDBL_HAS_DENORM__", "1");
+    drv_define_object(d, "__LDBL_HAS_INFINITY__", "1");
+    drv_define_object(d, "__LDBL_HAS_QUIET_NAN__", "1");
+
     if (d->lo.gnu) {
         drv_define_object(d, "__GNUC__", "13");
         drv_define_object(d, "__GNUC_MINOR__", "0");
