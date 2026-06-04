@@ -2,6 +2,8 @@
 
 Goal: take cm from a competent ~student `-O2` to **performance-competitive with gcc/clang `-O2`/`-O3`**, then push for parity-or-better on targeted workloads. Honest baseline: cm today is typically **1.5–3× slower** than gcc/clang `-O2` on real code, and **has no SIMD** (loses 4–8× on hot array loops). Closing that is a multi-year-of-compiler-work effort, compressed by parallel workflows but **not** eliminated.
 
+**Two tiers, two contracts.** This plan has a conventional tier (`-O0..-O3`, compile in seconds-to-minutes, the kernel/everyday contract) AND a separate **`-Omax` offline tier** that may spend **hours-to-a-day per translation unit** — used only for genuinely offline jobs (release builds, shipped binaries, kernels, hot libraries). The offline tier is cm's structural advantage: gcc/clang are bound by an implicit "fast compile" contract and therefore ship *heuristics* where the *optimal* algorithm exists but is too slow. cm under `-Omax` can run the optimal/search-based algorithm instead. **This is the realistic path to *beating* gcc/clang (not just matching) on workloads where a long compile is acceptable.** See the `-Omax` tier section below; it reuses every milestone's analysis but swaps heuristics for search + measurement.
+
 ## Non-negotiable invariants (every milestone)
 - **Self-host stays BYTE-IDENTICAL** (stage2==stage3). The gate that can't be parallelized.
 - **Every -O level as correct as -O0.** A miscompiling optimization is **REVERTED, not patched** (proven this session: LICM load-hoist, graph-coloring regalloc).
@@ -82,6 +84,46 @@ Exit: PGO build of the benchmark corpus shows the expected 10–20% over cm -O2;
 Exit: cm -O2/-O3 is *competitive* (within ~10–20%) with gcc/clang -O2/-O3 across the corpus, and **wins** on some targeted workloads.
 
 ---
+
+---
+
+# The `-Omax` offline tier — cm's structural advantage (search + measurement, not heuristics)
+
+**Premise:** for truly offline compilation (release builds, shipped binaries, the kernel, hot libraries, kernels-in-the-numeric-sense), a per-TU budget of **hours to ~a day** is acceptable. gcc/clang cannot use this budget — their users expect fast compiles, so they ship the *heuristic* approximation of problems whose *optimal* solution is known but too slow. cm's `-Omax` runs the optimal/search-based algorithm. **The governing idea: replace every heuristic and cost-model with search + real measurement.** A cost model is a guess about what's fast; with a day's budget, cm just runs it (it has the dual-oracle harness + VM to execute candidates) and *knows*. Correctness invariants are UNCHANGED — `-Omax` output is gated by the same dual-oracle + self-host + (ideally) translation-validation; a slow miscompile is still a miscompile and still reverts.
+
+This tier is **not a new pipeline from scratch** — it reuses every O1–O8 analysis and swaps the decision procedure. Each item below is "the `-Omax` version of" a conventional milestone:
+
+### X1 — Optimal register allocation (the `-Omax` form of O5)
+- **Exact PBQP / ILP register allocation** via branch-and-bound or an ILP/SMT solver instead of the greedy heuristic. Lit pass found PBQP B&B solves **97.4% of SPEC2000 functions optimally** — gcc/clang skip this only because it's ~3–4× slower. Provably-minimal spills + optimal coalescing per function. Time-box per function, fall back to greedy past the box.
+
+### X2 — Superoptimization of hot regions (new capability, no O-tier equivalent)
+- **Souper-style SMT-backed peephole synthesis**: for hot instruction sequences, synthesize a provably-equivalent shorter/cheaper sequence, verified by an SMT solver (so it's correct by construction). Build/cache a superoptimized peephole database from the program's own hot code.
+- **STOKE-style stochastic search** over the instruction space for the hottest inner loops — MCMC search for a faster equivalent, validated against the original. Minutes–hours per region, exactly what the budget is for.
+- Scope to PROFILED hot regions only (needs X7 profiling) — superoptimizing cold code wastes the budget.
+
+### X3 — Equality saturation / e-graph optimization (solves phase ordering — the `-Omax` form of O2/O3)
+- Replace the fixed pass *pipeline* (where pass ordering determines outcome and pass A can starve pass B) with an **e-graph** that represents *all* equivalent program forms simultaneously, saturate it with rewrite rules, then **extract the globally optimal form** under a cost model (or under *measurement*). This directly attacks the phase-ordering problem every production compiler suffers. Expensive (e-graphs blow up) but bounded by the budget. (egg-style engine; cm would need an IR↔e-graph bridge + an extraction objective.)
+
+### X4 — Exhaustive autotuning of every knob (the `-Omax` form of O3/O4 cost models)
+- Every cost-model decision becomes an **empirical search**: try all unroll factors, vectorization widths (VF), interleave factors, inline yes/no per call site, loop tile sizes, `-march` feature subsets — **compile each candidate, RUN it in the VM, measure cycles, keep the fastest.** This is iterative compilation / autotuning (ATLAS/OpenTuner-style). cm already has the harness to compile+run+measure candidates; `-Omax` just runs the outer search loop. Beats any static cost model *by construction* because it measures reality.
+- Combine with **per-program PGO loops** (X7): compile → profile → re-decide → recompile → converge.
+
+### X5 — Optimal instruction scheduling (the `-Omax` form of O5 scheduling)
+- **ILP/SMT-optimal list/modulo scheduling** instead of heuristic list scheduling — minimize the true `MII = Max(ResMII, RecMII)` exactly for software-pipelined loops, optimal port/issue assignment for the target. Most valuable for in-order/latency-bound hot loops.
+
+### X6 — Whole-program, no-budget-limit IPO/LTO (the `-Omax` form of O6)
+- Full monolithic LTO with *exhaustive* inlining search (try the inlining decision, measure, backtrack) rather than ThinLTO's scalable-but-approximate summaries. Whole-program superopt + cross-module equality saturation where it fits the budget.
+
+### X7 — Profiling as a first-class input (feeds X2/X4/X6)
+- `-Omax` assumes it can **profile the program itself** as part of the build (representative inputs, or the program's own test suite, run in the VM) — closing the PGO loop automatically rather than requiring a separate `-fprofile-generate`/`use` dance. Profiles direct the expensive search (X2/X4) at the code that matters.
+
+### Cross-cutting `-Omax` correctness: translation validation
+- With aggressive search-based transforms, the dual-oracle catches *behavioral* divergence but not all latent bugs. Adopt an **Alive2-style translation validator** (verify each transform's input≡output with an SMT solver) as the `-Omax` correctness oracle — turning "we tested it" into "we proved this transform." (Alive2 found dozens of real miscompiles in LLVM; as a tool it directly serves our revert-don't-patch discipline.) Superoptimization (X2) is *already* SMT-verified by construction; extend that rigor to the rest of `-Omax`.
+
+### `-Omax` reality
+- **This is where cm can genuinely WIN vs gcc/clang** — on the specific offline workloads where a day-long compile is fine, optimal/search-based beats heuristic. It is NOT a general-purpose mode (nobody edits-compiles-debugs at `-Omax`).
+- Each X-item is a large project; sequence them AFTER the conventional O-tier exists (you need the O-tier analyses + the bench harness + the VM-measurement loop as substrate). Rough order: X4 autotuning + X7 profiling first (cheapest to stand up, immediate measured wins, reuses existing harness) → X1 optimal regalloc → X2 superoptimization → X5 optimal scheduling → X3 equality saturation → X6 whole-program. Translation validation (Alive2-style) runs alongside from X1 on.
+- Compile-time is explicitly UNBOUNDED here (well, ~1 day/TU) — but still **time-boxed per sub-problem** with heuristic fallback, so a pathological function can't hang the whole build.
 
 ## Workflow strategy (how we actually build it)
 - **Parallel fan-out per milestone** (like m16): independent passes/analyses developed in isolated worktrees, each gated by the dual-oracle harness + self-host, integrated **serially** into main (self-host can't be parallelized). Auto-push each integrated pass.
