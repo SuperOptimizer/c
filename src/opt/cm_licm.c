@@ -76,10 +76,21 @@ static bool is_pure_movable(const cm_inst *i) {
         case CM_OP_EXTRACTELEMENT: case CM_OP_INSERTELEMENT: case CM_OP_SHUFFLEVECTOR:
         case CM_OP_SELECT: case CM_OP_GEP:
             return true;     // total, deterministic, non-faulting
-        case CM_OP_LOAD:     // faulting / memory: gated below
         case CM_OP_SDIV: case CM_OP_UDIV: case CM_OP_SREM: case CM_OP_UREM:
         case CM_OP_FDIV: case CM_OP_FREM:
-            return true;     // movable but faulting/memory: caller gates
+            return true;     // movable but faulting: caller gates
+        case CM_OP_LOAD:
+            // CORRECTNESS: v1 LICM has no working memory-dependence check. Hoisting
+            // a load out of a loop is sound only if NO may-alias store exists
+            // anywhere in the loop; the guaranteed-execution test alone is
+            // insufficient (a load guaranteed to execute can still be invalidated
+            // by an in-loop store to the same location every iteration). The
+            // cm_pm_alias result is fetched but not consulted per-site, so we must
+            // NOT classify loads as movable. (Previously this returned true and
+            // miscompiled loops with a store aliasing a hoisted load — see
+            // tests/diff/repros/o2_miscompile_cs36.c.) Re-enable only with a real
+            // per-site alias gate.
+            return false;
         default:
             return false;
     }

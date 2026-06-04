@@ -22,6 +22,7 @@ DUAL-ORACLE HARNESS (the load-bearing mechanism): for each test, compile+run wit
 
 BUILD: ./build (host clang). 'rm -rf out && ./build' before measuring. Warning-clean. cm_*/CM_*. Host shell ZSH (explicit flags/bash). NOTE: codegen gate false-fails unless out/ir_serial_roundtrip is built first.
 HYGIENE: timeouts on EVERY cmcc/VM/fuzz command; stop VMs after a batch (sh /Users/forrest/cm-vm/stop-vm.sh {aarch64,x86_64}); never two VM-heavy jobs at once.
+ABSOLUTE RAM RULE — NEVER OOM THE HOST: EVERY cmcc invocation on fuzz/csmith/yarpgen/AFL input MUST set env CM_ARENA_MAX_MB=1500 AND a 'timeout' wrapper (e.g. timeout 30). The arena cap (cm_arena_grow, committed 9c47e94) aborts cleanly at the limit instead of mmap-until-OOM; 1500 is above any real TU but low enough that parallel runaways can't take down the macOS host (which has no ulimit -v). Never run cmcc uncapped on generator output. A recent dense-switch O(N^2) balloon (fixed 04318fa) is exactly the failure mode this guards against.
 HARD RULES: DO NOT regress self-host (run_selfhost.sh -> BYTE-IDENTICAL) or the 4 gates or M8/M9/3a/3b/sanitizers/driver/unwinding or the torture ratchet (floor 1468). A new optimization that introduces ANY miscompile (csmith/yarpgen/torture) is REVERTED, not patched. Determinism preserved. Every -O level must stay as correct as -O0.
 `
 
