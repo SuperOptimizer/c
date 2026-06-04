@@ -9,6 +9,7 @@
 
 #include "cm_lower.h"
 
+#include <stdio.h>
 #include <string.h>
 
 #include "cm_panic.h"
@@ -282,6 +283,85 @@ static const char *cm_lower_strid(cm_lower_ctx *c, cm_strid id, size_t *len_out)
     return copy;
 }
 
+// ---------------------------------------------------------------------------
+// slice 3b — applied attributes. Scan a decl node's CM_AST_ATTR_LIST kid (the
+// parser attaches the merged leading/specifier/declarator attribute list last)
+// and extract the codegen-relevant ones: section("name"), weak, used,
+// visibility(hidden/default/protected), noreturn, always_inline, noinline,
+// cold, hot. The attr `name`/`args_raw` are interned strids; args_raw for
+// section() is the raw token text inside the parens (a quoted string literal).
+// ---------------------------------------------------------------------------
+typedef struct {
+    const char    *section;   // null if none
+    bool           weak;
+    bool           used;
+    bool           noreturn;
+    bool           always_inline, noinline, cold, hot;
+    bool           have_vis;
+    cm_visibility  vis;
+} cm_applied_attrs;
+
+// Strip surrounding quotes/whitespace from a section("...") argument; returns an
+// arena copy of the inner name, or null when empty/absent.
+static const char *attr_unquote(cm_lower_ctx *c, const char *raw) {
+    if (!raw) return nullptr;
+    while (*raw == ' ' || *raw == '\t') raw++;
+    size_t n = strlen(raw);
+    while (n && (raw[n-1] == ' ' || raw[n-1] == '\t')) n--;
+    if (n >= 2 && raw[0] == '"' && raw[n-1] == '"') { raw++; n -= 2; }
+    if (n == 0) return nullptr;
+    char *s = cm_arena_alloc(c->arena, n + 1, 1);
+    memcpy(s, raw, n); s[n] = '\0';
+    return s;
+}
+
+static bool attr_name_is(cm_lower_ctx *c, cm_strid id, const char *want) {
+    if (id == CM_STRID_NONE) return false;
+    size_t l = 0;
+    const char *s = cm_intern_str(c->in, id, &l);
+    if (!s) return false;
+    // Accept both the bare and __gnu__-style spellings (__section__ etc).
+    size_t wl = strlen(want);
+    if (l == wl && memcmp(s, want, wl) == 0) return true;
+    if (l == wl + 4 && s[0]=='_'&&s[1]=='_'&&s[l-1]=='_'&&s[l-2]=='_' &&
+        memcmp(s + 2, want, wl) == 0) return true;
+    return false;
+}
+
+static cm_applied_attrs lower_collect_attrs(cm_lower_ctx *c, cm_ast_node *decl) {
+    cm_applied_attrs a = (cm_applied_attrs){ 0 };
+    if (!decl) return a;
+    cm_ast_node *list = nullptr;
+    for (uint32_t i = 0; i < decl->kid_count; i++)
+        if (decl->kids[i] && decl->kids[i]->kind == CM_AST_ATTR_LIST)
+            list = decl->kids[i];
+    if (!list) return a;
+    for (uint32_t i = 0; i < list->kid_count; i++) {
+        cm_ast_node *at = list->kids[i];
+        if (!at || at->kind != CM_AST_ATTR) continue;
+        cm_strid nm = at->u.attr.name;
+        const char *raw = (at->u.attr.args_raw != CM_STRID_NONE)
+            ? cm_lower_strid(c, at->u.attr.args_raw, nullptr) : nullptr;
+        if (attr_name_is(c, nm, "section"))           a.section = attr_unquote(c, raw);
+        else if (attr_name_is(c, nm, "weak"))         a.weak = true;
+        else if (attr_name_is(c, nm, "used"))         a.used = true;
+        else if (attr_name_is(c, nm, "noreturn") ||
+                 attr_name_is(c, nm, "_Noreturn"))    a.noreturn = true;
+        else if (attr_name_is(c, nm, "always_inline")) a.always_inline = true;
+        else if (attr_name_is(c, nm, "noinline"))     a.noinline = true;
+        else if (attr_name_is(c, nm, "cold"))         a.cold = true;
+        else if (attr_name_is(c, nm, "hot"))          a.hot = true;
+        else if (attr_name_is(c, nm, "visibility")) {
+            const char *v = attr_unquote(c, raw);
+            a.have_vis = true;
+            if (v && strcmp(v, "hidden") == 0)         a.vis = CM_VIS_HIDDEN;
+            else if (v && strcmp(v, "protected") == 0) a.vis = CM_VIS_PROTECTED;
+            else                                       a.vis = CM_VIS_DEFAULT;
+        }
+    }
+    return a;
+}
+
 // A callee value referencing a function `f`: a CM_VAL_GLOBAL pointer carrying a
 // cm_global stub named after the function (mirrors the IR text round-trip path).
 static const cm_value *cm_func_ref(cm_lower_ctx *c, cm_func *f) {
@@ -294,6 +374,20 @@ static const cm_value *cm_func_ref(cm_lower_ctx *c, cm_func *f) {
 static uint32_t fe_align_of(cm_lower_ctx *c, cm_fe_type *t);
 static const cm_type *map_type(cm_lower_ctx *c, cm_fe_type *t, cm_ast_node *node);
 static bool lower_eval_iconst(cm_lower_ctx *c, cm_ast_node *e, int64_t *out);
+
+// Volatile access flag for a scalar load/store of the lvalue expression `e`
+// (MMIO-critical: docs/04). A volatile-qualified object's accesses must carry
+// CM_FLAG_VOLATILE so the optimizer (mem2reg/gvn/licm/dce) treats them as
+// barriers and never elides/reorders/coalesces them. The qualifier may sit on
+// the object's own type or be reached through a typedef, so query the merged
+// qualifier set (cm_type_quals_of desugars typedefs and merges quals). An
+// _Atomic-qualified object is likewise never speculated, so it implies the
+// volatile barrier here as well. Returns CM_FLAG_VOLATILE or 0.
+static uint32_t lower_access_volatile(cm_lower_ctx *c, cm_ast_node *e) {
+    if (!e || !e->type) return 0u;
+    uint8_t q = cm_type_quals_of(c->types, e->type);
+    return (q & (CM_QUAL_VOLATILE | CM_QUAL_ATOMIC)) ? CM_FLAG_VOLATILE : 0u;
+}
 
 // Resolve a DECLREF name that is NOT a local binding to a module-level object:
 // an already-emitted global, a defined/declared function, or (failing both) a
@@ -948,6 +1042,17 @@ static cm_ast_node *kid(cm_ast_node *n, uint32_t i) {
     return (n && i < n->kid_count) ? n->kids[i] : nullptr;
 }
 
+// The initializer kid of a var-decl, skipping the trailing CM_AST_ATTR_LIST that
+// the parser attaches for applied attributes (slice 3b). Returns null when the
+// declaration has no initializer.
+static cm_ast_node *decl_init_kid(cm_ast_node *vd) {
+    if (!vd) return nullptr;
+    for (uint32_t i = 0; i < vd->kid_count; i++)
+        if (vd->kids[i] && vd->kids[i]->kind != CM_AST_ATTR_LIST)
+            return vd->kids[i];
+    return nullptr;
+}
+
 // Apply a plain arithmetic/bitwise/shift binary op to two already-lowered
 // values. `op` is the BASE operator token (CM_TOK_PLUS, ..., CM_TOK_RSHIFT);
 // `flt`/`sgn` select fp vs int and signed vs unsigned. Returns null (and emits a
@@ -1302,7 +1407,8 @@ static const cm_value *lower_unary(cm_lower_ctx *c, cm_ast_node *e) {
             // never load a whole array/struct into an SSA value.
             if (oty->kind == CM_TY_ARRAY || oty->kind == CM_TY_STRUCT)
                 return addr;
-            return cm_build_load(c->b, oty, addr, al, 0);
+            return cm_build_load(c->b, oty, addr, al,
+                                 lower_access_volatile(c, e));
         }
         case CM_TOK_PLUS:                  // unary + : value unchanged
             return lower_rvalue(c, sub);
@@ -1344,7 +1450,8 @@ static const cm_value *lower_unary(cm_lower_ctx *c, cm_ast_node *e) {
             const cm_type *oty; uint32_t al;
             const cm_value *addr = lower_lvalue(c, sub, &oty, &al);
             if (!addr || !oty) return nullptr;
-            const cm_value *cur = cm_build_load(c->b, oty, addr, al, 0);
+            uint32_t vf = lower_access_volatile(c, sub);
+            const cm_value *cur = cm_build_load(c->b, oty, addr, al, vf);
             if (!cur) return nullptr;
 
             bool dec = (op == CM_TOK_MINUSMINUS);
@@ -1377,7 +1484,7 @@ static const cm_value *lower_unary(cm_lower_ctx *c, cm_ast_node *e) {
                 }
             }
             if (!res) return nullptr;
-            cm_build_store(c->b, res, addr, al, 0);
+            cm_build_store(c->b, res, addr, al, vf);
             return e->u.unary.is_postfix ? cur : res;
         }
         default:
@@ -1390,6 +1497,127 @@ static const cm_value *lower_unary(cm_lower_ctx *c, cm_ast_node *e) {
 // Lower a GNU __builtin_* intrinsic that sema typed but did not fold (the call
 // still carries its __builtin_ name). Returns a value, or sets *handled=false to
 // fall through to an ordinary call (covers __builtin names aliased to libc fns).
+static const cm_value *lower_atomic(cm_lower_ctx *c, cm_ast_node *e,
+                                    const char *nm, size_t nlen, bool *handled);
+
+// __builtin_return_address(0)/__builtin_frame_address(0): read the current
+// frame's saved return address ([fp+8]) or frame pointer (fp) via a standard GNU
+// inline-asm with a single register output and a verbatim instruction string.
+// Reuses the existing inline-asm register-allocation + assembly path (no new
+// opcode, so self-host stays byte-identical). Returns a void* value.
+static const cm_value *lower_frame_addr(cm_lower_ctx *c, bool want_return) {
+    bool x86 = (c->target->id == CM_TARGET_X86_64_LINUX);
+    const cm_type *pty = cm_ty_ptr(c->module, 0);
+    // Read the frame pointer into a register via a simple reg-to-reg inline asm
+    // (avoids a memory-operand template the inline-asm assembler may not parse).
+    cm_value *slot = cm_build_alloca(c->b, pty, nullptr, 8);
+    const char *templ = x86 ? "movq %%rbp, %0" : "mov %0, x29";
+    cm_asm_constraint *cons = cm_arena_alloc(c->arena,
+        sizeof *cons, alignof(cm_asm_constraint));
+    cons[0] = (cm_asm_constraint){ .str = "=r", .type = pty,
+                                   .is_output = true, .tied_to = -1 };
+    const cm_value *ops[1] = { slot };
+    cm_ir_asm *ia = cm_arena_alloc(c->arena, sizeof *ia, alignof(cm_ir_asm));
+    *ia = (cm_ir_asm){ .templ = cm_arena_strdup(c->arena, templ),
+                       .constraints = cons, .nconstraints = 1, .noutputs = 1,
+                       .is_volatile = true };
+    cm_build_inline_asm(c->b, ia, ops, 1);
+    const cm_value *fp = cm_build_load(c->b, pty, slot, 8, 0);
+    if (!want_return) return fp;
+    // return_address(0): the saved return address lives one pointer above the
+    // frame pointer (x86 [rbp+8]; aarch64 [x29+8]). GEP + load in plain IR.
+    const cm_type *i8 = cm_ty_int(c->module, 8);
+    const cm_value *off = cm_const_int_u64(c->module, cm_ty_int(c->module, 64), 8);
+    const cm_value *idx[1] = { off };
+    const cm_value *ra_ptr = cm_build_gep(c->b, i8, fp, idx, 1, 0);
+    return cm_build_load(c->b, pty, ra_ptr, 8, 0);
+}
+
+// Loop-based bit-builtin lowering. The fully-unrolled select-chain form (one
+// SELECT per bit position, all simultaneously live) produced O(width) live SSA
+// values per builtin, so 8+ bit-builtins in one function exhausted aarch64's
+// register file (a guest SIGSEGV). Instead we emit a single counted loop whose
+// accumulator and induction variable live in stack slots (mem2reg promotes them
+// to one phi each) — register pressure is O(1) regardless of how many of these
+// appear in a function. `kind`: 0=popcount, 1=ffs, 2=clz, 3=ctz.
+static const cm_value *lower_bitcount_loop(cm_lower_ctx *c, const cm_value *x,
+                                           uint32_t w, int kind) {
+    const cm_type *iw  = cm_ty_int(c->module, w);
+    const cm_type *i32 = cm_ty_int(c->module, 32);
+    // Stack slots: acc (the result-so-far) and i (the loop index 0..w-1).
+    cm_value *acc = cm_build_alloca(c->b, i32, nullptr, 4);
+    cm_value *iv  = cm_build_alloca(c->b, i32, nullptr, 4);
+    // popcount/ffs/ctz scan low->high; clz scans high->low (so the *last* set bit
+    // we record is the most-significant). Initial acc: popcount 0; ffs/clz/ctz w
+    // (ffs: 0-if-none via +1 offset handled below; clz/ctz: width-if-none, but
+    // ffs sentinel is 0). Use: popcount acc=0; ffs acc=0; clz acc=w; ctz acc=w.
+    uint32_t acc0 = (kind == 0 || kind == 1) ? 0u : w;
+    cm_build_store(c->b, cm_const_int_u64(c->module, i32, acc0), acc, 4, 0);
+    cm_build_store(c->b, cm_const_int_u64(c->module, i32, 0), iv, 4, 0);
+
+    cm_block *head = mk_block(c, "bit.head");
+    cm_block *body = mk_block(c, "bit.body");
+    cm_block *cont = mk_block(c, "bit.end");
+    cm_build_br(c->b, head);
+
+    // head: while (i < w)
+    cm_builder_set_insert(c->b, head);
+    const cm_value *icur = cm_build_load(c->b, i32, iv, 4, 0);
+    const cm_value *lt = cm_build_icmp(c->b, CM_ICMP_ULT, icur,
+                                       cm_const_int_u64(c->module, i32, w));
+    cm_build_condbr(c->b, lt, body, cont);
+
+    // body: test bit i; update acc per kind; i++
+    cm_builder_set_insert(c->b, body);
+    const cm_value *i_b = cm_build_load(c->b, i32, iv, 4, 0);
+    const cm_value *sh = (w > 32u)
+        ? cm_build_cast(c->b, CM_OP_ZEXT, i_b, iw)
+        : (w < 32u ? cm_build_cast(c->b, CM_OP_TRUNC, i_b, iw) : i_b);
+    const cm_value *bit = cm_build_and(c->b, cm_build_lshr(c->b, x, sh, 0),
+                                       cm_const_int_u64(c->module, iw, 1));
+    const cm_value *set = cm_build_icmp(c->b, CM_ICMP_NE, bit,
+                                        cm_const_int_u64(c->module, iw, 0));
+    const cm_value *a_b = cm_build_load(c->b, i32, acc, 4, 0);
+    const cm_value *newacc = a_b;
+    switch (kind) {
+        case 0: // popcount: acc += (bit set)
+            newacc = cm_build_add(c->b, a_b,
+                cm_build_cast(c->b, CM_OP_ZEXT, set, i32), 0);
+            break;
+        case 1: // ffs: first low set bit -> i+1; keep first only (acc still 0)
+        case 3: // ctz: first low set bit -> i; keep first only (acc still w)
+        {
+            uint32_t sentinel = (kind == 1) ? 0u : w;
+            const cm_value *unset = cm_build_icmp(c->b, CM_ICMP_EQ, a_b,
+                cm_const_int_u64(c->module, i32, sentinel));
+            const cm_value *take = cm_build_and(c->b,
+                cm_build_cast(c->b, CM_OP_ZEXT, set, i32),
+                cm_build_cast(c->b, CM_OP_ZEXT, unset, i32));
+            const cm_value *takeb = cm_build_icmp(c->b, CM_ICMP_NE, take,
+                cm_const_int_u64(c->module, i32, 0));
+            const cm_value *val = (kind == 1)
+                ? cm_build_add(c->b, i_b, cm_const_int_u64(c->module, i32, 1), 0)
+                : i_b;
+            newacc = cm_build_select(c->b, takeb, val, a_b);
+            break;
+        }
+        case 2: // clz: last (highest) set bit wins -> acc = w-1-i each time set
+            newacc = cm_build_select(c->b, set,
+                cm_build_sub(c->b,
+                    cm_const_int_u64(c->module, i32, w - 1), i_b, 0), a_b);
+            break;
+        default: break;
+    }
+    cm_build_store(c->b, newacc, acc, 4, 0);
+    const cm_value *inext = cm_build_add(c->b, i_b,
+        cm_const_int_u64(c->module, i32, 1), 0);
+    cm_build_store(c->b, inext, iv, 4, 0);
+    cm_build_br(c->b, head);
+
+    cm_builder_set_insert(c->b, cont);
+    return cm_build_load(c->b, i32, acc, 4, 0);
+}
+
 static const cm_value *lower_builtin(cm_lower_ctx *c, cm_ast_node *e,
                                      const char *b, size_t blen, bool *handled) {
     *handled = true;
@@ -1444,45 +1672,20 @@ static const cm_value *lower_builtin(cm_lower_ctx *c, cm_ast_node *e,
     if (BIS("popcount") || BIS("popcountl") || BIS("popcountll")) {
         uint32_t w = BIS("popcount") ? 32u : 64u;
         const cm_type *iw = cm_ty_int(c->module, w);
-        const cm_type *i32 = cm_ty_int(c->module, 32);
         const cm_value *x = nargs >= 1 ? lower_rvalue(c, kid(e, 1)) : nullptr;
         if (!x) { lower_errf(c, e, "popcount (operand)"); return nullptr; }
         if (cm_value_type(x) != iw) x = cm_build_cast(c->b, CM_OP_ZEXT, x, iw);
-        // count = sum of bits via shift-and-add loop unrolled across the width;
-        // each bit is isolated at width `iw` then narrowed/extended to i32 before
-        // accumulation so the result type is a plain int regardless of operand w.
-        const cm_value *cnt = cm_const_int_u64(c->module, i32, 0);
-        for (uint32_t i = 0; i < w; i++) {
-            const cm_value *sh = cm_const_int_u64(c->module, iw, i);
-            const cm_value *bit = cm_build_lshr(c->b, x, sh, 0);
-            bit = cm_build_and(c->b, bit, cm_const_int_u64(c->module, iw, 1));
-            if (w > 32u) bit = cm_build_cast(c->b, CM_OP_TRUNC, bit, i32);
-            else if (w < 32u) bit = cm_build_cast(c->b, CM_OP_ZEXT, bit, i32);
-            cnt = cm_build_add(c->b, cnt, bit, 0);
-        }
-        return cnt;
+        return lower_bitcount_loop(c, x, w, /*popcount*/0);
     }
 
     // ffs(x): index (1-based) of least-significant set bit, 0 if x==0.
     if (BIS("ffs") || BIS("ffsl") || BIS("ffsll")) {
         uint32_t w = BIS("ffs") ? 32u : 64u;
         const cm_type *iw = cm_ty_int(c->module, w);
-        const cm_type *i32 = cm_ty_int(c->module, 32);
         const cm_value *x = nargs >= 1 ? lower_rvalue(c, kid(e, 1)) : nullptr;
         if (!x) { lower_errf(c, e, "ffs (operand)"); return nullptr; }
         if (cm_value_type(x) != iw) x = cm_build_cast(c->b, CM_OP_SEXT, x, iw);
-        // res = 0; for i in [w-1..0]: if bit i set, res = i+1 (select-chain).
-        const cm_value *res = cm_const_int_u64(c->module, i32, 0);
-        for (uint32_t k = w; k-- > 0;) {
-            const cm_value *sh = cm_const_int_u64(c->module, iw, k);
-            const cm_value *bit = cm_build_lshr(c->b, x, sh, 0);
-            bit = cm_build_and(c->b, bit, cm_const_int_u64(c->module, iw, 1));
-            const cm_value *set = cm_build_icmp(c->b, CM_ICMP_NE, bit,
-                                                cm_const_int_u64(c->module, iw, 0));
-            res = cm_build_select(c->b, set,
-                                  cm_const_int_u64(c->module, i32, k + 1), res);
-        }
-        return res;
+        return lower_bitcount_loop(c, x, w, /*ffs*/1);
     }
 
     // clz(x): leading zeros (x != 0). ctz(x): trailing zeros (x != 0).
@@ -1491,49 +1694,247 @@ static const cm_value *lower_builtin(cm_lower_ctx *c, cm_ast_node *e,
         bool is_clz = b[0] == 'c' && b[1] == 'l';
         uint32_t w = (BIS("clz") || BIS("ctz")) ? 32u : 64u;
         const cm_type *iw = cm_ty_int(c->module, w);
-        const cm_type *i32 = cm_ty_int(c->module, 32);
         const cm_value *x = nargs >= 1 ? lower_rvalue(c, kid(e, 1)) : nullptr;
         if (!x) { lower_errf(c, e, "clz/ctz (operand)"); return nullptr; }
         if (cm_value_type(x) != iw) x = cm_build_cast(c->b, CM_OP_ZEXT, x, iw);
-        // Scan bit positions; record the position of the relevant extreme set bit.
-        // clz: result = w-1 - (index of highest set bit). ctz: index of lowest.
-        const cm_value *res = cm_const_int_u64(c->module, i32, w);
-        if (is_clz) {
-            for (uint32_t k = 0; k < w; k++) {     // highest set bit wins (last)
-                const cm_value *sh = cm_const_int_u64(c->module, iw, k);
-                const cm_value *bit = cm_build_and(c->b,
-                    cm_build_lshr(c->b, x, sh, 0),
-                    cm_const_int_u64(c->module, iw, 1));
-                const cm_value *set = cm_build_icmp(c->b, CM_ICMP_NE, bit,
-                                       cm_const_int_u64(c->module, iw, 0));
-                res = cm_build_select(c->b, set,
-                        cm_const_int_u64(c->module, i32, w - 1 - k), res);
-            }
-        } else {
-            for (uint32_t k = w; k-- > 0;) {       // lowest set bit wins (last)
-                const cm_value *sh = cm_const_int_u64(c->module, iw, k);
-                const cm_value *bit = cm_build_and(c->b,
-                    cm_build_lshr(c->b, x, sh, 0),
-                    cm_const_int_u64(c->module, iw, 1));
-                const cm_value *set = cm_build_icmp(c->b, CM_ICMP_NE, bit,
-                                       cm_const_int_u64(c->module, iw, 0));
-                res = cm_build_select(c->b, set,
-                        cm_const_int_u64(c->module, i32, k), res);
-            }
-        }
-        return res;
+        return lower_bitcount_loop(c, x, w, is_clz ? /*clz*/2 : /*ctz*/3);
     }
 
-    // return_address / frame_address: not modeled; yield a null void* (valid for
-    // the common __builtin_return_address(0) "best effort" kernel uses at -O0).
+    // alloca(size): a dynamic stack allocation. cm_build_alloca with a runtime
+    // `count` of i8 elements yields a pointer to `size` bytes whose lifetime is
+    // the enclosing function (GCC __builtin_alloca semantics). The backends model
+    // this as a frame region; dynamic-count allocas grow the frame.
+    if (BIS("alloca")) {
+        const cm_value *n = nargs >= 1 ? lower_rvalue(c, kid(e, 1)) : nullptr;
+        if (!n) { lower_errf(c, e, "alloca (size)"); return nullptr; }
+        const cm_type *i8 = cm_ty_int(c->module, 8);
+        cm_value *p = cm_build_alloca(c->b, i8, n, 16);
+        return p;
+    }
+
+    // return_address(0)/frame_address(0): the current frame's saved return
+    // address / frame pointer, read via a GNU inline-asm carrier that the existing
+    // asm machinery register-allocates and the encoders emit verbatim:
+    //   x86_64:  mov %0, [rbp+8]  (ret) / mov %0, rbp  (frame)
+    //   aarch64: ldr %0, [x29,#8] (ret) / mov %0, x29  (frame)
+    // Non-zero levels are best-effort null (cm does not walk caller frames).
     if (BIS("return_address") || BIS("frame_address")) {
+        int64_t lvl = 0;
+        bool lvl_const = nargs >= 1 && lower_eval_iconst(c, kid(e, 1), &lvl);
         for (uint32_t i = 0; i < nargs; i++) (void)lower_rvalue(c, kid(e, i + 1));
-        return cm_const_null(c->module, cm_ty_ptr(c->module, 0));
+        if (!lvl_const || lvl != 0)
+            return cm_const_null(c->module, cm_ty_ptr(c->module, 0));
+        const cm_value *r = lower_frame_addr(c, BIS("return_address"));
+        return r ? r : cm_const_null(c->module, cm_ty_ptr(c->module, 0));
     }
 
     #undef BIS
     *handled = false;
     return nullptr;
+}
+
+// ---------------------------------------------------------------------------
+// Atomic builtins (__atomic_* / __sync_*) -> real atomic machine instructions.
+//
+// cm carries the lock-free atomic operation as a CM_OP_INLINE_ASM block whose
+// template begins with the private sentinel byte 0x01 followed by an ASCII
+// descriptor "<mnemonic>,<size>,<order>". The integrated object encoders (x86
+// and arm64) recognize that sentinel and emit the exact atomic byte/word
+// sequence (x86: lock-prefixed xadd/cmpxchg/xchg + mfence; aarch64: ldaxr/stlxr
+// retry loops + dmb) using the post-register-allocation registers assigned to
+// the block's operands. Modeling them as inline-asm reuses the existing
+// operand-liveness, register-allocation, and serialization machinery without a
+// new IR opcode (so self-host stays byte-identical).
+//
+// Operand convention (outputs first, then inputs), all "=r"/"r" general regs:
+//   out[0] : result destination POINTER (the op's return value is stored here)
+//   out[1] : a scratch destination POINTER (CAS-loop temporary; ignored result)
+//   in[0]  : the target object POINTER
+//   in[1]  : the value operand (add/sub/and/or/xor/exchange/store/cas-desired)
+//   in[2]  : the compare/expected value (compare-exchange only)
+// Forms that take no value (load) or no result (store/fence) omit those.
+//
+// `order` is the C11 memory_order (0 relaxed .. 5 seq_cst); unknown/non-constant
+// orders are treated as seq_cst (a valid strengthening — never weaker).
+struct atom_desc { const char *mnem; bool need_val; bool need_cmp;
+                   bool has_result; bool ret_void; };
+
+// Append a literal "=r"/"r" operand (a fresh temp slot's address for outputs,
+// a value for inputs) to the growing inline-asm operand arrays.
+static int32_t atom_const_order(cm_lower_ctx *c, cm_ast_node *e, uint32_t idx) {
+    if (idx >= e->kid_count) return 5;          // missing -> seq_cst
+    int64_t v;
+    if (lower_eval_iconst(c, kid(e, idx), &v) && v >= 0 && v <= 5) return (int32_t)v;
+    return 5;                                    // non-constant -> seq_cst
+}
+
+static const cm_value *lower_atomic(cm_lower_ctx *c, cm_ast_node *e,
+                                    const char *nm, size_t nlen, bool *handled) {
+    *handled = true;
+    bool is_sync = nlen > 7 && memcmp(nm, "__sync_", 7) == 0;
+    const char *b = is_sync ? nm + 7 : nm + 9;
+    size_t blen = is_sync ? nlen - 7 : nlen - 9;
+    #define AM(lit) (blen == sizeof(lit) - 1 && memcmp(b, lit, blen) == 0)
+
+    // Standalone fences: no memory operand.
+    const char *fence_mnem = nullptr;
+    int32_t fence_ord = 5;
+    if (!is_sync && (AM("thread_fence") || AM("signal_fence"))) {
+        fence_mnem = AM("signal_fence") ? "sfence_compiler" : "fence";
+        fence_ord = atom_const_order(c, e, 1);
+    } else if (is_sync && AM("synchronize")) {
+        fence_mnem = "fence"; fence_ord = 5;
+    }
+    if (fence_mnem) {
+        char templ[48];
+        (void)snprintf(templ, sizeof templ, "\x01%s,%d,%d", fence_mnem, 8, fence_ord);
+        cm_ir_asm *ia = cm_arena_alloc(c->arena, sizeof *ia, alignof(cm_ir_asm));
+        *ia = (cm_ir_asm){ .templ = cm_arena_strdup(c->arena, templ),
+                           .is_volatile = true };
+        static const char *memclob[1] = { "memory" };
+        ia->clobbers = memclob; ia->nclobbers = 1;
+        cm_build_inline_asm(c->b, ia, nullptr, 0);
+        return nullptr;
+    }
+
+    // The object pointer is arg 1; its pointee size sets the access width.
+    cm_ast_node *parg = e->kid_count > 1 ? kid(e, 1) : nullptr;
+    const cm_value *ptr = parg ? lower_rvalue(c, parg) : nullptr;
+    if (!ptr) { lower_errf(c, e, "atomic (pointer operand)"); return nullptr; }
+    cm_fe_type *pf = parg && parg->type ? cm_type_canonical(c->types, parg->type)
+                                        : nullptr;
+    cm_fe_type *vfe = (pf && pf->kind == CM_TYPE_POINTER) ? pf->u.ptr.pointee : nullptr;
+    const cm_type *vty = vfe ? map_type(c, vfe, e) : cm_ty_int(c->module, 32);
+    if (!vty || vty->kind != CM_TY_INT) vty = cm_ty_int(c->module, 32);
+    uint32_t sz = vty->u.i.bits / 8u; if (sz == 0 || sz > 8) sz = 4;
+    uint32_t al = vfe ? fe_align_of(c, vfe) : sz;
+
+    // Classify the operation -> (mnemonic, operand needs). `fetch`/`sync`
+    // semantics differ only in whether the OLD (fetch_*) or NEW (*_fetch) value
+    // is returned; the encoder uses the same RMW and adjusts the returned value.
+    struct atom_desc d = { .has_result = true };
+    bool ret_new = false;          // *_fetch / __sync_*_and_fetch return new value
+    if (AM("load") || AM("load_n"))           { d.mnem = "ld"; }
+    else if (AM("store") || AM("store_n"))    { d.mnem = "st"; d.need_val = true;
+                                                d.has_result = false; d.ret_void = true; }
+    else if (AM("exchange_n") || AM("lock_test_and_set"))
+                                              { d.mnem = "xchg"; d.need_val = true; }
+    else if (AM("fetch_add")  || AM("fetch_and_add"))  { d.mnem = "add"; d.need_val = true; }
+    else if (AM("add_fetch")  || AM("add_and_fetch"))  { d.mnem = "add"; d.need_val = true; ret_new = true; }
+    else if (AM("fetch_sub")  || AM("fetch_and_sub"))  { d.mnem = "sub"; d.need_val = true; }
+    else if (AM("sub_fetch")  || AM("sub_and_fetch"))  { d.mnem = "sub"; d.need_val = true; ret_new = true; }
+    else if (AM("fetch_and")  || AM("fetch_and_and"))  { d.mnem = "and"; d.need_val = true; }
+    else if (AM("and_fetch")  || AM("and_and_fetch"))  { d.mnem = "and"; d.need_val = true; ret_new = true; }
+    else if (AM("fetch_or")   || AM("fetch_and_or"))   { d.mnem = "or";  d.need_val = true; }
+    else if (AM("or_fetch")   || AM("or_and_fetch"))   { d.mnem = "or";  d.need_val = true; ret_new = true; }
+    else if (AM("fetch_xor")  || AM("fetch_and_xor"))  { d.mnem = "xor"; d.need_val = true; }
+    else if (AM("xor_fetch")  || AM("xor_and_fetch"))  { d.mnem = "xor"; d.need_val = true; ret_new = true; }
+    else if (AM("compare_exchange_n") || AM("compare_exchange"))
+                                              { d.mnem = "cas"; d.need_val = true; d.need_cmp = true; }
+    else if (AM("bool_compare_and_swap"))     { d.mnem = "casb"; d.need_val = true; d.need_cmp = true; }
+    else if (AM("val_compare_and_swap"))      { d.mnem = "casv"; d.need_val = true; d.need_cmp = true; }
+    else if (AM("lock_release"))              { d.mnem = "st"; d.has_result = false; d.ret_void = true; }
+    else { *handled = false; return nullptr; }
+
+    // Memory order: __sync_* are always full barriers (seq_cst); __atomic_* take
+    // an order argument whose position is the LAST integer argument.
+    int32_t ord = 5;
+    if (!is_sync) {
+        uint32_t oidx = e->kid_count - 1;   // last arg is the (success) order
+        if (d.mnem[0] == 'c' && d.mnem[1] == 'a' && d.mnem[2] == 's' &&
+            !d.mnem[3] /* "cas" with weak+two orders */ )
+            oidx = e->kid_count >= 3 ? e->kid_count - 2 : e->kid_count - 1;
+        ord = atom_const_order(c, e, oidx);
+    }
+
+    // Gather the value / compare operands (already typed to the access width by
+    // sema for the *_n / __sync forms; coerce defensively to vty).
+    const cm_value *val = nullptr, *cmpv = nullptr; const cm_value *expp = nullptr;
+    if (d.mnem[0]=='c' && d.mnem[1]=='a' && d.mnem[2]=='s') {
+        // CAS forms. __atomic_compare_exchange_n(ptr, &expected, desired, weak,
+        // succ, fail) -> bool. __sync_*_compare_and_swap(ptr, old, new).
+        if (!is_sync && !d.mnem[3]) {
+            expp = e->kid_count > 2 ? lower_rvalue(c, kid(e, 2)) : nullptr;  // &expected
+            val  = e->kid_count > 3 ? lower_rvalue(c, kid(e, 3)) : nullptr;  // desired
+        } else {
+            cmpv = e->kid_count > 2 ? lower_rvalue(c, kid(e, 2)) : nullptr;  // old
+            val  = e->kid_count > 3 ? lower_rvalue(c, kid(e, 3)) : nullptr;  // new
+        }
+    } else if (d.need_val) {
+        val = e->kid_count > 2 ? lower_rvalue(c, kid(e, 2)) : nullptr;
+    }
+    if (d.need_val && !val) { lower_errf(c, e, "atomic (value operand)"); return nullptr; }
+
+    // Build the inline-asm carrier. Allocate result/scratch temp slots.
+    const cm_value *res_slot = nullptr, *scr_slot = nullptr;
+    const cm_type *i64 = cm_ty_int(c->module, 64);
+    if (d.has_result) res_slot = cm_build_alloca(c->b, vty, nullptr, al ? al : sz);
+    scr_slot = cm_build_alloca(c->b, i64, nullptr, 8);   // CAS-loop scratch
+
+    uint32_t no = (d.has_result ? 1u : 0u) + 1u;         // result? + scratch
+    // inputs: ptr, [val], [cmpv | expp]
+    uint32_t ni = 1u + (val ? 1u : 0u) + ((cmpv || expp) ? 1u : 0u);
+    uint32_t ncon = no + ni;
+    cm_asm_constraint *cons = cm_arena_alloc(c->arena,
+        (size_t)ncon * sizeof *cons, alignof(cm_asm_constraint));
+    const cm_value **ops = cm_arena_alloc(c->arena,
+        (size_t)ncon * sizeof(const cm_value *), alignof(const cm_value *));
+    // On x86 the atomic byte emitter expects each operand in a FIXED register so
+    // the post-RA encoding is unambiguous (RAX is the cmpxchg accumulator and is
+    // clobbered): ptr->RDI ("D"), value->RSI ("S"), expected/compare->RDX ("d").
+    // arm64 ignores these letters and uses the generic vreg the operand carries.
+    // RESULT->RCX ("=c"), ptr->RDI ("D"), value->RSI ("S"), compare->RDX ("d");
+    // RAX (accumulator) and R11 (scratch) are clobbered. All five distinct and
+    // none is RAX/R11, so the encoder's fixed-register sequence is unambiguous.
+    bool x86 = (c->target->id == CM_TARGET_X86_64_LINUX);
+    const char *rc = x86 ? "=c" : "=r";      // result
+    const char *pc = x86 ? "rD" : "r";       // ptr
+    const char *vc = x86 ? "rS" : "r";       // value
+    const char *cc = x86 ? "rd" : "r";       // compare/expected
+    uint32_t k = 0;
+    if (d.has_result) {
+        cons[k] = (cm_asm_constraint){ .str = rc, .type = vty, .is_output = true, .tied_to = -1 };
+        ops[k++] = res_slot;
+    }
+    cons[k] = (cm_asm_constraint){ .str = "=r", .type = i64, .is_output = true, .tied_to = -1 };
+    ops[k++] = scr_slot;
+    cons[k] = (cm_asm_constraint){ .str = pc, .type = cm_ty_ptr(c->module, 0), .tied_to = -1 };
+    ops[k++] = ptr;
+    if (val)  { cons[k] = (cm_asm_constraint){ .str = vc, .type = vty, .tied_to = -1 }; ops[k++] = val; }
+    if (cmpv || expp) {
+        cons[k] = (cm_asm_constraint){ .str = cc, .type = expp ? cm_ty_ptr(c->module,0) : vty, .tied_to = -1 };
+        ops[k++] = expp ? expp : cmpv;
+    }
+
+    char templ[64];
+    (void)snprintf(templ, sizeof templ, "\x01%s%s,%u,%d",
+                   d.mnem, ret_new ? "+" : "", sz, ord);
+    cm_ir_asm *ia = cm_arena_alloc(c->arena, sizeof *ia, alignof(cm_ir_asm));
+    *ia = (cm_ir_asm){ .templ = cm_arena_strdup(c->arena, templ),
+                       .constraints = cons, .nconstraints = ncon, .noutputs = no,
+                       .is_volatile = true };
+    // Target-specific scratch clobbers so the allocator holds no live value in the
+    // registers the atomic byte/word emitter uses as fixed temps. x86: RAX (the
+    // cmpxchg accumulator) + R11 (relocation scratch). arm64: x17 (LL/SC status)
+    // and x16 (CAS store-status; also the isel output-writeback temp, used only
+    // after this block). "memory" forbids reordering loads/stores across the op.
+    static const char *clob_x86[3]  = { "memory", "ax", "r11" };
+    static const char *clob_a64[3]  = { "memory", "x16", "x17" };
+    ia->clobbers = x86 ? clob_x86 : clob_a64; ia->nclobbers = 3;
+    cm_build_inline_asm(c->b, ia, ops, ncon);
+
+    // The expression value: load the result temp. For void ops, nothing.
+    if (d.ret_void) return nullptr;
+    const cm_type *rt = e->type ? map_type(c, e->type, e) : vty;
+    const cm_value *r = cm_build_load(c->b, vty, res_slot, al ? al : sz, 0);
+    if (rt && rt != vty && rt->kind == CM_TY_INT && r) {
+        r = (rt->u.i.bits < vty->u.i.bits)
+            ? cm_build_cast(c->b, CM_OP_TRUNC, r, rt)
+            : (rt->u.i.bits > vty->u.i.bits)
+                ? cm_build_cast(c->b, CM_OP_ZEXT, r, rt) : r;
+    }
+    #undef AM
+    return r;
 }
 
 static const cm_value *lower_call(cm_lower_ctx *c, cm_ast_node *e) {
@@ -1553,6 +1954,13 @@ static const cm_value *lower_call(cm_lower_ctx *c, cm_ast_node *e) {
             if (nm && nl > 10 && memcmp(nm, "__builtin_", 10) == 0) {
                 bool handled = false;
                 const cm_value *r = lower_builtin(c, e, nm + 10, nl - 10, &handled);
+                if (handled) return r;
+            }
+            // Atomic builtins (__atomic_* / __sync_*): emit real atomic insns.
+            if (nm && ((nl > 9 && memcmp(nm, "__atomic_", 9) == 0) ||
+                       (nl > 7 && memcmp(nm, "__sync_", 7) == 0))) {
+                bool handled = false;
+                const cm_value *r = lower_atomic(c, e, nm, nl, &handled);
                 if (handled) return r;
             }
         }
@@ -1950,12 +2358,14 @@ static const cm_value *lower_rvalue(cm_lower_ctx *c, cm_ast_node *e) {
                 // the consuming context, e.g. struct assignment), never loaded.
                 if (obj_ty && (obj_ty->kind == CM_TY_ARRAY ||
                                obj_ty->kind == CM_TY_STRUCT)) return addr;
-                return cm_build_load(c->b, obj_ty, addr, al, 0);
+                return cm_build_load(c->b, obj_ty, addr, al,
+                                     lower_access_volatile(c, e));
             }
             if (bd->obj_ty && (bd->obj_ty->kind == CM_TY_ARRAY ||
                                bd->obj_ty->kind == CM_TY_STRUCT))
                 return bd->slot;   // aggregate rvalue == its address
-            return cm_build_load(c->b, bd->obj_ty, bd->slot, bd->align, 0);
+            return cm_build_load(c->b, bd->obj_ty, bd->slot, bd->align,
+                                 lower_access_volatile(c, e));
         }
         case CM_AST_IMPLICIT_CONV: case CM_AST_CAST: {
             // IMPLICIT_CONV wraps its operand as the sole child; an explicit
@@ -1984,7 +2394,8 @@ static const cm_value *lower_rvalue(cm_lower_ctx *c, cm_ast_node *e) {
             // caller (struct assignment) wants its ADDRESS, not a scalar load.
             if (oty->kind == CM_TY_ARRAY || oty->kind == CM_TY_STRUCT)
                 return addr;
-            return cm_build_load(c->b, oty, addr, al, 0);
+            return cm_build_load(c->b, oty, addr, al,
+                                 lower_access_volatile(c, e));
         }
         case CM_AST_ARRAY_SUB: {
             const cm_type *oty; uint32_t al;
@@ -1993,7 +2404,8 @@ static const cm_value *lower_rvalue(cm_lower_ctx *c, cm_ast_node *e) {
             // Aggregate element (array of structs / multidim): yield its address.
             if (oty->kind == CM_TY_ARRAY || oty->kind == CM_TY_STRUCT)
                 return addr;
-            return cm_build_load(c->b, oty, addr, al, 0);
+            return cm_build_load(c->b, oty, addr, al,
+                                 lower_access_volatile(c, e));
         }
         case CM_AST_UNARY:
             return lower_unary(c, e);
@@ -2006,6 +2418,9 @@ static const cm_value *lower_rvalue(cm_lower_ctx *c, cm_ast_node *e) {
             const cm_type *oty; uint32_t al;
             const cm_value *addr = lower_lvalue(c, lhs, &oty, &al);
             if (!addr || !oty) return nullptr;
+            // Volatile MMIO destination: every load/store this assignment emits
+            // through `addr` must carry the volatile barrier flag.
+            uint32_t vf = lower_access_volatile(c, lhs);
 
             if (e->u.binop.op == CM_TOK_EQ) {
                 // Aggregate assignment: byte-copy from the rhs object's address
@@ -2026,7 +2441,7 @@ static const cm_value *lower_rvalue(cm_lower_ctx *c, cm_ast_node *e) {
                 }
                 const cm_value *val = lower_rvalue(c, rhs);
                 if (!val) return nullptr;
-                cm_build_store(c->b, val, addr, al, 0);
+                cm_build_store(c->b, val, addr, al, vf);
                 return val;   // the value of an assignment expression
             }
 
@@ -2038,7 +2453,7 @@ static const cm_value *lower_rvalue(cm_lower_ctx *c, cm_ast_node *e) {
                 lower_errf(c, e, "compound assignment");
                 return nullptr;
             }
-            const cm_value *cur = cm_build_load(c->b, oty, addr, al, 0);
+            const cm_value *cur = cm_build_load(c->b, oty, addr, al, vf);
             const cm_value *rv  = lower_rvalue(c, rhs);
             if (!cur || !rv) return nullptr;
 
@@ -2066,7 +2481,7 @@ static const cm_value *lower_rvalue(cm_lower_ctx *c, cm_ast_node *e) {
                 const cm_value *naddr = cm_build_gep(c->b, et, cur, &iv, 1, 0);
                 if (!naddr) { lower_errf(c, e, "pointer compound assign (gep)");
                               return nullptr; }
-                cm_build_store(c->b, naddr, addr, al, 0);
+                cm_build_store(c->b, naddr, addr, al, vf);
                 return naddr;
             }
 
@@ -2084,7 +2499,7 @@ static const cm_value *lower_rvalue(cm_lower_ctx *c, cm_ast_node *e) {
             }
             const cm_value *res = apply_arith(c, e, base, cur, rv, flt, sgn);
             if (!res) return nullptr;
-            cm_build_store(c->b, res, addr, al, 0);
+            cm_build_store(c->b, res, addr, al, vf);
             return res;
         }
         case CM_AST_COMPOUND_LIT: {
@@ -2642,7 +3057,7 @@ static cm_status lower_static_local(cm_lower_ctx *c, cm_ast_node *vd,
     size_t nl = 0;
     const char *nm = cm_lower_strid(c, vd->u.decl.name, &nl);
     if (!nm) { lower_errf(c, vd, "static local (unnamed)"); return CM_ERR_UNSUPPORTED; }
-    cm_ast_node *init = kid(vd, 0);
+    cm_ast_node *init = decl_init_kid(vd);
 
     // `extern T x;` inside a block with no initializer references a global with
     // external linkage defined elsewhere; bind the name to an external global.
@@ -2746,7 +3161,7 @@ static cm_status lower_var_decl(cm_lower_ctx *c, cm_ast_node *vd) {
     // node nor insert the declared-type conversion (it only folds constant ones).
     // So an untyped scalar initializer is typed here against the declared type,
     // and we convert the lowered value to the object type if they differ.
-    cm_ast_node *init = kid(vd, 0);
+    cm_ast_node *init = decl_init_kid(vd);
     if (init) {
         // Aggregate object: handle copy-init (`= other`) and brace init-lists by
         // byte-copy / member-wise stores, never a scalar load+store of the blob.
@@ -2900,10 +3315,15 @@ static cm_status lower_for(cm_lower_ctx *c, cm_ast_node *s) {
     if (init) {
         if (init->kind == CM_AST_VAR_DECL) {
             CM_TRY(lower_var_decl(c, init));
-        } else if (init->kind == CM_AST_DECL_STMT) {
+        } else if (init->kind == CM_AST_DECL_STMT ||
+                   init->kind == CM_AST_EXPR_STMT) {
+            // The parser wraps an expression for-init (e.g. `for (i = 0; ...)`)
+            // in an EXPR_STMT, not a bare expression; lower it as a statement so
+            // its inner expression is evaluated (value discarded). Declarations
+            // (`for (int i = 0; ...)`) arrive as VAR_DECL/DECL_STMT.
             CM_TRY(lower_stmt(c, init));
         } else {
-            (void)lower_rvalue(c, init);   // expression init (discarded value)
+            (void)lower_rvalue(c, init);   // bare expression init (defensive)
         }
     }
     cm_block *head = mk_block(c, "for.cond");
@@ -3368,8 +3788,12 @@ static cm_status lower_function(cm_lower_ctx *c, cm_ast_node *fd) {
         }
     }
 
+    cm_applied_attrs aa = lower_collect_attrs(c, fd);
+    bool noreturn = aa.noreturn || (fd->u.decl.flags & CM_DECLF_NORETURN) != 0;
+
     cm_linkage link = (fd->u.decl.flags & CM_DECLF_STATIC) ? CM_LINK_INTERNAL
                                                            : CM_LINK_EXTERNAL;
+    if (aa.weak) link = CM_LINK_WEAK;
 
     // Reuse a forward declaration if one already exists for this name.
     cm_func *f = nullptr;
@@ -3383,6 +3807,15 @@ static cm_status lower_function(cm_lower_ctx *c, cm_ast_node *fd) {
         f = cm_func_create(c->module, name, fnty, link, body != nullptr);
         if (!f) { lower_errf(c, fd, "function create"); return CM_ERR_UNSUPPORTED; }
     }
+    // Apply attributes (a later definition's attrs win; declarations merge).
+    if (aa.section)  f->section = aa.section;
+    if (aa.used)     f->used = true;
+    if (noreturn)    f->noreturn = true;
+    if (aa.always_inline) f->always_inline = true;
+    if (aa.noinline) f->noinline = true;
+    if (aa.cold)     f->cold = true;
+    if (aa.hot)      f->hot = true;
+    if (aa.have_vis) f->visibility = aa.vis;
     if (!body) return CM_OK;   // declaration only
 
     // Build the body.
@@ -3779,13 +4212,15 @@ static void lower_global_var(cm_lower_ctx *c, cm_ast_node *vd) {
 
     bool is_static = (vd->u.decl.flags & CM_DECLF_STATIC) != 0;
     bool is_extern = (vd->u.decl.flags & CM_DECLF_EXTERN) != 0;
-    cm_ast_node *init = kid(vd, 0);
+    cm_ast_node *init = decl_init_kid(vd);
 
     // Reuse a global already created by a forward reference, else create one.
     cm_global *g = nullptr;
     for (cm_global *it = c->module->globals; it; it = it->next)
         if (it->name && strcmp(it->name, nm) == 0) { g = it; break; }
+    cm_applied_attrs aa = lower_collect_attrs(c, vd);
     cm_linkage link = is_static ? CM_LINK_INTERNAL : CM_LINK_EXTERNAL;
+    if (aa.weak) link = CM_LINK_WEAK;
     if (!g) {
         g = cm_global_create(c->module, nm, obj, link, false);
         if (!g) return;
@@ -3793,6 +4228,9 @@ static void lower_global_var(cm_lower_ctx *c, cm_ast_node *vd) {
         g->type = obj; g->linkage = link;
     }
     g->align = al;
+    if (aa.section)  g->section = aa.section;
+    if (aa.used)     g->used = true;
+    if (aa.have_vis) g->visibility = aa.vis;
 
     // `extern T x;` with no initializer is a pure declaration (no storage here);
     // anything else (tentative, static, or initialized) is a definition.

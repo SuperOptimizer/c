@@ -364,6 +364,8 @@ static void put_global_header(cm_bytes *o, ty_tab *tt, const cm_global *g) {
     cm_put_u8(o, g->is_constant ? 1u : 0u);
     cm_put_u8(o, g->is_declaration ? 1u : 0u);
     cm_put_u32le(o, g->align);
+    put_optstr(o, g->section);          // slice 3b: __attribute__((section))
+    cm_put_u8(o, g->used ? 1u : 0u);    // __attribute__((used))
 }
 
 static void put_func_header(cm_bytes *o, ty_tab *tt, const cm_func *f) {
@@ -375,6 +377,14 @@ static void put_func_header(cm_bytes *o, ty_tab *tt, const cm_func *f) {
     cm_put_u32le(o, f->align);
     cm_put_u8(o, f->has_assumptions ? 1u : 0u);
     cm_put_u32le(o, f->assumptions.bits);
+    // slice 3b: section/used/noreturn/inline-hints (packed flags byte + section)
+    put_optstr(o, f->section);
+    cm_put_u8(o, (uint8_t)((f->used          ? 1u : 0u) |
+                           (f->noreturn      ? 2u : 0u) |
+                           (f->always_inline ? 4u : 0u) |
+                           (f->noinline      ? 8u : 0u) |
+                           (f->cold          ? 16u : 0u) |
+                           (f->hot           ? 32u : 0u)));
     // params: ids + types + names (count comes from the signature on decode, but
     // we store explicitly for robustness)
     cm_put_u32le(o, f->nparams);
@@ -903,8 +913,11 @@ static cm_status ir_deserialize_core(cm_arena *arena, cm_module *into,
         bool is_const = rd_u8(r) != 0;
         bool is_decl = rd_u8(r) != 0;
         uint32_t align = rd_u32(r);
+        const char *sec = rd_optstr(r, arena);     // slice 3b
+        bool used = rd_u8(r) != 0;
         cm_global *g = cm_global_create(m, name, t, link, is_const);
         g->visibility = vis; g->is_declaration = is_decl; g->align = align;
+        g->section = (sec && sec[0]) ? sec : nullptr; g->used = used;
         d->globals[i] = g;
     }
     d->nfuncs = rd_u32(r);
@@ -918,9 +931,18 @@ static cm_status ir_deserialize_core(cm_arena *arena, cm_module *into,
         uint32_t align = rd_u32(r);
         bool has_as = rd_u8(r) != 0;
         uint32_t as_bits = rd_u32(r);
+        const char *sec = rd_optstr(r, arena);   // slice 3b
+        uint8_t fl = rd_u8(r);
         cm_func *f = cm_func_create(m, name, t, link, is_def);
         f->visibility = vis; f->align = align;
         f->has_assumptions = has_as; f->assumptions.bits = as_bits;
+        f->section = (sec && sec[0]) ? sec : nullptr;
+        f->used          = (fl & 1u)  != 0;
+        f->noreturn      = (fl & 2u)  != 0;
+        f->always_inline = (fl & 4u)  != 0;
+        f->noinline      = (fl & 8u)  != 0;
+        f->cold          = (fl & 16u) != 0;
+        f->hot           = (fl & 32u) != 0;
         // params: override the signature-materialized ids/names with the stored
         // ones so value ids round-trip exactly.
         uint32_t np = rd_u32(r);

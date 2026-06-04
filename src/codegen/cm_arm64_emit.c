@@ -344,10 +344,27 @@ static void emit_inst(cm_bytes *o, const cm_mir_func *mf, const cm_mir_inst *in,
             break;
         case A64_RET:
             // Inline post-index epilogue + ret, matching the integrated encoder
-            // (cm_arm64_encode.c A64_RET): ldp x29,x30,[sp],#fs ; ret.
-            cm_text_puts(o, "ldp\tx29, x30, [sp], #");
-            cm_text_i64(o, fs);
-            cm_text_puts(o, "\n\tret");
+            // (cm_arm64_encode.c A64_RET). Small frame: ldp x29,x30,[sp],#fs.
+            // Large frame (fs>504): add sp,sp,#(fs-16) ; ldp x29,x30,[sp],#16.
+            if (fs > 504) {
+                // ldp x29,x30,[sp] ; add sp,sp,#fs ; ret
+                cm_text_puts(o, "ldp\tx29, x30, [sp]\n\t");
+                if (fs & 0xFFF) {
+                    cm_text_puts(o, "add\tsp, sp, #");
+                    cm_text_i64(o, fs & 0xFFF);
+                    cm_text_puts(o, "\n\t");
+                }
+                if (fs >> 12) {
+                    cm_text_puts(o, "add\tsp, sp, #");
+                    cm_text_i64(o, fs >> 12);
+                    cm_text_puts(o, ", lsl #12\n\t");
+                }
+                cm_text_puts(o, "ret");
+            } else {
+                cm_text_puts(o, "ldp\tx29, x30, [sp], #");
+                cm_text_i64(o, fs);
+                cm_text_puts(o, "\n\tret");
+            }
             break;
 
         // ---- floating-point ------------------------------------------------
@@ -441,10 +458,31 @@ void cm_arm64_emit_func(const cm_mir_func *mf, cm_bytes *o) {
     // integrated encoder's `fs = frame_size ? frame_size : 16` (always >=16,
     // always pre-index), so cmcc -c and cmcc -S|cmas produce identical .text.
     int32_t fs = mf->frame_size ? mf->frame_size : 16;
-    cm_text_puts(o, "\tstp\tx29, x30, [sp, #-");
-    cm_text_i64(o, fs);
-    cm_text_puts(o, "]!\n");
-    cm_text_puts(o, "\tmov\tx29, sp\n");
+    // STP's pre-index immediate caps at 504 bytes; larger frames save FP/LR in a
+    // 16-byte slot then drop SP by the remainder (matches the integrated encoder
+    // so cmcc -c and cmcc -S|cmas stay byte-identical).
+    bool large_frame = fs > 504;
+    if (!large_frame) {
+        cm_text_puts(o, "\tstp\tx29, x30, [sp, #-");
+        cm_text_i64(o, fs);
+        cm_text_puts(o, "]!\n");
+        cm_text_puts(o, "\tmov\tx29, sp\n");
+    } else {
+        // sub sp,sp,#fs ; stp x29,x30,[sp] ; mov x29,sp  (FP/LR at sp+0 to match
+        // PEI, which reserves frame offsets 0..15 for them).
+        if (fs & 0xFFF) {
+            cm_text_puts(o, "\tsub\tsp, sp, #");
+            cm_text_i64(o, fs & 0xFFF);
+            cm_text_putc(o, '\n');
+        }
+        if (fs >> 12) {
+            cm_text_puts(o, "\tsub\tsp, sp, #");
+            cm_text_i64(o, fs >> 12);
+            cm_text_puts(o, ", lsl #12\n");
+        }
+        cm_text_puts(o, "\tstp\tx29, x30, [sp]\n");
+        cm_text_puts(o, "\tmov\tx29, sp\n");
+    }
 
     // Body. Each A64_RET inlines the post-index epilogue (no shared label),
     // matching the integrated encoder (cm_arm64_encode.c lines 343-347).

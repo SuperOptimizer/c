@@ -15,6 +15,7 @@
 // forms return a hard status (verify-at-boundary; never a silent drop).
 #include "cm_mc_encode.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 #include "cm_mir.h"
@@ -629,6 +630,148 @@ static void enc_epilogue(x86_enc *e) {
     emit8(&e->buf, 0xC3);   // ret
 }
 
+// ---------------------------------------------------------------------------
+// Atomic intrinsic emission (the 0x01-sentinel inline-asm carrier from
+// cm_lower.c). Emits real lock-prefixed atomic instructions using the post-RA
+// registers assigned to the carrier's operands. Operand order (see lower_atomic):
+//   ops[0]=result reg R (if has_result), ops[1]=scratch S, then ptr P,
+//   [val V], [cmp/expected C].  Sizes 1/2/4/8.
+// ---------------------------------------------------------------------------
+static uint32_t am_reg(const cm_mir_func *f, const cm_mir_asm *ma, uint32_t k) {
+    const cm_asm_mop *mo = &ma->ops[k];
+    return (mo->vreg != CM_VREG_NONE) ? resolve_reg(f, mo->vreg, false) : mo->preg;
+}
+// Emit `mov src->dst` (reg/reg) at width w (8 => REX.W).
+static void am_mov_rr(x86_buf *b, uint32_t dst, uint32_t src, bool w) {
+    rex(b, w, src, 0, dst); emit8(b, 0x89); modrm(b, 3, src, dst);
+}
+// reg,[base] memory op: REX + (optional 0x66) + opcode(s) + ModRM/SIB/disp32.
+// `op2` is a 0F-escape second byte (0 => one-byte opcode `op1`).
+static void am_mem(x86_buf *b, uint32_t reg, uint32_t base, bool w, uint32_t sz,
+                   uint8_t op1, uint8_t op2) {
+    if (sz == 2) emit8(b, 0x66);
+    rex(b, w, reg, 0, base);
+    emit8(b, op1);
+    if (op2) emit8(b, op2);
+    encode_mem_base(b, reg, base, 0);
+}
+static bool am_emit_atomic(x86_enc *e, const cm_mir_inst *in) {
+    const cm_mir_asm *ma = (const cm_mir_asm *)in->aux;
+    if (!ma || !ma->templ || ma->templ[0] != '\x01') return false;
+    const char *t = ma->templ + 1;
+    char mn[16]; uint32_t mi = 0;
+    bool ret_new = false;
+    while (*t && *t != ',' && mi < sizeof mn - 1) {
+        if (*t == '+') { ret_new = true; t++; continue; }
+        mn[mi++] = *t++;
+    }
+    mn[mi] = 0;
+    uint32_t sz = 4, ord = 5;
+    if (*t == ',') { t++; sz = (uint32_t)atoi(t); while (*t && *t != ',') t++; }
+    if (*t == ',') { t++; ord = (uint32_t)atoi(t); }
+    bool w = (sz == 8);
+    x86_buf *b = &e->buf;
+
+    if (strcmp(mn, "fence") == 0) { emit8(b,0x0F); emit8(b,0xAE); emit8(b,0xF0); return true; } // mfence
+    if (strcmp(mn, "sfence_compiler") == 0) { return true; }  // compiler-only barrier
+
+    bool is_store = (strcmp(mn,"st")==0);
+    bool has_result = !is_store;
+    uint32_t oi = 0;
+    uint32_t R = has_result ? am_reg(e->f, ma, oi++) : 0;
+    uint32_t S = am_reg(e->f, ma, oi++);           // scratch GP reg (distinct)
+    uint32_t P = am_reg(e->f, ma, oi++);
+    bool has_val = (strcmp(mn,"ld")!=0);
+    uint32_t V = has_val && ma->nops > oi ? am_reg(e->f, ma, oi) : 0;
+    if (has_val) oi++;
+    uint32_t C = (ma->nops > oi) ? am_reg(e->f, ma, oi) : 0;
+    uint8_t mr = (sz==1) ? 0u : 1u;                // 8-bit opcode = base-1
+
+    // The CAS-loop / bitop / cmpxchg forms below use RAX as the architectural
+    // cmpxchg accumulator. If the allocator placed one of our operands in RAX,
+    // relocate it into the scratch register S first (all operands are live
+    // simultaneously, so they occupy distinct pregs => at most one equals RAX and
+    // S is then guaranteed != RAX). Done only for the RAX-using forms.
+    bool uses_rax = (strncmp(mn,"cas",3)==0) ||
+                    strcmp(mn,"and")==0 || strcmp(mn,"or")==0 || strcmp(mn,"xor")==0;
+    (void)S;
+    // On x86 the operands are pinned by lower_atomic to fixed registers:
+    // ptr->RDI, value->RSI, expected->RDX (none of them RAX). RAX and R11 are
+    // declared clobbered. The only operand that may still land in RAX is the
+    // generic "=r" RESULT register; since RAX is the cmpxchg accumulator we
+    // compute the result in R11 and copy it back to RAX at the end (the isel
+    // write-back reads the result's assigned preg = RAX).
+    bool rax_result = uses_rax && has_result && R == X64_RAX;
+    uint32_t Rorig = R;
+    if (rax_result) R = X64_R11;
+
+    if (strcmp(mn,"ld")==0) {                       // R = *(P)
+        am_mem(b, R, P, w, sz, (uint8_t)(0x8A + mr), 0);
+        return true;
+    }
+    if (is_store) {                                // *(P) = V
+        if (ord >= 5) am_mem(b, V, P, w, sz, (uint8_t)(0x86 + mr), 0);  // xchg V,(P)
+        else          am_mem(b, V, P, w, sz, (uint8_t)(0x88 + mr), 0);  // mov V,(P)
+        return true;
+    }
+    if (strcmp(mn,"xchg")==0) {                     // R = xchg(*(P), V)
+        am_mov_rr(b, R, V, w);
+        am_mem(b, R, P, w, sz, (uint8_t)(0x86 + mr), 0);
+        return true;
+    }
+    if (strcmp(mn,"add")==0 || strcmp(mn,"sub")==0) {
+        // lock xadd R,(P), R preloaded with V (sub: -V). xadd leaves OLD in R.
+        am_mov_rr(b, R, V, w);
+        if (strcmp(mn,"sub")==0) { rex(b,w,0,0,R); emit8(b,(uint8_t)(0xF6+mr)); modrm(b,3,3,R); } // neg R
+        emit8(b,0xF0);                              // lock
+        am_mem(b, R, P, w, sz, 0x0F, (uint8_t)(0xC0 + mr));  // xadd R,(P)
+        if (ret_new) {                              // new = old (+/-) V
+            if (strcmp(mn,"add")==0) { rex(b,w,V,0,R); emit8(b,(uint8_t)(0x00+mr)); modrm(b,3,V,R); }
+            else { rex(b,w,V,0,R); emit8(b,(uint8_t)(0x28+mr)); modrm(b,3,V,R); }
+        }
+        return true;
+    }
+    if (strcmp(mn,"and")==0 || strcmp(mn,"or")==0 || strcmp(mn,"xor")==0) {
+        // CAS retry loop; RAX is the (clobber-declared) cmpxchg accumulator.
+        size_t loop = b->len;
+        am_mem(b, X64_RAX, P, w, sz, (uint8_t)(0x8A + mr), 0);  // mov (P),%rax
+        am_mov_rr(b, R, X64_RAX, w);                // R = old
+        { uint8_t opc = strcmp(mn,"and")==0?0x21 : strcmp(mn,"or")==0?0x09 : 0x31;
+          rex(b,w,V,0,R); emit8(b,(uint8_t)(opc - (sz==1?1:0))); modrm(b,3,V,R); } // R = R OP V
+        emit8(b,0xF0);
+        am_mem(b, R, P, w, sz, 0x0F, (uint8_t)(0xB0 + mr));     // lock cmpxchg R,(P)
+        emit8(b,0x75);                              // jne loop (rel8)
+        emit8(b,(uint8_t)((int32_t)loop - (int32_t)(b->len + 1)));
+        if (!ret_new) am_mov_rr(b, R, X64_RAX, w);  // R = old value
+        if (rax_result) am_mov_rr(b, Rorig, R, w);  // copy result into RAX
+        return true;
+    }
+    if (strncmp(mn,"cas",3)==0) {
+        bool exp_is_ptr = (strcmp(mn,"cas")==0);
+        if (exp_is_ptr) am_mem(b, X64_RAX, C, w, sz, (uint8_t)(0x8A + mr), 0); // rax=*C
+        else            am_mov_rr(b, X64_RAX, C, w);                            // rax=expected
+        emit8(b,0xF0);
+        am_mem(b, V, P, w, sz, 0x0F, (uint8_t)(0xB0 + mr));   // lock cmpxchg V,(P)
+        if (strcmp(mn,"casv")==0) {
+            am_mov_rr(b, R, X64_RAX, w);            // R = old value
+        } else {
+            // R = ZF: sete R(8-bit), movzx to width. Byte regs 4..7 need a forced
+            // REX so the low-byte form (spl/bpl/sil/dil) is selected, not ah..bh.
+            rex_byte(b, false, 0, 0, R, byte_needs_rex(R));
+            emit8(b,0x0F); emit8(b,0x94); modrm(b,3,0,R);
+            rex_byte(b,false,R,0,R, byte_needs_rex(R)); emit8(b,0x0F); emit8(b,0xB6); modrm(b,3,R,R);
+            if (exp_is_ptr) {                        // on failure *C = rax
+                emit8(b,0x74); size_t jz = b->len; emit8(b,0x00);
+                am_mem(b, X64_RAX, C, w, sz, (uint8_t)(0x88 + mr), 0);
+                b->bytes[jz] = (uint8_t)((int32_t)b->len - (int32_t)(jz+1));
+            }
+        }
+        if (rax_result) am_mov_rr(b, Rorig, R, w);  // copy result into RAX
+        return true;
+    }
+    return false;
+}
+
 // GNU extended inline asm in the object (-c) path: assemble the already-
 // substituted asm text via the shared assembler into a temporary unit, then
 // splice its .text bytes (and any symbol relocations) into the function buffer.
@@ -636,6 +779,11 @@ static cm_status enc_inline_asm(x86_enc *e, const cm_mir_inst *in,
                                 x86_branch **brs, size_t *nbr, size_t *brcap) {
     const cm_mir_asm *ma = (const cm_mir_asm *)in->aux;
     if (!ma) return CM_OK;
+    // Atomic intrinsic carrier (0x01 sentinel): emit raw atomic bytes directly.
+    if (ma->templ && ma->templ[0] == '\x01') {
+        if (am_emit_atomic(e, in)) return CM_OK;
+        return CM_ERR_UNSUPPORTED;
+    }
     cm_bytes txtbuf; cm_bytes_init(&txtbuf, e->arena);
     cm_x86_inline_asm_text(e->f, ma, &txtbuf);
     cm_put_u8(&txtbuf, 0);   // NUL-terminate for the parser

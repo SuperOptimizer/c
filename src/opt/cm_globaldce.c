@@ -57,9 +57,13 @@ cm_pass_result cm_pass_globaldce_run(cm_pass_ctx *ctx, cm_module *m) {
     for (cm_func *f = m->funcs; f; f = f->next) { fs[idx] = f; live[idx] = false; idx++; }
 
     // index lookup helper (linear; nf is small, deterministic).
-    // Seed roots: external-visible functions and all declarations (kept).
+    // Seed roots: external-visible functions, all declarations, and any function
+    // forced live by __attribute__((used)) or placed into a custom section
+    // (slice 3b — the kernel relies on __init/__exit etc. surviving even when
+    // unreferenced; the linker gathers them by section).
     for (uint32_t i = 0; i < nf; i++)
-        if (!fs[i]->is_definition || linkage_is_external(fs[i]->linkage))
+        if (!fs[i]->is_definition || linkage_is_external(fs[i]->linkage) ||
+            fs[i]->used || fs[i]->section != nullptr)
             live[i] = true;
 
     // Global initializers may reference functions (address-taken in data).

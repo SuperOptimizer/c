@@ -89,6 +89,120 @@ static cm_range join(cm_range a, cm_range b) { return cm_range_hull(a, b); }
 static cm_ast_node *parse_unary(cm_parser *p);
 static cm_ast_node *parse_postfix(cm_parser *p, cm_ast_node *prim);
 static cm_ast_node *parse_primary(cm_parser *p);
+
+// ---------------------------------------------------------------------------
+// GNU builtins whose argument grammar is NOT the ordinary expression-list: they
+// take type-names (which the expression parser cannot accept positionally).
+// These are spelled as plain identifiers (not keywords), so we detect them by
+// name at primary-expression position when followed by '('. Returns nullptr if
+// `name` is not one of these special forms (caller falls back to a DECLREF).
+//
+//   __builtin_offsetof(T, member-designator)
+//       -> ((unsigned long)&((T*)0)->member-designator)  [reuses member-offset]
+//   __builtin_types_compatible_p(T1, T2)  -> CM_AST_CALL carrying two TYPE_EXPR
+//   __builtin_choose_expr(ICE, a, b)      -> CM_AST_CALL of three exprs (the
+//       unchosen arm is parsed but sema does not type it)
+// ---------------------------------------------------------------------------
+static bool name_is(cm_parser *p, cm_strid id, const char *lit) {
+    // Compare interned ids (cm_intern_cstr returns the canonical id for `lit`).
+    return id != CM_STRID_NONE && id == cm_intern_cstr(p->in, lit);
+}
+
+// Parse the offsetof member-designator chain (.a, .a.b, .a[3].c) as a postfix
+// chain hung off `base` (which is the synthesized lvalue ((T*)0)->FIRST). The
+// leading member is required; subsequent `.` and `[]` are optional.
+static cm_ast_node *parse_offsetof_designator(cm_parser *p, cm_ast_node *base) {
+    // First designator member is mandatory and uses '->' semantics via `base`,
+    // which is already the deref of the null T*; we model it as a '.' member.
+    for (;;) {
+        cm_token t = cm_p_cur(p);
+        if (t.kind == CM_TOK_DOT || t.kind == CM_TOK_IDENT ||
+            t.kind == CM_TOK_TYPEDEF_NAME) {
+            // Accept an optional leading '.' (designators after the first), then
+            // the member name.
+            (void)cm_p_accept(p, CM_TOK_DOT);
+            cm_token nm = cm_p_cur(p);
+            cm_range end = nm.range;
+            cm_strid member = CM_STRID_NONE;
+            if (nm.kind == CM_TOK_IDENT || nm.kind == CM_TOK_TYPEDEF_NAME) {
+                member = nm.ident; (void)cm_p_advance(p);
+            } else { cm_p_error(p, nm.range, "expected a member name"); }
+            cm_ast_node *kids[1] = { base };
+            cm_ast_node *n = mk_kids(p, CM_AST_MEMBER, join(base->range, end),
+                                     kids, 1);
+            n->u.member.member = member; n->u.member.arrow = false;
+            base = n;
+        } else if (t.kind == CM_TOK_LBRACKET) {
+            (void)cm_p_advance(p);
+            cm_ast_node *idx = cm_parse_expr(p);
+            cm_token rb; cm_range end = idx->range;
+            if (cm_p_expect(p, CM_TOK_RBRACKET, &rb)) end = rb.range;
+            cm_ast_node *kids[2] = { base, idx };
+            base = mk_kids(p, CM_AST_ARRAY_SUB, join(base->range, end), kids, 2);
+        } else {
+            break;
+        }
+    }
+    return base;
+}
+
+static cm_ast_node *parse_builtin_typearg_form(cm_parser *p, cm_strid name) {
+    bool is_offsetof  = name_is(p, name, "__builtin_offsetof");
+    bool is_typecompat = name_is(p, name, "__builtin_types_compatible_p");
+    bool is_choose    = name_is(p, name, "__builtin_choose_expr");
+    if (!is_offsetof && !is_typecompat && !is_choose) return nullptr;
+    if (cm_p_peek(p, 1).kind != CM_TOK_LPAREN) return nullptr;
+
+    cm_range start = cm_p_cur(p).range;
+    (void)cm_p_advance(p);                       // consume the builtin identifier
+    if (!cm_p_expect(p, CM_TOK_LPAREN, nullptr))
+        return cm_ast_error(p->ast, start);
+
+    if (is_offsetof) {
+        // __builtin_offsetof(T, designator): a CM_AST_OFFSETOF carrying the
+        // record TYPE_EXPR (kid 0) and a member-designator chain (kid 1) built as
+        // an ordinary MEMBER/ARRAY_SUB tree rooted at the TYPE_EXPR. Sema computes
+        // the constant byte offset from the record layout (reusing find_member).
+        cm_type *ty = nullptr; cm_range tyr = cm_p_cur(p).range;
+        (void)cm_parse_type_name(p, &ty, &tyr);
+        (void)cm_p_expect(p, CM_TOK_COMMA, nullptr);
+        cm_ast_node *texpr = mk(p, CM_AST_TYPE_EXPR, tyr); texpr->type = ty;
+        // The designator chain is an ordinary MEMBER/ARRAY_SUB tree whose
+        // innermost base is `texpr`; OFFSETOF carries that single chain as kid 0.
+        cm_ast_node *desig = parse_offsetof_designator(p, texpr);
+        cm_token rp; cm_range end = desig->range;
+        if (cm_p_expect(p, CM_TOK_RPAREN, &rp)) end = rp.range;
+        return mk_kids(p, CM_AST_OFFSETOF, join(start, end),
+                       (cm_ast_node *const[]){ desig }, 1);
+    }
+
+    // types_compatible_p / choose_expr share the call-shape; build a CALL whose
+    // callee is a DECLREF to the builtin name so sema's builtin dispatch fires.
+    cm_ast_node *callee = mk(p, CM_AST_DECLREF, start);
+    callee->u.declref.name = name;
+    cm_vec args; cm_vec_init(&args, sizeof(cm_ast_node *), p->arena);
+    CM_VEC_PUSH(&args, cm_ast_node *, callee);
+
+    if (is_typecompat) {
+        for (int i = 0; i < 2; i++) {
+            cm_type *ty = nullptr; cm_range tyr = cm_p_cur(p).range;
+            (void)cm_parse_type_name(p, &ty, &tyr);
+            cm_ast_node *te = mk(p, CM_AST_TYPE_EXPR, tyr); te->type = ty;
+            CM_VEC_PUSH(&args, cm_ast_node *, te);
+            if (i == 0) (void)cm_p_expect(p, CM_TOK_COMMA, nullptr);
+        }
+    } else { // choose_expr(ICE, a, b)
+        for (int i = 0; i < 3; i++) {
+            cm_ast_node *a = cm_parse_assignment_expr(p);
+            CM_VEC_PUSH(&args, cm_ast_node *, a);
+            if (i < 2) (void)cm_p_expect(p, CM_TOK_COMMA, nullptr);
+        }
+    }
+    cm_token rp; cm_range end = start;
+    if (cm_p_expect(p, CM_TOK_RPAREN, &rp)) end = rp.range;
+    return mk_kids(p, CM_AST_CALL, join(start, end),
+                   (cm_ast_node *const *)args.data, (uint32_t)args.len);
+}
 static cm_ast_node *parse_stmt_expr(cm_parser *p);
 
 // ---------------------------------------------------------------------------
@@ -153,6 +267,13 @@ static cm_ast_node *parse_primary(cm_parser *p) {
         }
         case CM_TOK_IDENT:
         case CM_TOK_TYPEDEF_NAME: {
+            // GNU builtins with a type-name argument grammar (offsetof /
+            // types_compatible_p / choose_expr) are spelled as plain identifiers;
+            // intercept them here before the ordinary expression-list call parse.
+            if (t.kind == CM_TOK_IDENT) {
+                cm_ast_node *bi = parse_builtin_typearg_form(p, t.ident);
+                if (bi) return bi;
+            }
             // A typedef-name used in expression position is still a (mis)use of a
             // name; record a DECLREF and let sema decide. (Parse-only.)
             (void)cm_p_advance(p);

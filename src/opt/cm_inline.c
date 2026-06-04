@@ -217,6 +217,7 @@ cm_pass_result cm_pass_inline_run(cm_pass_ctx *ctx, cm_module *m) {
                     cm_func *callee = call_target(m, i);
                     const cm_value *cret = nullptr;
                     if (callee && callee != f &&            // no self-recursion
+                        !callee->noinline &&                 // slice 3b: respect noinline
                         callee->linkage == CM_LINK_INTERNAL &&
                         // §06-Q3 / I7: only inline when the effective assumption
                         // sets match, so the single function-level set stays
@@ -226,7 +227,12 @@ cm_pass_result cm_pass_inline_run(cm_pass_ctx *ctx, cm_module *m) {
                         inlinable_shape(callee, &cret)) {
                         uint32_t bodyn = func_inst_count(callee);
                         uint32_t sites = count_call_sites(m, callee);
-                        bool profitable = (bodyn <= CM_INLINE_THRESHOLD) ||
+                        // slice 3b: always_inline bypasses the cost gate (still
+                        // limited to the v1 inlinable shape — non-inlinable shapes
+                        // are left to later passes rather than erroring, so valid
+                        // kernel code never fails to compile).
+                        bool profitable = callee->always_inline ||
+                                          (bodyn <= CM_INLINE_THRESHOLD) ||
                                           (sites == 1u);
                         if (profitable) {
                             do_inline(f, i, callee, cret);

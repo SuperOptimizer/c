@@ -19,6 +19,7 @@ bool cm_opt_inst_has_side_effects(const cm_inst *i) {
         case CM_OP_CONDBR:
         case CM_OP_SWITCH:
         case CM_OP_UNREACHABLE:
+        case CM_OP_INLINE_ASM:     // opaque target effects (incl. atomic RMW)
             return true;
         case CM_OP_LOAD:
             // A load reads memory; it has no *write* effect but is not a pure

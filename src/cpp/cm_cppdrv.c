@@ -284,9 +284,41 @@ static void drv_install_predefined(cm_cppdrv *d) {
     drv_define_object(d, "__int128_t", "__int128");
     drv_define_object(d, "__uint128_t", "unsigned __int128");
 
+    // GCC/Clang predefine the underlying type of each standard typedef as a
+    // *_TYPE__ object-like macro; code and libc headers use them directly (e.g.
+    // `void *malloc(__SIZE_TYPE__);`). The values match the LP64 SysV ABI shared
+    // by both supported targets (x86_64 / aarch64 Linux).
+    drv_define_object(d, "__SIZE_TYPE__",      "long unsigned int");
+    drv_define_object(d, "__PTRDIFF_TYPE__",   "long int");
+    drv_define_object(d, "__INTPTR_TYPE__",    "long int");
+    drv_define_object(d, "__UINTPTR_TYPE__",   "long unsigned int");
+    drv_define_object(d, "__WCHAR_TYPE__",     "int");
+    drv_define_object(d, "__WINT_TYPE__",      "unsigned int");
+    drv_define_object(d, "__CHAR16_TYPE__",    "short unsigned int");
+    drv_define_object(d, "__CHAR32_TYPE__",    "unsigned int");
+    drv_define_object(d, "__INT8_TYPE__",      "signed char");
+    drv_define_object(d, "__UINT8_TYPE__",     "unsigned char");
+    drv_define_object(d, "__INT16_TYPE__",     "short int");
+    drv_define_object(d, "__UINT16_TYPE__",    "short unsigned int");
+    drv_define_object(d, "__INT32_TYPE__",     "int");
+    drv_define_object(d, "__UINT32_TYPE__",    "unsigned int");
+    drv_define_object(d, "__INT64_TYPE__",     "long int");
+    drv_define_object(d, "__UINT64_TYPE__",    "long unsigned int");
+    drv_define_object(d, "__INTMAX_TYPE__",    "long int");
+    drv_define_object(d, "__UINTMAX_TYPE__",   "long unsigned int");
+
     drv_define_object(d, "__cm__", "1");
     drv_define_object(d, "__cm_major__", "1");
     drv_define_object(d, "__cm_minor__", "0");
+
+    // C11 memory_order constants, predefined by GCC/Clang as the integer values
+    // the __atomic_* builtins accept (also used by <stdatomic.h> and the kernel).
+    drv_define_object(d, "__ATOMIC_RELAXED", "0");
+    drv_define_object(d, "__ATOMIC_CONSUME", "1");
+    drv_define_object(d, "__ATOMIC_ACQUIRE", "2");
+    drv_define_object(d, "__ATOMIC_RELEASE", "3");
+    drv_define_object(d, "__ATOMIC_ACQ_REL", "4");
+    drv_define_object(d, "__ATOMIC_SEQ_CST", "5");
 
     if (d->lo.gnu) {
         drv_define_object(d, "__GNUC__", "13");

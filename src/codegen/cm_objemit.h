@@ -82,7 +82,12 @@ typedef struct cm_emit_symbol {
     bool         is_func;
     bool         is_section;   // STT_SECTION (debug reloc targets)
     bool         is_defined;
+    bool         keep;         // __attribute__((used)): retain even if unreferenced
 } cm_emit_symbol;
+
+// Sentinel base for custom named-section indices used during emission; remapped
+// to real section indices at assembly time (slice 3b).
+#define CM_NSEC_MARK_BASE UINT32_C(0x40000000)
 
 typedef struct cm_emit_reloc {
     uint32_t      section;        // index into secs (the section being patched)

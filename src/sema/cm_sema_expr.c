@@ -688,6 +688,83 @@ static cm_type *find_member(cm_sema *s, cm_type *rec, cm_strid name) {
     return nullptr;
 }
 
+// Best-effort byte size of a (resolved) type for offsetof array indexing.
+static uint64_t sema_size_of(cm_sema *s, cm_type *t) {
+    cm_type_ctx *tc = cm_sema_types(s);
+    const cm_target_layout *tl = cm_sema_target(s);
+    cm_type *d = cm_type_desugar(tc, t);
+    if (!d) return 0;
+    if (d->kind == CM_TYPE_POINTER || d->kind == CM_TYPE_NULLPTR_T)
+        return tl->pointer_size;
+    if ((uint32_t)d->kind < CM_TYPE__BUILTIN_COUNT &&
+        cm_target_size_of(tl, d->kind) != 0)
+        return cm_target_size_of(tl, d->kind);
+    cm_type *c = cm_type_canonical(tc, t);
+    if (c && c->size != CM_SIZE_UNKNOWN) return c->size;
+    if (d->size != CM_SIZE_UNKNOWN) return d->size;
+    return 0;
+}
+
+// Like find_member, but also accumulates the member's byte offset (descending
+// transparently through anonymous members). Returns the member type or null.
+static cm_type *find_member_off(cm_sema *s, cm_type *rec, cm_strid name,
+                                uint64_t *acc_off) {
+    rec = resolve_record(s, rec);
+    if (!rec || !is_record(rec)) return nullptr;
+    for (uint32_t i = 0; i < rec->u.record.member_count; ++i) {
+        cm_member *m = &rec->u.record.members[i];
+        if (m->name == name) {
+            if (m->offset != CM_SIZE_UNKNOWN) *acc_off += m->offset;
+            return m->type;
+        }
+    }
+    for (uint32_t i = 0; i < rec->u.record.member_count; ++i) {
+        cm_member *m = &rec->u.record.members[i];
+        if (m->is_anonymous) {
+            uint64_t inner = (m->offset != CM_SIZE_UNKNOWN) ? m->offset : 0u;
+            cm_type *t = find_member_off(s, m->type, name, &inner);
+            if (t) { *acc_off += inner; return t; }
+        }
+    }
+    return nullptr;
+}
+
+// Walk an __builtin_offsetof designator chain (MEMBER/ARRAY_SUB tree rooted at a
+// TYPE_EXPR), summing the constant byte offset. Returns false on a bad member.
+static bool offsetof_walk(cm_sema *s, cm_ast_node *node, uint64_t *off,
+                          cm_type **cur_type) {
+    if (!node) return false;
+    if (node->kind == CM_AST_TYPE_EXPR) {
+        *cur_type = sema_resolve_type(s, node->type);
+        return *cur_type != nullptr;
+    }
+    if (node->kind == CM_AST_MEMBER) {
+        if (!offsetof_walk(s, node->kids[0], off, cur_type)) return false;
+        cm_type *mt = find_member_off(s, *cur_type, node->u.member.member, off);
+        if (!mt) return false;
+        *cur_type = mt;
+        return true;
+    }
+    if (node->kind == CM_AST_ARRAY_SUB) {
+        if (!offsetof_walk(s, node->kids[0], off, cur_type)) return false;
+        cm_type *at = desugar(s, *cur_type);
+        cm_type *elem = at && at->kind == CM_TYPE_ARRAY ? at->u.array.elem
+                      : at && at->kind == CM_TYPE_POINTER ? at->u.ptr.pointee
+                      : nullptr;
+        if (!elem) return false;
+        cm_const_value cv;
+        uint64_t idx = 0;
+        if (node->kid_count > 1 && cm_sema_fold(s, node->kids[1],
+                /*require_int=*/true, /*emit=*/false, &cv) && cv.kind == CM_CV_INT)
+            idx = cm_apint_to_u64(cv.i);
+        uint64_t esz = sema_size_of(s, elem);
+        *off += idx * esz;
+        *cur_type = elem;
+        return true;
+    }
+    return false;
+}
+
 // ===========================================================================
 // GNU __builtin_* handling (docs/04). Called from the CM_AST_CALL case when the
 // callee is a bare identifier spelled __builtin_*. Returns true if `expr` was a
@@ -732,11 +809,98 @@ static void set_callee_fnty(cm_sema *s, cm_ast_node *expr, cm_type *ret,
     expr->kids[0]->type = fnty;
 }
 
+// ---------------------------------------------------------------------------
+// GCC/Clang atomic builtins: __atomic_* (C11 memory model) and the legacy
+// __sync_* (full-barrier) forms. cm models them as named intrinsic calls: sema
+// types the operands and assigns the result type derived from the first
+// argument's pointee; cm_lower.c recognizes the name and emits real atomic
+// machine instructions (x86 lock-prefixed; aarch64 LL/SC or LSE) honoring the
+// requested ordering. The name is preserved (not folded) so lowering sees it.
+//
+// Returns true and writes *out if `expr` named one of these; false otherwise.
+static bool sema_try_atomic(cm_sema *s, cm_ast_node *expr, const char *nm,
+                            size_t nlen, cm_status *out) {
+    uint32_t nargs = expr->kid_count > 0 ? expr->kid_count - 1 : 0;
+    bool is_atomic = nlen > 9  && memcmp(nm, "__atomic_", 9) == 0;
+    bool is_sync   = nlen > 7  && memcmp(nm, "__sync_", 7) == 0;
+    if (!is_atomic && !is_sync) return false;
+    const char *b = is_atomic ? nm + 9 : nm + 7;
+    size_t blen = is_atomic ? nlen - 9 : nlen - 7;
+    #define AEQ(lit) (blen == sizeof(lit) - 1 && memcmp(b, lit, blen) == 0)
+
+    // Standalone full barrier: no pointer operand.
+    if (is_sync && AEQ("synchronize")) {
+        set_callee_fnty(s, expr, builtin(s, CM_TYPE_VOID), nullptr, 0, false);
+        expr->type = builtin(s, CM_TYPE_VOID);
+        *out = CM_OK; return true;
+    }
+
+    // Type every argument (rvalue, with decay) up front.
+    for (uint32_t a = 0; a < nargs; a++) (void)type_child_rvalue(s, expr, a + 1);
+    if (nargs < 1) return false;       // every other form takes a pointer first.
+
+    // Derive the accessed object type T from arg0's pointee. Atomics operate on
+    // integer/pointer scalars; the value type is the *unqualified* pointee.
+    cm_type *p0 = node_canon(s, expr->kids[1]);
+    cm_type *vt = (p0 && is_pointer(p0)) ? desugar(s, p0->u.ptr.pointee) : nullptr;
+    if (!vt || !(cm_type_is_integer(vt) || vt->kind == CM_TYPE_POINTER ||
+                 vt->kind == CM_TYPE_BOOL))
+        vt = builtin(s, CM_TYPE_INT);  // best-effort: model as int-width access.
+
+    // Classify and assign the result type; coerce value args to the access type.
+    cm_type *rt = vt;            // default: returns the (old/new) value
+    bool ret_bool = false, ret_void = false;
+    if (AEQ("store") || AEQ("store_n")) ret_void = true;
+    else if (is_atomic && (AEQ("compare_exchange") ||
+                           AEQ("compare_exchange_n"))) ret_bool = true;
+    else if (is_sync && AEQ("bool_compare_and_swap")) ret_bool = true;
+    else if (is_sync && AEQ("lock_release")) ret_void = true;
+    else if (is_atomic && AEQ("thread_fence")) ret_void = true;
+    else if (is_atomic && AEQ("signal_fence")) ret_void = true;
+    if (ret_void) rt = builtin(s, CM_TYPE_VOID);
+    if (ret_bool) rt = builtin(s, CM_TYPE_BOOL);
+
+    // Coerce a "value" argument (the one carrying the operand value, if any) to
+    // the access type so the lowerer sees a width-matched operand. For the *_n
+    // and __sync arithmetic/exchange forms the value is arg index 1; ordinary
+    // (non-_n) __atomic_{load,store,exchange} pass values by pointer (untouched).
+    bool val_is_arg1 =
+        (is_sync && (AEQ("fetch_and_add") || AEQ("fetch_and_sub") ||
+                     AEQ("fetch_and_or")  || AEQ("fetch_and_and") ||
+                     AEQ("fetch_and_xor") || AEQ("fetch_and_nand") ||
+                     AEQ("add_and_fetch") || AEQ("sub_and_fetch") ||
+                     AEQ("or_and_fetch")  || AEQ("and_and_fetch") ||
+                     AEQ("xor_and_fetch") || AEQ("nand_and_fetch") ||
+                     AEQ("lock_test_and_set"))) ||
+        (is_atomic && (AEQ("store_n") || AEQ("exchange_n") ||
+                       AEQ("fetch_add") || AEQ("fetch_sub") ||
+                       AEQ("fetch_and") || AEQ("fetch_or")  ||
+                       AEQ("fetch_xor") || AEQ("fetch_nand") ||
+                       AEQ("add_fetch") || AEQ("sub_fetch") ||
+                       AEQ("and_fetch") || AEQ("or_fetch")  ||
+                       AEQ("xor_fetch") || AEQ("nand_fetch")));
+    if (val_is_arg1 && nargs >= 2 && expr->kids[2]) {
+        cm_ast_node *arg = type_child_rvalue(s, expr, 2);
+        if (arg) set_kid(expr, 2, convert_to(s, arg, vt));
+    }
+
+    // Build a permissive variadic prototype: ptr first, result `rt`. Remaining
+    // operands (values, orderings) are accepted positionally by the lowerer.
+    cm_type *pp = cm_type_pointer(cm_sema_types(s), vt, 0);
+    set_callee_fnty(s, expr, rt, &pp, 1, /*variadic=*/true);
+    expr->type = rt;
+    #undef AEQ
+    *out = CM_OK; return true;
+}
+
 static bool sema_try_builtin(cm_sema *s, cm_ast_node *expr, cm_status *out) {
     cm_ast_node *callee = expr->kids[0];
     size_t nlen = 0;
     const char *nm = cm_intern_str(cm_sema_interner(s), callee->u.declref.name,
                                    &nlen);
+    // Atomic builtins (__atomic_* / __sync_*) are a distinct family, not spelled
+    // __builtin_*; handle them first.
+    if (sema_try_atomic(s, expr, nm, nlen, out)) return true;
     if (!nm || nlen < 10 || memcmp(nm, "__builtin_", 10) != 0) return false;
     const char *b = nm + 10;            // the part after __builtin_
     size_t blen = nlen - 10;
@@ -859,9 +1023,63 @@ static bool sema_try_builtin(cm_sema *s, cm_ast_node *expr, cm_status *out) {
         *out = CM_OK; return true;
     }
 
+    // --- __builtin_alloca(size): a real dynamic stack allocation returning void*.
+    if (BNAME("alloca")) {
+        cm_ast_node *a0 = nargs >= 1 ? type_child_rvalue(s, expr, 1) : nullptr;
+        cm_type *szt = builtin(s, cm_sema_target(s)->size_t_kind);
+        if (a0) set_kid(expr, 1, convert_to(s, a0, szt));
+        cm_type *vp = cm_type_pointer(tc, builtin(s, CM_TYPE_VOID), 0);
+        cm_type *p1 = szt;
+        set_callee_fnty(s, expr, vp, &p1, 1, false);
+        expr->type = vp;
+        *out = CM_OK; return true;        // lowered as CM_OP_ALLOCA (dynamic)
+    }
+
+    // --- mem/str builtins: alias to the libc function (the kernel/runtime
+    //     provides them). Rename the callee to the bare symbol and synthesize a
+    //     prototype so the call types/lowers as an ordinary direct call. This
+    //     mirrors how GCC lowers __builtin_memcpy etc. when not folded. ---
+    {
+        struct { const char *bn; const char *libc; int kind; } memfn[] = {
+            // kind: 0 = (void*,const void*,size_t)->void*  [memcpy/memmove]
+            //       1 = (void*,int,size_t)->void*          [memset]
+            //       2 = (const char*)->size_t              [strlen]
+            { "memcpy",  "memcpy",  0 }, { "memmove", "memmove", 0 },
+            { "memset",  "memset",  1 }, { "strlen",  "strlen",  2 },
+        };
+        for (size_t i = 0; i < sizeof memfn / sizeof memfn[0]; i++) {
+            size_t l = strlen(memfn[i].bn);
+            if (blen != l || memcmp(b, memfn[i].bn, l) != 0) continue;
+            cm_type *vp  = cm_type_pointer(tc, builtin(s, CM_TYPE_VOID), 0);
+            cm_type *ccp = cm_type_pointer(tc, builtin(s, CM_TYPE_CHAR), 0);
+            cm_type *szt = builtin(s, cm_sema_target(s)->size_t_kind);
+            // Rename callee to the libc symbol so codegen emits a direct call.
+            callee->u.declref.name = cm_intern_cstr(cm_sema_interner(s),
+                                                    memfn[i].libc);
+            cm_type *params[3]; uint32_t np; cm_type *ret;
+            if (memfn[i].kind == 0) {
+                params[0] = vp; params[1] = vp; params[2] = szt; np = 3; ret = vp;
+            } else if (memfn[i].kind == 1) {
+                params[0] = vp; params[1] = builtin(s, CM_TYPE_INT);
+                params[2] = szt; np = 3; ret = vp;
+            } else {
+                params[0] = ccp; np = 1; ret = szt;
+            }
+            for (uint32_t a = 0; a < nargs && a < np; a++) {
+                cm_ast_node *arg = type_child_rvalue(s, expr, a + 1);
+                if (arg) set_kid(expr, a + 1, convert_to(s, arg, params[a]));
+            }
+            for (uint32_t a = np; a < nargs; a++)
+                (void)type_child_rvalue(s, expr, a + 1);
+            set_callee_fnty(s, expr, ret, params, np, false);
+            expr->type = ret;
+            *out = CM_OK; return true;
+        }
+    }
+
     #undef BNAME
     // Not a builtin we special-case: defer to ordinary call typing (this covers
-    // __builtin_strlen and any __builtin the platform headers alias to a libc fn).
+    // any __builtin the platform headers alias to a libc fn).
     return false;
 }
 
@@ -1295,6 +1513,27 @@ static cm_status type_expr(cm_sema *s, cm_ast_node *expr, cm_ast_node **out) {
             }
             // result is size_t.
             expr->type = builtin(s, cm_sema_target(s)->size_t_kind);
+            return CM_OK;
+        }
+
+        case CM_AST_OFFSETOF: {
+            // kid 0 is a member-designator chain (MEMBER/ARRAY_SUB) rooted at a
+            // TYPE_EXPR. Compute the constant byte offset and rewrite to an
+            // unsigned size_t literal (a constant; no codegen needed).
+            uint64_t off = 0;
+            cm_type *cur = nullptr;
+            cm_ast_node *chain = expr->kid_count > 0 ? expr->kids[0] : nullptr;
+            if (!chain || !offsetof_walk(s, chain, &off, &cur)) {
+                sema_err(s, expr->range,
+                         CM_SV("invalid __builtin_offsetof designator"));
+                rewrite_to_int(s, expr, 0);
+                expr->type = builtin(s, cm_sema_target(s)->size_t_kind);
+                return CM_OK;
+            }
+            cm_type_kind szk = cm_sema_target(s)->size_t_kind;
+            rewrite_to_int(s, expr, off);
+            expr->type = builtin(s, szk);
+            expr->u.lit.v.u64 = off;
             return CM_OK;
         }
 

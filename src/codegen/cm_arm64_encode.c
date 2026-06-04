@@ -14,6 +14,7 @@
 // epilogue. Unencodable forms return a hard status (verify-at-boundary).
 #include "cm_mc_encode.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 #include "cm_mir.h"
@@ -180,10 +181,147 @@ static uint32_t enc_fldst(uint32_t size, bool load, uint32_t rt, uint32_t rn, in
 // via the shared assembler, then splice its .text words. A reference to a local
 // block label (asm-goto target ".L<fn>_<n>") becomes an intra-function branch
 // fixup; other symbol relocations are forwarded.
+// ---------------------------------------------------------------------------
+// Atomic intrinsic emission (the 0x01-sentinel carrier from cm_lower.c) on
+// AArch64: LL/SC retry loops with LDAXR/STLXR (acquire/release => seq_cst) plus
+// LDAR/STLR for plain atomic load/store, and DMB ISH for fences. The status
+// register and any extra temp use x17 (IP1, caller-saved; x16 is reserved by the
+// inline-asm output write-back, so we avoid it).
+static uint32_t am64_reg(const cm_mir_func *f, const cm_mir_asm *ma, uint32_t k) {
+    const cm_asm_mop *mo = &ma->ops[k];
+    return (mo->vreg != CM_VREG_NONE) ? resolve_reg(f, mo->vreg, false) : mo->preg;
+}
+// Load/store-exclusive (and acquire/release) word builders. sizecode: 0=byte,
+// 1=half,2=word,3=dword. The top two bits select the access size.
+static uint32_t a64_ldaxr(uint32_t sizecode, uint32_t rt, uint32_t rn) {
+    return (sizecode << 30) | 0x085FFC00u | (rn << 5) | rt;     // LDAXR Rt,[Rn]
+}
+static uint32_t a64_stlxr(uint32_t sizecode, uint32_t rs, uint32_t rt, uint32_t rn) {
+    return (sizecode << 30) | 0x0800FC00u | (rs << 16) | (rn << 5) | rt; // STLXR Ws,Rt,[Rn]
+}
+static uint32_t a64_ldar(uint32_t sizecode, uint32_t rt, uint32_t rn) {
+    return (sizecode << 30) | 0x08DFFC00u | (rn << 5) | rt;     // LDAR Rt,[Rn]
+}
+static uint32_t a64_stlr(uint32_t sizecode, uint32_t rt, uint32_t rn) {
+    return (sizecode << 30) | 0x089FFC00u | (rn << 5) | rt;     // STLR Rt,[Rn]
+}
+// CBNZ Ws, <back to label at word `target`> from current word index `here`.
+static uint32_t a64_cbnz(uint32_t sf, uint32_t rt, int32_t imm19) {
+    return (sf << 31) | 0x35000000u | ((uint32_t)(imm19 & 0x7FFFF) << 5) | rt;
+}
+static bool am64_emit_atomic(a64_enc *e, const cm_mir_inst *in) {
+    const cm_mir_asm *ma = (const cm_mir_asm *)in->aux;
+    if (!ma || !ma->templ || ma->templ[0] != '\x01') return false;
+    const char *t = ma->templ + 1;
+    char mn[16]; uint32_t mi = 0; bool ret_new = false;
+    while (*t && *t != ',' && mi < sizeof mn - 1) {
+        if (*t=='+') { ret_new = true; t++; continue; }
+        mn[mi++] = *t++;
+    }
+    mn[mi] = 0;
+    uint32_t sz = 4;
+    if (*t==',') { t++; sz = (uint32_t)atoi(t); }
+    uint32_t sc = (sz==1)?0u:(sz==2)?1u:(sz==8)?3u:2u;   // size code
+    uint32_t sf = (sz==8)?1u:0u;
+    const uint32_t X17 = 17;                             // status / temp
+
+    if (strcmp(mn,"fence")==0) { buf_word(&e->buf, 0xD5033BBFu); return true; } // dmb ish
+    if (strcmp(mn,"sfence_compiler")==0) return true;
+
+    bool is_store = (strcmp(mn,"st")==0);
+    uint32_t oi = 0;
+    uint32_t R = is_store ? 0 : am64_reg(e->f, ma, oi++);
+    oi++;                                                // scratch (unused here)
+    uint32_t P = am64_reg(e->f, ma, oi++);
+    bool has_val = (strcmp(mn,"ld")!=0);
+    uint32_t V = has_val && ma->nops > oi ? am64_reg(e->f, ma, oi) : 0;
+    if (has_val) oi++;
+    uint32_t C = (ma->nops > oi) ? am64_reg(e->f, ma, oi) : 0;
+    a64_buf *b = &e->buf;
+
+    if (strcmp(mn,"ld")==0) { buf_word(b, a64_ldar(sc, R, P)); return true; }
+    if (is_store) { buf_word(b, a64_stlr(sc, V, P)); return true; }
+
+    if (strcmp(mn,"xchg")==0) {
+        // loop: ldaxr R,[P]; stlxr w17,V,[P]; cbnz w17,loop
+        size_t loop = b->len;
+        buf_word(b, a64_ldaxr(sc, R, P));
+        buf_word(b, a64_stlxr(sc, X17, V, P));
+        buf_word(b, a64_cbnz(0, X17, (int32_t)loop - (int32_t)b->len));
+        return true;
+    }
+    if (strcmp(mn,"add")==0 || strcmp(mn,"sub")==0 ||
+        strcmp(mn,"and")==0 || strcmp(mn,"or")==0 || strcmp(mn,"xor")==0) {
+        // loop: ldaxr R,[P]; OP x17 = R (op) V; stlxr w17,x17,[P]; cbnz w17,loop
+        // For ret_new the returned value is the NEW value (in x17 -> copy to R).
+        size_t loop = b->len;
+        buf_word(b, a64_ldaxr(sc, R, P));
+        if (strcmp(mn,"add")==0) buf_word(b, enc_addsub_reg(sf, 0, X17, R, V));
+        else if (strcmp(mn,"sub")==0) buf_word(b, enc_addsub_reg(sf, 1, X17, R, V));
+        else { uint32_t opc = strcmp(mn,"and")==0?0u:strcmp(mn,"or")==0?1u:2u;
+               buf_word(b, enc_logic_reg(sf, opc, X17, R, V)); }
+        buf_word(b, a64_stlxr(sc, X17, X17, P));
+        buf_word(b, a64_cbnz(0, X17, (int32_t)loop - (int32_t)b->len));
+        if (ret_new) {   // recompute new in R (R currently holds old)
+            if (strcmp(mn,"add")==0) buf_word(b, enc_addsub_reg(sf, 0, R, R, V));
+            else if (strcmp(mn,"sub")==0) buf_word(b, enc_addsub_reg(sf, 1, R, R, V));
+            else { uint32_t opc = strcmp(mn,"and")==0?0u:strcmp(mn,"or")==0?1u:2u;
+                   buf_word(b, enc_logic_reg(sf, opc, R, R, V)); }
+        }
+        return true;
+    }
+    if (strncmp(mn,"cas",3)==0) {
+        // Expected value: "cas" loads it from *C; "casb"/"casv" take it in C.
+        // loop: ldaxr x17,[P]; cmp x17,exp; b.ne fail; stlxr w_stat,V,[P];
+        //       cbnz w_stat,loop; (success). On mismatch -> fail.
+        bool exp_is_ptr = (strcmp(mn,"cas")==0);
+        uint32_t exp = C;
+        if (exp_is_ptr) { buf_word(b, a64_ldar(sc, X17, C)); /* x17 = *C (expected) */ }
+        // Use x17 for expected when loaded; else C directly. We need another reg
+        // for the loaded value: reuse R (result) as the loaded value holder.
+        uint32_t expreg = exp_is_ptr ? X17 : exp;
+        size_t loop = b->len;
+        buf_word(b, a64_ldaxr(sc, R, P));                    // R = *P
+        // cmp R, expreg  (subs xzr, R, expreg)
+        buf_word(b, (sf<<31) | 0x6B000000u | (expreg<<16) | (R<<5) | E_XZR);
+        // b.ne fail (over the store+success). Compute offset after we know length:
+        size_t bne_pos = b->len; buf_word(b, 0);             // placeholder
+        buf_word(b, a64_stlxr(sc, 16, V, P));                // stlxr w16,V,[P] (status in x16; x16 free pre-writeback)
+        buf_word(b, a64_cbnz(0, 16, (int32_t)loop - (int32_t)b->len)); // retry on store-fail
+        // success path: set result.
+        size_t succ = b->len;
+        // patch b.ne to jump to `fail` (the mismatch handling right after success)
+        // Mismatch: for "cas"/"casb" R must be the bool 0; for "casv" R=old (already in R).
+        // Layout: [success done] ; fail: ...
+        // success result:
+        if (strcmp(mn,"casv")!=0) {
+            // bool result: success=1. movz R,#1
+            buf_word(b, enc_movw(0, 2, R, 1, 0));
+        }
+        // jump over fail block
+        size_t b_over = b->len; buf_word(b, 0);              // placeholder b done
+        size_t fail = b->len;
+        if (exp_is_ptr) buf_word(b, a64_stlr(sc, R, C));     // *C = current (R holds *P)
+        if (strcmp(mn,"casv")!=0) buf_word(b, enc_movw(0, 2, R, 0, 0)); // result=0
+        size_t done = b->len;
+        // patch b.ne -> fail
+        b->words[bne_pos] = 0x54000001u | ((uint32_t)(((int32_t)fail - (int32_t)bne_pos) & 0x7FFFF) << 5);
+        // patch b done -> done (unconditional B)
+        b->words[b_over] = 0x14000000u | ((uint32_t)(((int32_t)done - (int32_t)b_over) & 0x3FFFFFF));
+        (void)succ; (void)expreg;
+        return true;
+    }
+    return false;
+}
+
 static cm_status enc_a64_inline_asm(a64_enc *e, const cm_mir_inst *in,
                                     a64_branch **brs, size_t *nbr, size_t *brcap) {
     const cm_mir_asm *ma = (const cm_mir_asm *)in->aux;
     if (!ma) return CM_OK;
+    if (ma->templ && ma->templ[0] == '\x01') {
+        if (am64_emit_atomic(e, in)) return CM_OK;
+        return CM_ERR_UNSUPPORTED;
+    }
     cm_bytes txt; cm_bytes_init(&txt, e->arena);
     cm_arm64_inline_asm_text(&txt, e->f, ma);
     cm_text_putc(&txt, '\n'); cm_put_u8(&txt, 0);
@@ -263,13 +401,30 @@ cm_status cm_arm64_encode_func(const cm_mir_func *cf, const cm_mc_sink *sink,
 
     // Prologue: stp x29,x30,[sp,#-frame]!  ; mov x29,sp
     uint32_t fs = f->frame_size ? f->frame_size : 16;
-    // STP x29,x30,[sp,#-fs]! pre-index:  64-bit STP encoding.
-    {
+    // The STP pre-index immediate is a 7-bit signed scaled-by-8 field, so it can
+    // only allocate frames up to 504 bytes in one insn. For larger frames, save
+    // FP/LR in a fixed 16-byte slot first, then drop SP by the remainder with a
+    // SUB (imm12, optionally LSL #12 for frames up to 16MB). Frame slot offsets
+    // are SP-relative and computed against the final SP, so the split is safe.
+    // PEI reserves frame slot offsets 0..15 for FP/LR (a64_pei starts at off=16),
+    // so FP/LR must live at the BOTTOM of the frame (sp+0). For small frames the
+    // pre-index STP does both in one insn. For large frames (>504) we drop SP with
+    // a SUB (imm12, optionally LSL #12) and store FP/LR at sp+0 with a plain STP.
+    bool large_frame = fs > 504u;
+    if (!large_frame) {
         uint32_t imm7 = (uint32_t)((-(int32_t)fs) / 8) & 0x7F;
         uint32_t w = 0xA9800000u | (imm7 << 15) | (E_X30 << 10) | (E_SP << 5) | E_X29;
         buf_word(&e.buf, w);
-        // mov x29,sp == add x29,sp,#0
-        buf_word(&e.buf, enc_addsub_imm(1, 0, E_X29, E_SP, 0));
+        buf_word(&e.buf, enc_addsub_imm(1, 0, E_X29, E_SP, 0));   // mov x29,sp
+    } else {
+        // sub sp,sp,#fs ; stp x29,x30,[sp] ; mov x29,sp
+        if (fs & 0xFFFu) buf_word(&e.buf,
+            enc_addsub_imm(1, 1, E_SP, E_SP, fs & 0xFFFu));        // sub sp,sp,#lo
+        if (fs >> 12)    buf_word(&e.buf,
+            enc_addsub_imm(1, 1, E_SP, E_SP, fs >> 12) | (1u << 22)); // LSL #12
+        // STP x29,x30,[sp] (unsigned-offset form, imm=0).
+        buf_word(&e.buf, 0xA9000000u | (E_X30 << 10) | (E_SP << 5) | E_X29);
+        buf_word(&e.buf, enc_addsub_imm(1, 0, E_X29, E_SP, 0));   // mov x29,sp
     }
 
     for (uint32_t bi = 0; bi < f->nblocks; bi++) {
@@ -446,9 +601,21 @@ cm_status cm_arm64_encode_func(const cm_mir_func *cf, const cm_mc_sink *sink,
                     break;
                 }
                 case A64_RET: {
-                    // epilogue: ldp x29,x30,[sp],#fs ; ret
-                    uint32_t imm7 = ((uint32_t)(fs / 8)) & 0x7F;
-                    buf_word(&e.buf, 0xA8C00000u | (imm7 << 15) | (E_X30 << 10) | (E_SP << 5) | E_X29);
+                    // epilogue: undo the prologue. Small frame: ldp x29,x30,[sp],#fs.
+                    // Large frame: add sp,sp,#(fs-16) ; ldp x29,x30,[sp],#16.
+                    if (!large_frame) {
+                        uint32_t imm7 = ((uint32_t)(fs / 8)) & 0x7F;
+                        buf_word(&e.buf, 0xA8C00000u | (imm7 << 15) | (E_X30 << 10)
+                                          | (E_SP << 5) | E_X29);
+                    } else {
+                        // ldp x29,x30,[sp] ; add sp,sp,#fs
+                        buf_word(&e.buf, 0xA9400000u | (E_X30 << 10)
+                                          | (E_SP << 5) | E_X29);
+                        if (fs & 0xFFFu) buf_word(&e.buf,
+                            enc_addsub_imm(1, 0, E_SP, E_SP, fs & 0xFFFu));
+                        if (fs >> 12)    buf_word(&e.buf,
+                            enc_addsub_imm(1, 0, E_SP, E_SP, fs >> 12) | (1u << 22));
+                    }
                     buf_word(&e.buf, 0xD65F03C0u);   // RET x30
                     break;
                 }

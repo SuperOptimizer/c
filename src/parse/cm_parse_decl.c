@@ -61,6 +61,11 @@ typedef struct {
     uint32_t flags;        // CM_DECLF_*
     bool     any_type_spec;// saw at least one type-specifier
     bool     saw_specifier;// saw anything that belongs to declaration-specifiers
+    // Attributes appearing among the declaration-specifiers (e.g. GNU
+    // __attribute__((section(..))) written before the declarator). Captured so
+    // the lowerer can apply section/weak/visibility/used/noreturn (slice 3b);
+    // null until the first specifier-attribute is seen.
+    cm_ast_node *attrs;    // CM_AST_ATTR_LIST accumulator, or null
 } dspec;
 
 // Resolve the primitive tally into a builtin cm_type kind. Best-effort for M2:
@@ -264,6 +269,27 @@ static bool parse_one_decl_specifier(cm_parser *p, dspec *d) {
             }
             cm_ast_node *a = cm_parse_attributes(p);
             if (a == nullptr) return false;
+            d->attrs = (d->attrs == nullptr) ? a : d->attrs;  // first wins; rest below
+            if (d->attrs != a) {
+                // Accumulate additional specifier-attribute runs by chaining via
+                // the parser arena (rare; most decls have one run).
+                cm_vec all;
+                cm_vec_init(&all, sizeof(cm_ast_node *), p->arena);
+                cm_ast_node *prev = d->attrs;
+                if (prev->kind == CM_AST_ATTR_LIST)
+                    for (uint32_t k = 0; k < prev->kid_count; k++)
+                        CM_VEC_PUSH(&all, cm_ast_node *, prev->kids[k]);
+                else CM_VEC_PUSH(&all, cm_ast_node *, prev);
+                if (a->kind == CM_AST_ATTR_LIST)
+                    for (uint32_t k = 0; k < a->kid_count; k++)
+                        CM_VEC_PUSH(&all, cm_ast_node *, a->kids[k]);
+                else CM_VEC_PUSH(&all, cm_ast_node *, a);
+                cm_ast_node *list = cm_ast_new(P_AST(p), CM_AST_ATTR_LIST,
+                                               prev->range);
+                cm_ast_set_kids(P_AST(p), list, (cm_ast_node *const *)all.data,
+                                (uint32_t)all.len);
+                d->attrs = list;
+            }
             d->saw_specifier = true;
             return true;
         }
@@ -352,7 +378,9 @@ cm_status cm_parse_decl_specifiers(cm_parser *p, cm_type **out_base,
 
     if (out_base != nullptr)  *out_base = dspec_to_base(p, &d);
     if (out_flags != nullptr) *out_flags = d.flags;
-    if (out_attrs != nullptr) *out_attrs = nullptr;   // attrs folded; M2 discards
+    // Surface declaration-specifier attributes (slice 3b) so the caller can
+    // attach them to the decl node; the var/func path applies section/weak/etc.
+    if (out_attrs != nullptr) *out_attrs = d.attrs;
     return CM_OK;
 }
 
@@ -836,8 +864,10 @@ static void parse_suffixes(cm_parser *p, cm_vec *ops) {
 // `int *(*p)(void)` => pointer-to-function-returning-pointer-to-int.
 static cm_status parse_declarator_ops(cm_parser *p, bool allow_abstract,
                                       cm_vec *ops, cm_strid *out_name,
-                                      cm_range *out_name_range) {
+                                      cm_range *out_name_range,
+                                      cm_ast_node **out_attrs) {
     cm_range start = cur_range(p);
+    if (out_attrs != nullptr) *out_attrs = nullptr;
 
     // --- prefix pointers (collected; applied LAST at this level) ---
     cm_vec ptr_quals;
@@ -872,7 +902,8 @@ static cm_status parse_declarator_ops(cm_parser *p, bool allow_abstract,
             (void)cm_p_advance(p);            // '('
             have_inner = true;
             cm_status st = parse_declarator_ops(p, allow_abstract, &inner_ops,
-                                                &inner_name, &inner_name_range);
+                                                &inner_name, &inner_name_range,
+                                                nullptr);
             (void)cm_p_expect(p, CM_TOK_RPAREN, nullptr);
             if (st != CM_OK) {
                 if (out_name != nullptr) *out_name = CM_STRID_NONE;
@@ -913,7 +944,8 @@ static cm_status parse_declarator_ops(cm_parser *p, bool allow_abstract,
         }
     }
 
-    (void)cm_parse_attributes(p);   // trailing attributes on the declarator
+    cm_ast_node *trailing = cm_parse_attributes(p);  // trailing declarator attrs
+    if (out_attrs != nullptr && trailing != nullptr) *out_attrs = trailing;
 
     if (out_name != nullptr)       *out_name = name;
     if (out_name_range != nullptr) *out_name_range = name_range;
@@ -927,8 +959,9 @@ cm_status cm_parse_declarator(cm_parser *p, cm_type *base, bool allow_abstract,
     cm_vec_init(&ops, sizeof(declop), p->arena);
     cm_strid name = CM_STRID_NONE;
     cm_range name_range = start;
+    cm_ast_node *dattrs = nullptr;
     cm_status st = parse_declarator_ops(p, allow_abstract, &ops, &name,
-                                        &name_range);
+                                        &name_range, &dattrs);
 
     // Fold the ops onto base in application order (index 0 = innermost/tightest).
     cm_type *t = base;
@@ -954,7 +987,7 @@ cm_status cm_parse_declarator(cm_parser *p, cm_type *base, bool allow_abstract,
 
     if (out != nullptr) {
         *out = (cm_declarator){ .type = t, .name = name, .name_range = name_range,
-                                .attrs = nullptr, .ok = (st == CM_OK) };
+                                .attrs = dattrs, .ok = (st == CM_OK) };
     }
     return st;
 }
@@ -1191,16 +1224,58 @@ static cm_ast_kind decl_kind_for(uint32_t flags, const cm_type *t) {
     return CM_AST_VAR_DECL;
 }
 
+// Merge two (possibly null) attribute-spec nodes into a single CM_AST_ATTR_LIST.
+// Either argument may itself be a CM_AST_ATTR_LIST (flattened) or a single
+// CM_AST_ATTR leaf. Returns null when both are null. (slice 3b — used to gather
+// leading/specifier/declarator attributes onto a decl node so the lowerer can
+// apply section/weak/visibility/used/noreturn.)
+static cm_ast_node *attr_merge(cm_parser *p, cm_ast_node *a, cm_ast_node *b) {
+    if (a == nullptr) return b;
+    if (b == nullptr) return a;
+    cm_vec all;
+    cm_vec_init(&all, sizeof(cm_ast_node *), p->arena);
+    cm_ast_node *src[2] = { a, b };
+    for (int i = 0; i < 2; i++) {
+        cm_ast_node *s = src[i];
+        if (s->kind == CM_AST_ATTR_LIST) {
+            for (uint32_t k = 0; k < s->kid_count; k++)
+                CM_VEC_PUSH(&all, cm_ast_node *, s->kids[k]);
+        } else {
+            CM_VEC_PUSH(&all, cm_ast_node *, s);
+        }
+    }
+    cm_ast_node *list = cm_ast_new(P_AST(p), CM_AST_ATTR_LIST, a->range);
+    cm_ast_set_kids(P_AST(p), list, (cm_ast_node *const *)all.data,
+                    (uint32_t)all.len);
+    return list;
+}
+
 static cm_ast_node *make_decl_node(cm_parser *p, cm_ast_kind kind, cm_range r,
                                    const cm_declarator *decl, uint32_t flags,
-                                   cm_ast_node **kids, uint32_t kid_count) {
+                                   cm_ast_node **kids, uint32_t kid_count,
+                                   cm_ast_node *attrs) {
     cm_ast_node *n = cm_ast_new(P_AST(p), kind, r);
     n->u.decl.name      = decl->name;
     n->u.decl.decl_type = decl->type;
     n->u.decl.flags     = flags;
     n->u.decl.align_bytes = 0;
     n->type = decl->type;
-    if (kid_count != 0) cm_ast_set_kids(P_AST(p), n, kids, kid_count);
+    // Gather body/initializer kids plus (if present) a single trailing
+    // CM_AST_ATTR_LIST kid carrying the declaration's applied attributes. The
+    // attr-list always goes LAST so existing kid scans (body = COMPOUND kid,
+    // init = kid[0]) are unaffected.
+    cm_ast_node *merged = attr_merge(p, decl->attrs, attrs);
+    if (merged != nullptr) {
+        cm_vec kv;
+        cm_vec_init(&kv, sizeof(cm_ast_node *), p->arena);
+        for (uint32_t i = 0; i < kid_count; i++)
+            CM_VEC_PUSH(&kv, cm_ast_node *, kids[i]);
+        CM_VEC_PUSH(&kv, cm_ast_node *, merged);
+        cm_ast_set_kids(P_AST(p), n, (cm_ast_node *const *)kv.data,
+                        (uint32_t)kv.len);
+    } else if (kid_count != 0) {
+        cm_ast_set_kids(P_AST(p), n, kids, kid_count);
+    }
     return n;
 }
 
@@ -1257,11 +1332,10 @@ cm_ast_node *cm_parse_declaration(cm_parser *p, bool is_external) {
             return e;
         }
     }
-    (void)lead_attrs;
-
     cm_type *base = nullptr;
     uint32_t flags = 0;
-    if (cm_parse_decl_specifiers(p, &base, &flags, nullptr) != CM_OK) {
+    cm_ast_node *spec_attrs = nullptr;
+    if (cm_parse_decl_specifiers(p, &base, &flags, &spec_attrs) != CM_OK) {
         // Implicit int (C89/C90/K&R): a declaration with no type-specifier whose
         // declarator nonetheless begins here (an identifier, '*', or '('). Only
         // <= gnu17; under C23 this is an error. This lets `main() {...}` and
@@ -1280,6 +1354,10 @@ cm_ast_node *cm_parse_declaration(cm_parser *p, bool is_external) {
             return cm_ast_error(P_AST(p), cm_range_hull(start, cur_range(p)));
         }
     }
+
+    // Declaration-level attributes (leading [[..]] + specifier __attribute__),
+    // shared by every init-declarator in this declaration. (slice 3b)
+    cm_ast_node *decl_attrs = attr_merge(p, lead_attrs, spec_attrs);
 
     // A declaration with NO declarators (a bare struct/union/enum definition or a
     // forward tag): `struct S { ... };`.
@@ -1355,7 +1433,8 @@ cm_ast_node *cm_parse_declaration(cm_parser *p, bool is_external) {
         CM_VEC_PUSH(&kids, cm_ast_node *, body);
         cm_range r = cm_range_hull(start, body->range);
         return make_decl_node(p, CM_AST_FUNC_DECL, r, &first, flags,
-                              (cm_ast_node **)kids.data, (uint32_t)kids.len);
+                              (cm_ast_node **)kids.data, (uint32_t)kids.len,
+                              decl_attrs);
     }
 
     // Otherwise: a (possibly comma-separated) init-declarator-list.
@@ -1381,13 +1460,20 @@ cm_ast_node *cm_parse_declaration(cm_parser *p, bool is_external) {
                 }
             }
         }
-        (void)cm_parse_attributes(p);
+        cm_ast_node *post_attrs = cm_parse_attributes(p);
 
         cm_ast_node *kids[1];
         uint32_t kc = 0;
         if (initializer != nullptr) { kids[0] = initializer; kc = 1; }
         cm_range r = cm_range_hull(start, cur_range(p));
-        cm_ast_node *dn = make_decl_node(p, k, r, &cur, flags, kids, kc);
+        // Per-declarator applied attributes = declaration-level (shared) +
+        // trailing declarator attrs + post-initializer attrs. (slice 3b)
+        cm_ast_node *applied = attr_merge(p, decl_attrs,
+                                          attr_merge(p, cur.attrs, post_attrs));
+        cm_declarator cur_noattr = cur;
+        cur_noattr.attrs = nullptr;  // already folded into `applied`
+        cm_ast_node *dn = make_decl_node(p, k, r, &cur_noattr, flags, kids, kc,
+                                         applied);
         CM_VEC_PUSH(&decls, cm_ast_node *, dn);
 
         if (!cm_p_accept(p, CM_TOK_COMMA)) break;

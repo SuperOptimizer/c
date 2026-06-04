@@ -115,6 +115,7 @@ const char *cm_ast_kind_name(cm_ast_kind k) {
         case CM_AST_IMPLICIT_CONV:    return "implicit-conv";
         case CM_AST_SIZEOF:           return "sizeof";
         case CM_AST_ALIGNOF:          return "alignof";
+        case CM_AST_OFFSETOF:         return "offsetof";
         case CM_AST_COMPOUND_LIT:     return "compound-lit";
         case CM_AST_GENERIC:          return "generic";
         case CM_AST_GENERIC_ASSOC:    return "generic-assoc";

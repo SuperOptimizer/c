@@ -389,6 +389,13 @@ struct cm_func {
     cm_visibility  visibility;
     uint32_t       align;
     bool           is_definition;   // false => external declaration (no body)
+    // Attribute-driven placement/keep flags (slice 3b):
+    const char    *section;         // __attribute__((section("name"))), or null (.text)
+    bool           used;            // __attribute__((used)): keep even if unreferenced
+    bool           noreturn;        // _Noreturn / __attribute__((noreturn))
+    bool           always_inline;   // __attribute__((always_inline)) (hint)
+    bool           noinline;        // __attribute__((noinline)) (hint)
+    bool           cold, hot;       // placement hints (accepted; no miscompile)
 
     cm_ub_set      assumptions;     // effective set (overrides module; §12.2)
     bool           has_assumptions; // whether the override is present
@@ -439,6 +446,9 @@ struct cm_global {
     cm_visibility  visibility;
     bool           is_constant;     // `constant` vs `global`
     uint32_t       align;
+    // Attribute-driven placement/keep flags (slice 3b):
+    const char    *section;         // __attribute__((section("name"))), or null
+    bool           used;            // __attribute__((used)): keep even if unreferenced
     const cm_value *init;           // nullable constant initializer
     const uint8_t  *init_bytes;     // nullable raw initializer bytes (string lit data)
     uint64_t        init_len;       // length of init_bytes (when non-null)

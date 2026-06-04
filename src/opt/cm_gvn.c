@@ -220,6 +220,16 @@ cm_pass_result cm_gvn_run(cm_pass_ctx *ctx, cm_func *f) {
                 }
                 continue;
             }
+            if (i->op == CM_OP_INLINE_ASM) {
+                // Opaque target effects (atomic RMW / MMIO / "memory" clobber):
+                // kill all available memory so no load is forwarded across it.
+                mem_kill(&mt, ai, nullptr, nullptr);
+                if (i->result) {
+                    uint32_t vn = cm_vn_leaf(vt, i->result);
+                    v2v_put(&m, i->result, vn);
+                }
+                continue;
+            }
 
             // ---- scalar global value numbering ----
             if (!cm_opt_inst_is_pure_vn_candidate(i)) {

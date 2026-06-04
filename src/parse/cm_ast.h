@@ -87,6 +87,8 @@ typedef enum : uint16_t {
     CM_AST_IMPLICIT_CONV,      // synthesized by sema (M3); never by M2 parser
     CM_AST_SIZEOF,             // sizeof expr / sizeof(type)
     CM_AST_ALIGNOF,            // _Alignof/alignof(type)
+    CM_AST_OFFSETOF,           // __builtin_offsetof(T, designator): kid 0 is the
+                               // member-designator chain rooted at a TYPE_EXPR
     CM_AST_COMPOUND_LIT,       // (type){ init-list }
     CM_AST_GENERIC,            // _Generic(ctrl, assocs...)
     CM_AST_GENERIC_ASSOC,      // type-name : expr  /  default : expr

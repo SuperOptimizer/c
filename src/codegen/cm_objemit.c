@@ -18,12 +18,28 @@
 #include "cm_target.h"
 #include "cm_dwarf.h"
 
+// A named output section requested via __attribute__((section("name"))) (slice
+// 3b). Code/data bytes accumulate into `buf`; nobits sections (all-zero data in
+// a custom section) only track `size`. `final_index` is assigned at assembly
+// time (after .text/.data/.bss) and used to remap symbol/reloc section fields.
+typedef struct {
+    const char *name;
+    uint8_t    *buf; size_t len, cap;   // emitted bytes (null for nobits)
+    bool        is_code;
+    bool        is_nobits;
+    uint32_t    align;
+    uint32_t    final_index;            // filled during assembly
+} named_sec;
+
 // ---- growable arrays (arena, deterministic) --------------------------------
 typedef struct {
     uint8_t  *code; size_t code_len; size_t code_cap;     // .text bytes
     cm_emit_symbol *syms; size_t nsym; size_t symcap;
     cm_emit_reloc  *relocs; size_t nreloc; size_t relcap;
     cm_arena *arena;
+    // slice 3b — custom named sections (lazily created; empty in the common case
+    // so the default single-/three-section object stays byte-identical).
+    named_sec *nsecs; size_t n_nsec, nsec_cap;
     // -g line-row collection (only used when debug info is requested).
     bool          dbg;
     cm_dwarf_row *rows;  size_t nrow;  size_t rowcap;
@@ -53,6 +69,34 @@ static void code_append(emit_ctx *c, const void *p, size_t n) {
     }
     memcpy(c->code + c->code_len, p, n);
     c->code_len += n;
+}
+
+// Find or create a custom named section (slice 3b). `is_code` selects code vs
+// data semantics for ELF flags; the first request fixes it.
+static named_sec *nsec_get(emit_ctx *c, const char *name, bool is_code) {
+    for (size_t i = 0; i < c->n_nsec; i++)
+        if (strcmp(c->nsecs[i].name, name) == 0) return &c->nsecs[i];
+    if (c->n_nsec == c->nsec_cap) {
+        size_t nc = c->nsec_cap ? c->nsec_cap * 2 : 4;
+        named_sec *ns = cm_arena_alloc(c->arena, nc * sizeof *ns, alignof(named_sec));
+        if (c->n_nsec) memcpy(ns, c->nsecs, c->n_nsec * sizeof *ns);
+        c->nsecs = ns; c->nsec_cap = nc;
+    }
+    c->nsecs[c->n_nsec] = (named_sec){ .name = cm_arena_strdup(c->arena, name),
+                                       .is_code = is_code, .align = is_code ? 16u : 1u };
+    return &c->nsecs[c->n_nsec++];
+}
+
+static void nsec_append(emit_ctx *c, named_sec *s, const void *p, size_t n) {
+    if (s->len + n > s->cap) {
+        size_t nc = s->cap ? s->cap * 2 : 64;
+        while (nc < s->len + n) nc *= 2;
+        uint8_t *nb = cm_arena_alloc(c->arena, nc, 16);
+        if (s->len) memcpy(nb, s->buf, s->len);
+        s->buf = nb; s->cap = nc;
+    }
+    memcpy(s->buf + s->len, p, n);
+    s->len += n;
 }
 
 static uint32_t sym_find(emit_ctx *c, const char *name) {
@@ -227,17 +271,19 @@ cm_status cm_emit_lower_module(cm_arena *arena, const cm_target_desc *t,
         uint64_t start = ctx.code_len;
         ctx.last_loc = CM_LOC_NONE;
         size_t row_before = ctx.nrow;
+        size_t reloc_before = ctx.nreloc;   // slice 3b: for custom-section retarget
 
         // Define (or promote) the function symbol at the current .text offset.
         uint32_t idx = sym_find(&ctx, fn->name);
         cm_emit_symbol fs; memset(&fs, 0, sizeof fs);
         fs.name = cm_arena_strdup(arena, fn->name);
-        fs.section = 0;   // .text
+        fs.section = 0;   // .text (retargeted below if fn->section)
         fs.value = start;
         fs.bind = bind_of(fn->linkage);
         fs.vis = vis_of(fn->visibility);
         fs.is_func = true;
         fs.is_defined = true;
+        fs.keep = fn->used;
         if (idx != CM_EMIT_UNDEF_SECTION) ctx.syms[idx] = fs; else (void)sym_add(&ctx, &fs);
 
         cm_mir_func *mf = (arch == CM_ARCH_AARCH64)
@@ -260,7 +306,30 @@ cm_status cm_emit_lower_module(cm_arena *arena, const cm_target_desc *t,
                 ctx.syms[i].size = ctx.code_len - start; break;
             }
 
-        if (want_dbg) {
+        // slice 3b — __attribute__((section("name"))) on a function: relocate the
+        // freshly-encoded bytes out of .text into the named (code) section, fix
+        // the function symbol + this function's relocs to reference it, and rewind
+        // .text. Custom-section functions are kept out of DWARF .text ranges.
+        bool moved_to_nsec = false;
+        if (fn->section) {
+            named_sec *ns = nsec_get(&ctx, fn->section, /*is_code=*/true);
+            uint64_t nstart = ns->len;
+            nsec_append(&ctx, ns, ctx.code + start, (size_t)(ctx.code_len - start));
+            // Mark with a sentinel section index so it is remapped at assembly.
+            uint32_t marker = CM_NSEC_MARK_BASE + (uint32_t)(ns - ctx.nsecs);
+            for (size_t i = 0; i < ctx.nsym; i++)
+                if (ctx.syms[i].name && strcmp(ctx.syms[i].name, fn->name) == 0) {
+                    ctx.syms[i].section = marker; ctx.syms[i].value = nstart; break;
+                }
+            for (size_t i = reloc_before; i < ctx.nreloc; i++) {
+                ctx.relocs[i].section = marker;
+                ctx.relocs[i].offset  = ctx.relocs[i].offset - start + nstart;
+            }
+            ctx.code_len = start;   // rewind .text
+            moved_to_nsec = true;
+        }
+
+        if (want_dbg && !moved_to_nsec) {
             // decl_loc: first row's loc within this function (best available).
             cm_loc decl = CM_LOC_NONE;
             if (ctx.nrow > row_before) decl = ctx.rows[row_before].loc;
@@ -321,6 +390,75 @@ cm_status cm_emit_lower_module(cm_arena *arena, const cm_target_desc *t,
         ys.vis  = vis_of(g->visibility);
         ys.is_func = false;
         ys.is_defined = true;
+        ys.keep = g->used;
+
+        // slice 3b — __attribute__((section("name"))) on a data global: emit the
+        // object's bytes into the named (PROGBITS data) section. Uninitialized
+        // members are zero-filled so the custom section is addressable + kept.
+        if (g->section) {
+            named_sec *ns = nsec_get(&ctx, g->section, /*is_code=*/false);
+            while (ns->len % al != 0) { uint8_t z = 0; nsec_append(&ctx, ns, &z, 1); }
+            if (al > ns->align) ns->align = al;
+            uint32_t marker = CM_NSEC_MARK_BASE + (uint32_t)(ns - ctx.nsecs);
+            uint64_t g_start = ns->len;
+            ys.section = marker; ys.value = g_start;
+            // Materialize sz bytes.
+            uint8_t buf[16]; memset(buf, 0, sizeof buf);
+            const cm_value *iv = g->init;
+            if (g->init_bytes) {
+                for (uint64_t bi = 0; bi < sz; bi++) {
+                    uint8_t b = bi < g->init_len ? g->init_bytes[bi] : 0;
+                    nsec_append(&ctx, ns, &b, 1);
+                }
+                for (uint32_t ri = 0; ri < g->n_init_relocs; ri++) {
+                    const cm_global_reloc *gr = &g->init_relocs[ri];
+                    uint32_t tsym = sym_find(&ctx, gr->target_name);
+                    if (tsym == CM_EMIT_UNDEF_SECTION) {
+                        cm_emit_symbol ts; memset(&ts, 0, sizeof ts);
+                        ts.name = cm_arena_strdup(arena, gr->target_name);
+                        ts.section = CM_EMIT_UNDEF_SECTION;
+                        ts.bind = CM_EMIT_BIND_LOCAL; ts.is_defined = false;
+                        tsym = sym_add(&ctx, &ts);
+                    }
+                    if (ctx.nreloc == ctx.relcap) {
+                        size_t nc = ctx.relcap ? ctx.relcap * 2 : 8;
+                        cm_emit_reloc *nr = cm_arena_alloc(arena, nc * sizeof *nr,
+                                                           alignof(cm_emit_reloc));
+                        if (ctx.nreloc) memcpy(nr, ctx.relocs, ctx.nreloc * sizeof *nr);
+                        ctx.relocs = nr; ctx.relcap = nc;
+                    }
+                    ctx.relocs[ctx.nreloc++] = (cm_emit_reloc){
+                        .section = marker, .offset = g_start + gr->offset,
+                        .sym = tsym, .kind = CM_REL_ABS64, .addend = gr->addend };
+                }
+            } else {
+                if (iv && iv->kind == CM_VAL_CONST_INT) {
+                    size_t n = sz < sizeof buf ? (size_t)sz : sizeof buf;
+                    for (size_t bi = 0; bi < n; bi++) {
+                        uint64_t limb = iv->u.cint.limbs[bi / 8];
+                        buf[bi] = (uint8_t)(limb >> ((bi % 8) * 8));
+                    }
+                } else if (iv && iv->kind == CM_VAL_CONST_FP) {
+                    if (sz == 4) {
+                        double d; uint64_t b = iv->u.cfp.bits64; memcpy(&d, &b, 8);
+                        float f = (float)d; uint32_t fb; memcpy(&fb, &f, 4);
+                        for (int bi = 0; bi < 4; bi++) buf[bi] = (uint8_t)(fb >> (bi*8));
+                    } else {
+                        uint64_t b = iv->u.cfp.bits64;
+                        for (int bi = 0; bi < 8 && (uint64_t)bi < sz; bi++)
+                            buf[bi] = (uint8_t)(b >> (bi * 8));
+                    }
+                }
+                for (uint64_t bi = 0; bi < sz; bi++) {
+                    uint8_t b = bi < sizeof buf ? buf[bi] : 0;
+                    nsec_append(&ctx, ns, &b, 1);
+                }
+            }
+            uint32_t exn = sym_find(&ctx, g->name);
+            if (exn != CM_EMIT_UNDEF_SECTION) ctx.syms[exn] = ys;
+            else (void)sym_add(&ctx, &ys);
+            continue;
+        }
 
         if (has_init) {
             // .data: align, record offset, append `sz` initializer bytes.
@@ -427,7 +565,7 @@ cm_status cm_emit_lower_module(cm_arena *arena, const cm_target_desc *t,
     // Assemble sections (.text always present; .data/.bss only if nonempty so the
     // common all-function object stays single-section and byte-identical).
     bool have_data = data_len != 0, have_bss = bss_len != 0;
-    size_t nsec = 1 + (have_data ? 1u : 0u) + (have_bss ? 1u : 0u);
+    size_t nsec = 1 + (have_data ? 1u : 0u) + (have_bss ? 1u : 0u) + ctx.n_nsec;
     cm_emit_section *secs = cm_arena_alloc(arena, nsec * sizeof *secs,
                                            alignof(cm_emit_section));
     secs[0] = (cm_emit_section){ .name = cm_arena_strdup(arena, ".text"),
@@ -440,6 +578,7 @@ cm_status cm_emit_lower_module(cm_arena *arena, const cm_target_desc *t,
                                         .data = data, .size = data_len,
                                         .align = data_align, .is_writable = true };
     }
+    uint32_t bss_index = (uint32_t)si;
     if (have_bss) {
         secs[si++] = (cm_emit_section){ .name = cm_arena_strdup(arena, ".bss"),
                                         .data = nullptr, .size = bss_len,
@@ -451,7 +590,33 @@ cm_status cm_emit_lower_module(cm_arena *arena, const cm_target_desc *t,
     if (have_bss && !have_data) {
         for (size_t i = 0; i < ctx.nsym; i++)
             if (ctx.syms[i].is_defined && ctx.syms[i].section == 2)
-                ctx.syms[i].section = 1;
+                ctx.syms[i].section = bss_index;
+    }
+
+    // slice 3b — emit custom named sections after .text/.data/.bss, assign their
+    // final indices, and remap the sentinel section fields on symbols + relocs.
+    for (size_t k = 0; k < ctx.n_nsec; k++) {
+        named_sec *ns = &ctx.nsecs[k];
+        ns->final_index = (uint32_t)si;
+        secs[si++] = (cm_emit_section){
+            .name = ns->name,
+            .data = ns->len ? ns->buf
+                            : (const uint8_t *)cm_arena_alloc(arena, 1, 1),
+            .size = ns->len, .align = ns->align ? ns->align : 1u,
+            .is_code = ns->is_code, .is_writable = !ns->is_code };
+    }
+    if (ctx.n_nsec) {
+        for (size_t i = 0; i < ctx.nsym; i++)
+            if (ctx.syms[i].section >= CM_NSEC_MARK_BASE &&
+                ctx.syms[i].section != CM_EMIT_UNDEF_SECTION) {
+                uint32_t k = ctx.syms[i].section - CM_NSEC_MARK_BASE;
+                ctx.syms[i].section = ctx.nsecs[k].final_index;
+            }
+        for (size_t i = 0; i < ctx.nreloc; i++)
+            if (ctx.relocs[i].section >= CM_NSEC_MARK_BASE) {
+                uint32_t k = ctx.relocs[i].section - CM_NSEC_MARK_BASE;
+                ctx.relocs[i].section = ctx.nsecs[k].final_index;
+            }
     }
 
     // ---- -g: DWARF .debug_* sections + relocations --------------------------

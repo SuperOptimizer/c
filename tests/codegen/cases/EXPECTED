@@ -24,3 +24,8 @@ gnu_autotype 42
 gnu_inlineasm 42
 gnu_asmgoto 42
 kernel_shaped 42
+attr_section 42
+atomics 42
+volatile_mmio 42
+gnu_bitbuiltins 42
+gnu_builtins2 42
