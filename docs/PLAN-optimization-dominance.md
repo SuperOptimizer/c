@@ -1,0 +1,128 @@
+# cm — Optimization Dominance Campaign (post-kernel)
+
+Goal: take cm from a competent ~student `-O2` to **performance-competitive with gcc/clang `-O2`/`-O3`**, then push for parity-or-better on targeted workloads. Honest baseline: cm today is typically **1.5–3× slower** than gcc/clang `-O2` on real code, and **has no SIMD** (loses 4–8× on hot array loops). Closing that is a multi-year-of-compiler-work effort, compressed by parallel workflows but **not** eliminated.
+
+## Non-negotiable invariants (every milestone)
+- **Self-host stays BYTE-IDENTICAL** (stage2==stage3). The gate that can't be parallelized.
+- **Every -O level as correct as -O0.** A miscompiling optimization is **REVERTED, not patched** (proven this session: LICM load-hoist, graph-coloring regalloc).
+- **Dual-oracle (gcc∧clang) differential** gates every pass at all -O levels. csmith + yarpgen + AFL, auto-reduce.
+- **Determinism** preserved; cmcc **never crashes**.
+- New gate to add: a **performance ratchet** (see O0 below) — code must get faster *and stay correct*, and never regress speed silently.
+
+## The honest dependency graph (why order matters)
+Most high-value optimizations are **gated on proving memory doesn't alias**. cm's v1 alias oracle is the bottleneck — LICM's load-hoisting was *removed* this session precisely because there was no working per-site alias check. So **alias analysis is the keystone**: it unlocks LICM (loads), GVN of memory, store-to-load forwarding, vectorization legality, and LSR. Build the enablers before the consumers.
+
+Likewise, raw throughput on numeric code is **dominated by vectorization**, and vectorization legality is dominated by alias + dependence analysis. So the spine is: **measurement → alias/dependence → memory opts → vectorization → backend quality → PGO/IPO → micro-arch tuning.**
+
+---
+
+## O0 — Measurement & infrastructure (do FIRST; everything is judged by it)
+Without numbers we optimize blind. This milestone builds the scoreboard.
+- **`tests/bench/` perf-differential harness**: compile a benchmark corpus with cm vs `gcc -O2/-O3` vs `clang -O2/-O3`; measure **runtime** (cycles, repeated, noise-controlled in the VM) and **code size** (.text bytes, instruction count). Report cm-as-%-of-gcc per benchmark.
+- **Benchmark corpus**: start with a curated set (Stanford/LLVM single-source benchmarks, a few SPEC-int-like kernels we can legally use, dhrystone/coremark, plus hot-loop microbenchmarks). Numeric + integer + branchy + memory-bound buckets so we see *where* we lose.
+- **Performance ratchet** (sibling to the torture ratchet): record cm-vs-gcc ratios; CI fails if any benchmark regresses speed beyond noise. Every later milestone must move ratios down or hold.
+- **Compile-time budget tracking**: optimizations cost compile time; track it so cm doesn't become unusably slow.
+Exit: a one-command `bench/run.sh` printing "cm is X% of gcc -O2 runtime, Y% of size" per benchmark, wired as a ratchet.
+
+## O1 — Alias & dependence analysis (the keystone)
+Re-enables a dozen optimizations that are currently unsafe/disabled.
+- **Real alias analysis**: upgrade the v1 oracle to a proper **flow-insensitive points-to** (Andersen- or Steensgaard-style) + refined **TBAA** (a real type-based hierarchy, not pointer-identity) + field-sensitivity for structs. No-capture/escape analysis for allocas and globals.
+- **Loop-carried dependence analysis** (GCD + range/SCEV-based) — the legality oracle for vectorization, LICM-of-loads, interchange, and LSR.
+- **Re-enable LICM load hoisting** behind the new per-site alias gate (back out this session's conservative "never hoist loads" once provably safe).
+Exit: alias queries answer may/no/must with field sensitivity; loop dependence answers "can iterations run in parallel"; LICM hoists loads safely (oracle-clean).
+
+## O2 — Memory & scalar optimization depth
+With real alias info, deepen the scalar/memory opts.
+- **GVN over memory** (value-number loads, redundant-load elimination) + **store-to-load forwarding** + **dead-store elimination**.
+- **Partial redundancy elimination (PRE)** / partial-dead-code, **global code motion (GCM)** — Click-style sea-of-nodes scheduling of computation to its best block.
+- **Better SCCP** (conditional + range-aware), **correlated value propagation** (use dominating conditions to refine ranges/known-bits).
+- **Stronger instcombine/reassociate** (known-bits, demanded-bits, the full algebraic-identity catalog).
+Exit: redundant memory ops eliminated; range/known-bits propagation feeds downstream; measurable scalar-code-size + speed wins on the integer/branchy buckets.
+
+## O3 — Loop nest optimization
+The cache-and-throughput milestone (where SPEC-fp is won).
+- **Loop strength reduction** (mature — the fan-out gives a v1), **IV canonicalization**, **unroll-and-jam**, **full unroll with cleanup**.
+- **Loop interchange, fusion, distribution, tiling** (cache locality) — needs the dependence analysis from O1.
+- **Loop unswitching, rotation, idiom recognition** (mem-idioms from the fan-out mature here).
+- (Stretch) a **polyhedral** layer (Graphite/Polly-equivalent) for affine nests — large, optional, huge on dense numeric code.
+Exit: loop benchmarks (matmul, stencils) within striking distance of gcc on the *scalar* loop shape, set up for vectorization.
+
+## O4 — Auto-vectorization (the biggest raw-throughput lever)
+cm has the IR opcodes (`extractelement/insertelement/shufflevector`) but **nothing produces vectors today**. This milestone is the single biggest win on numeric code (often 4–8×).
+- **SLP vectorizer** (straight-line: pack isomorphic scalar ops into vectors) — easier, broadly applicable, do first.
+- **Loop vectorizer** (widen a loop body by VF, generate prologue/remainder, handle reductions, masking) — gated by O1 dependence analysis.
+- **Target lowering**: x86-64 **SSE/AVX(/AVX-512)**, arm64 **NEON(/SVE)** — vector regclasses in regalloc, vector calling convention, vector isel patterns. Cost model to decide when vectorizing pays.
+- Reductions, gather/scatter (later), runtime alias checks (versioned loops) where static dependence is inconclusive.
+Exit: hot countable loops vectorize to SIMD; numeric bucket jumps several× and approaches gcc/clang.
+
+## O5 — Backend code quality
+The "last 20–30%" that separates decent from great codegen.
+- **Graph-coloring (Chaitin-Briggs) or PBQP register allocation** with coalescing + **rematerialization** + spill-cost modeling, replacing linear-scan. (Built+reverted this session for a fixed-PREG/two-address interference bug — retry here with that root cause known. **Punted to the very end per the user.**)
+- **Instruction scheduling**: list scheduling with a per-microarchitecture model (latencies, execution ports, issue width) — pre-RA and post-RA.
+- **Machine-level global isel / peephole maturity** (the fan-out gives a v1): full addressing-mode folding, flag reuse, BMI/LEA tricks, branch layout.
+- **Better calling-convention / ABI codegen**: tail-call (fan-out v1), arg/return optimization, shrink-wrapping, frame elimination.
+Exit: spill counts and instruction counts approach gcc -O2; scheduled code measurably faster on latency-bound loops.
+
+## O6 — Interprocedural & whole-program
+- **Aggressive inliner** with a real cost/benefit model + profile awareness; **partial inlining**, **inline-and-specialize**.
+- **IPO**: interprocedural constant propagation, **function specialization/cloning**, argument promotion, dead-arg/return elimination, **devirtualization** (less relevant for C but indirect-call promotion is).
+- **LTO optimization** (cm has LTO *plumbing* from M8; this adds the cross-module *optimization* on top): whole-program inlining, global DCE, **hot/cold splitting**, identical-code-folding.
+Exit: cross-TU optimization quality comparable to gcc/clang -flto on multi-file programs.
+
+## O7 — Profile-guided optimization (force multiplier — UN-punt PGO here)
+PGO routinely buys gcc/clang **10–20%** by getting the decisions above *right* instead of heuristic.
+- **Instrumentation-based PGO**: -fprofile-generate (edge/block counters) → profile → -fprofile-use feeding inlining, block layout, hot/cold splitting, register-allocation hints, branch prediction hints, vectorization decisions.
+- (Stretch) **sample-based PGO** (perf-style) for zero-instrumentation profiling; **BOLT-style** post-link binary optimization.
+Exit: PGO build of the benchmark corpus shows the expected 10–20% over cm -O2; cm self-PGO'd compiles faster.
+
+## O8 — Microarchitectural tuning & polish
+- **-march/-mtune** machinery: per-CPU scheduling models, feature gating (which ISA extensions), tuning flags.
+- **Cost-model calibration** against the real bench corpus (vectorize/unroll/inline thresholds tuned to measured wins, not guesses).
+- **Address remaining bench losses** one benchmark at a time (the long tail — this is what gcc/clang spent decades on).
+Exit: cm -O2/-O3 is *competitive* (within ~10–20%) with gcc/clang -O2/-O3 across the corpus, and **wins** on some targeted workloads.
+
+---
+
+## Workflow strategy (how we actually build it)
+- **Parallel fan-out per milestone** (like m16): independent passes/analyses developed in isolated worktrees, each gated by the dual-oracle harness + self-host, integrated **serially** into main (self-host can't be parallelized). Auto-push each integrated pass.
+- **Adversarial verification**: every new opt gets a csmith/yarpgen soak + AFL ICE soak; revert-don't-patch on any miscompile.
+- **Measurement-driven**: the O0 perf ratchet decides what's worth keeping. A pass that doesn't move the numbers (or costs too much compile time) is dropped.
+- **Correctness campaigns interleaved**: periodically clear the tracked pre-existing bugs (cs_5, 970217-1) and re-baseline torture, so the opt work builds on a clean floor.
+
+## Reality check
+- This is **O1→O8 ≈ a multi-quarter campaign** even with heavy parallelism. gcc/clang are ~hundreds of person-years each.
+- **"Beat gcc/clang everywhere" is unlikely**; **"competitive on -O2 and winning on targeted workloads (specific loop kernels, with PGO, on a tuned microarch)" is achievable.** Set the bar there.
+- For the **kernel goal, none of this is required** — a correct, complete, 2×-slower -O2 boots Linux fine. This campaign is the *ambition* track, run after the capstone.
+
+## Ordering rationale (one line)
+Measure (O0) → make memory analyzable (O1) → exploit it scalar+loop (O2,O3) → widen to SIMD (O4) → squeeze the backend (O5) → go whole-program (O6) → let profiles drive it all (O7) → tune to the metal (O8). Keystone is O1 alias/dependence; biggest single lever is O4 vectorization; force multiplier is O7 PGO; the "punted to the end" regalloc lives in O5.
+
+---
+
+# Appendix — Literature review (SOTA techniques, primary sources)
+
+Deep-research pass, 2026-06-04 (29 sources fetched, 122 claims extracted, 25 adversarially verified 3-vote, 24 confirmed / 1 refuted). Findings that **directly shape the milestones**, with measured impact and citations. Coverage was strong for alias/vectorization/regalloc/scheduling; **weak/absent** (no verified magnitudes) for PGO/AutoFDO, BOLT, ThinLTO/IPO, polyhedral, and superopt/ML/Alive2 — those need a dedicated follow-up search before O6/O7 are scoped quantitatively.
+
+### O1 (alias) — VALIDATED, and a better design surfaced
+- **Demand-driven alias analysis via CFL-reachability** (Zheng & Rugina, *Demand-Driven Alias Analysis for C*, POPL 2008): formulates may-alias queries as CFL-reachability over assignment/dereference graphs (mutually-recursive memory-alias `M` / value-alias `V` grammar) **without building or intersecting points-to sets**. On SPEC2000: **96% of queries in 0.52 ms/query, 65 KB**, and **~37× faster** than (and more accurate than) points-to-set intersection. → **Adopt demand-driven CFL-reachability as cm's alias oracle**, not whole-program Andersen/Steensgaard — it matches cm's query-based passes (LICM/GVN/vectorizer ask point queries) and is cheap. This is a refinement of O1's original "Andersen-style" plan.
+- TBAA specifics, GCD/Omega/range dependence tests: in scope but **no verified primary claim returned** — confirm against the C "char aliases everything" rule + a real type hierarchy when implementing.
+
+### O4 (vectorization) — VALIDATED architecture (model it on LLVM VPlan)
+- **VPlan** (LLVM docs): an explicit first-class model of vectorization candidates; **Legal → Plan → Execute** workflow where **only Execute mutates IR**; candidates modeled as **"recipes"** so the cost model evaluates *exactly* the code that will be generated. → cm's loop vectorizer should use a VPlan-style plan/cost/execute split, not ad-hoc rewriting.
+- **Runtime alias checks / loop versioning** are mandatory: emit checks that arrays are disjoint, fall back to the scalar loop on overlap (covers the cases O1 can't prove statically). Cost model picks **both VF (vectorization factor) and interleave/unroll factor**.
+- **Reductions**: widen the accumulator, reduce lanes at loop exit; **FP reductions need relaxed-math** (`-fassociative-math -fno-signed-zeros -fno-trapping-math`) since FP add isn't associative — a legality gate, not a free transform.
+- **SLP vectorizer is separate** from the loop vectorizer (bottom-up, basic-block granularity; Larsen & Amarasinghe PLDI'00). → keep cm's SLP and loop vectorizer as **two passes** (plan already does; do SLP first, it's easier).
+- **Scalable vectors** (SVE/RVV): `<vscale x N x ty>`, one binary for many widths; LLVM gates via `-scalable-vectorization`. → a later add; fixed-width SSE/AVX/NEON first.
+- **Cost model must be target-parameterized** (GCC `TARGET_VECTORIZE_BUILTIN_VECTORIZATION_COST`: vector-memory cost depends on vectype + misalignment). → cm needs per-target vector cost hooks.
+
+### O5 (backend) — REFINES the regalloc choice
+- **Greedy allocator** (LLVM RegAllocGreedy, Olesen): two backtracking mechanisms beat linear-scan's immediate spill — **(1) eviction** of lower-spill-weight ranges (second chance to assign), **(2) live-range splitting** into pieces re-queued; spill only when splitting won't help. Measured **1–2% smaller, up to 10% faster** than linear scan (LLVM 3.0/2011; "up to 10%" is best-case). *(One specific claim — that greedy processes ranges in decreasing-spill-weight order, big-first — was **refuted 0-3**; don't assume that ordering.)*
+- **SSA-based linear scan** (Wimmer & Franz, CGO 2010): on SSA, lifetime intervals build **without dataflow analysis** (one def per var), and some intersection tests are skipped (SSA guarantees non-intersection); their SSA HotSpot allocator was **simpler/faster with equal-or-slightly-better code**. → **Strong signal: build cm's allocator on SSA form** (cm IR is already SSA), and consider **SSA-greedy (eviction + splitting)** rather than classic Chaitin-Briggs. Lower risk than the graph-coloring attempt that failed this session.
+- **PBQP** (Hames & Scholz, JMLC 2006): near-optimal, **97.4% of SPEC2000 functions solved optimally** (branch-and-bound, ~3–4× slower — a yardstick, not production), heuristic **matches graph coloring on IA-32**. → a viable alternative allocator design if greedy stalls; keep in pocket.
+- **Modulo scheduling** (software pipelining; Rau MICRO-27'94): throughput bound **MII = Max(ResMII, RecMII)**, `ResMII = max_r uses(r)/count(r)`, `RecMII = max_c delay(c)/distance(c)`. → the scheduling milestone's core formula. Note: on modern **out-of-order** cores, scheduling matters most for **in-order/latency-bound loops**; weigh effort accordingly.
+
+### Open (needs a follow-up literature pass before scoping O3/O6/O7 quantitatively)
+PGO instrumentation vs **AutoFDO** sample-based, **BOLT** post-link, block layout / hot-cold splitting % wins; **ThinLTO** architecture + IPSCCP / function-specialization / devirtualization-ICP measured wins; **polyhedral** (Polly/Graphite/ISL) payoff envelope; **Souper/STOKE/e-graphs/equality-saturation/MLGO**; **Alive2** translation validation for keeping aggressive opts correct (Utah PLDI'21 — strongly relevant to our revert-don't-patch discipline; consider adopting an Alive2-style checker as a *correctness* tool across the whole campaign). The first pass returned sources for these but no verified magnitude claims within budget.
+
+### One cross-cutting takeaway
+The verified evidence concentrates the highest-leverage, best-evidenced milestones as: **(1) demand-driven alias analysis + TBAA (O1), (2) cost-model/VPlan loop vectorizer + SLP + runtime alias checks (O4), (3) SSA-based greedy register allocation with eviction + splitting (O5).** That is exactly the plan's keystone (O1) → biggest-lever (O4) → backend (O5) spine, now with primary-source backing and concrete designs.
