@@ -38,3 +38,4 @@
 #include "startup.c"
 #include "ubsan.c"
 #include "asan.c"
+#include "backtrace.c"

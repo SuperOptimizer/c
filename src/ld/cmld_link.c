@@ -436,12 +436,18 @@ cm_status cm_ld_apply_reloc_dyn(ld_ctx *c, ld_input *inputs, size_t input_idx,
 // ET_EXEC, e_entry = address of the entry symbol.
 // ---------------------------------------------------------------------------
 typedef struct {
+    uint32_t type;      // PT_* (PT_LOAD unless a special segment like GNU_EH_FRAME)
     uint32_t flags;     // PF_*
     uint64_t vaddr;
     uint64_t file_off;
     uint64_t file_size; // bytes on disk
     uint64_t mem_size;  // bytes in memory (>= file_size for bss)
+    uint64_t align;     // p_align
 } ld_segment;
+
+#ifndef PT_GNU_EH_FRAME
+#define PT_GNU_EH_FRAME 0x6474e550u
+#endif
 
 // A section-header descriptor for the emitted executable. cmld writes a proper
 // section table (NULL + one section per loaded class + .got + .shstrtab) so that
@@ -876,15 +882,34 @@ cm_status cm_ld_link(const cm_ld_options *opts) {
     // PT_LOAD per class that has content; the text segment starts at vaddr=base
     // (covering the ehdr+phdrs prefix). file_size excludes trailing NOBITS;
     // mem_size spans to the segment's high water mark.
-    ld_segment segs[LD_CLASS_BSS + 2];
+    ld_segment segs[LD_CLASS_BSS + 3];
     size_t nseg = 0;
     // Section descriptors mirror the loaded class regions; NULL + up to 4 class
     // sections + .got + .shstrtab.
-    ld_shdr shd[LD_CLASS_BSS + 3];
+    ld_shdr shd[LD_CLASS_BSS + 5];
     size_t nshd = 0;
     static const char *cls_name[LD_CLASS_BSS + 1] = {
         ".text", ".rodata", ".data", ".bss"
     };
+
+    // CFI: locate the merged .eh_frame / .eh_frame_hdr extents within the RODATA
+    // region so we can give them their own (named) output section headers + a
+    // PT_GNU_EH_FRAME program header. Unwinders (and gdb/llvm-dwarfdump) key off
+    // these names; the bytes are otherwise indistinguishable in .rodata.
+    uint64_t ehf_lo = 0, ehf_hi = 0; bool ehf_any = false;
+    uint64_t ehh_lo = 0, ehh_hi = 0; bool ehh_any = false;
+    for (size_t i = 0; i < np; i++) {
+        const cm_section *sec = &inputs[parr[i].input].obj->secs[parr[i].sec];
+        if (!sec->name) continue;
+        uint64_t s0 = parr[i].vaddr, s1 = parr[i].vaddr + parr[i].size;
+        if (strcmp(sec->name, ".eh_frame") == 0) {
+            if (!ehf_any) { ehf_lo = s0; ehf_hi = s1; ehf_any = true; }
+            else { if (s0 < ehf_lo) ehf_lo = s0; if (s1 > ehf_hi) ehf_hi = s1; }
+        } else if (strcmp(sec->name, ".eh_frame_hdr") == 0) {
+            if (!ehh_any) { ehh_lo = s0; ehh_hi = s1; ehh_any = true; }
+            else { if (s0 < ehh_lo) ehh_lo = s0; if (s1 > ehh_hi) ehh_hi = s1; }
+        }
+    }
     for (int cls = LD_CLASS_TEXT; cls <= LD_CLASS_BSS; cls++) {
         uint64_t lo = 0, hi = 0, file_hi = 0; bool any = false;
         for (size_t i = 0; i < np; i++) {
@@ -905,11 +930,13 @@ cm_status cm_ld_link(const cm_ld_options *opts) {
         uint32_t pf = PF_R;
         if (cls == LD_CLASS_TEXT) pf |= PF_X;
         if (cls == LD_CLASS_DATA || cls == LD_CLASS_BSS) pf |= PF_W;
+        segs[nseg].type = PT_LOAD;
         segs[nseg].flags = pf;
         segs[nseg].vaddr = lo;
         segs[nseg].file_off = lo - base;           // by the layout invariant
         segs[nseg].file_size = file_hi - lo;       // trailing NOBITS excluded
         segs[nseg].mem_size = hi - lo;
+        segs[nseg].align = CM_LD_PAGE;
         nseg++;
 
         // Mirror this class region as a section header.
@@ -925,6 +952,22 @@ cm_status cm_ld_link(const cm_ld_options *opts) {
         shd[nshd].align  = CM_LD_PAGE;
         nshd++;
     }
+
+    // Named CFI section headers (descriptive; the bytes already live in .rodata's
+    // PT_LOAD). Emitting them lets gdb/llvm-dwarfdump/backtrace find unwind info.
+    if (ehf_any) {
+        shd[nshd].name = ".eh_frame"; shd[nshd].type = SHT_PROGBITS;
+        shd[nshd].flags = SHF_ALLOC; shd[nshd].addr = ehf_lo;
+        shd[nshd].offset = ehf_lo - base; shd[nshd].size = ehf_hi - ehf_lo;
+        shd[nshd].align = 8; nshd++;
+    }
+    if (ehh_any) {
+        shd[nshd].name = ".eh_frame_hdr"; shd[nshd].type = SHT_PROGBITS;
+        shd[nshd].flags = SHF_ALLOC; shd[nshd].addr = ehh_lo;
+        shd[nshd].offset = ehh_lo - base; shd[nshd].size = ehh_hi - ehh_lo;
+        shd[nshd].align = 4; nshd++;
+    }
+
     // The GOT is its own RW PT_LOAD. Its file offset is the page-aligned end of
     // the section payloads (which the payload writer ends at file_hi-base for the
     // highest loaded section). got_base is page-aligned, so this keeps p_offset
@@ -941,11 +984,13 @@ cm_status cm_ld_link(const cm_ld_options *opts) {
             if (e > payload_end) payload_end = e;
         }
         got_file_off = (payload_end + CM_LD_PAGE - 1) & ~(CM_LD_PAGE - 1);
+        segs[nseg].type = PT_LOAD;
         segs[nseg].flags = PF_R | PF_W;
         segs[nseg].vaddr = c.got_base;
         segs[nseg].file_off = got_file_off;
         segs[nseg].file_size = got_size;
         segs[nseg].mem_size = got_size;
+        segs[nseg].align = CM_LD_PAGE;
         nseg++;
 
         shd[nshd].name   = ".got";
@@ -957,6 +1002,19 @@ cm_status cm_ld_link(const cm_ld_options *opts) {
         shd[nshd].align  = 8;
         nshd++;
     }
+    // PT_GNU_EH_FRAME -> .eh_frame_hdr, so the runtime unwinder (dl_iterate_phdr /
+    // backtrace) and gdb can find the binary-search FDE index.
+    if (ehh_any) {
+        segs[nseg].type = PT_GNU_EH_FRAME;
+        segs[nseg].flags = PF_R;
+        segs[nseg].vaddr = ehh_lo;
+        segs[nseg].file_off = ehh_lo - base;
+        segs[nseg].file_size = ehh_hi - ehh_lo;
+        segs[nseg].mem_size = ehh_hi - ehh_lo;
+        segs[nseg].align = 4;
+        nseg++;
+    }
+
     if (nseg > CM_LD_MAXPHDR) {
         ld_err("too many segments%s", "");
         cm_arena_destroy(arena); return CM_ERR_LIMIT;
@@ -989,14 +1047,14 @@ cm_status cm_ld_link(const cm_ld_options *opts) {
 
     // ---- write phdrs ----
     for (size_t sgi = 0; sgi < nseg; sgi++) {
-        put_u32(&out, PT_LOAD);
+        put_u32(&out, segs[sgi].type);
         put_u32(&out, segs[sgi].flags);
         put_u64(&out, segs[sgi].file_off);
         put_u64(&out, segs[sgi].vaddr);
         put_u64(&out, segs[sgi].vaddr);          // p_paddr
         put_u64(&out, segs[sgi].file_size);
         put_u64(&out, segs[sgi].mem_size);
-        put_u64(&out, CM_LD_PAGE);               // p_align
+        put_u64(&out, segs[sgi].align);          // p_align
     }
 
     // ---- write section payloads (file_offset == vaddr - base) ----
@@ -1028,7 +1086,7 @@ cm_status cm_ld_link(const cm_ld_options *opts) {
         // Build .shstrtab: leading NUL, then each section name, then ".shstrtab".
         cm_vec shstr; cm_vec_init(&shstr, sizeof(uint8_t), arena);
         CM_VEC_PUSH(&shstr, uint8_t, 0);
-        uint32_t name_off[LD_CLASS_BSS + 3];
+        uint32_t name_off[LD_CLASS_BSS + 5];
         for (size_t i = 0; i < nshd; i++) {
             name_off[i] = (uint32_t)shstr.len;
             for (const char *p = shd[i].name; *p; p++) CM_VEC_PUSH(&shstr, uint8_t, (uint8_t)*p);

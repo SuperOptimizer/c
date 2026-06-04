@@ -6,6 +6,7 @@
 // object side (cm_objemit_build.c) turns the unit into a cm_obj.
 #include "cm_objemit.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 #include "cm_arena.h"
@@ -17,6 +18,7 @@
 #include "cm_mc_encode.h"
 #include "cm_target.h"
 #include "cm_dwarf.h"
+#include "cm_ehframe.h"
 
 // A named output section requested via __attribute__((section("name"))) (slice
 // 3b). Code/data bytes accumulate into `buf`; nobits sections (all-zero data in
@@ -265,6 +267,10 @@ cm_status cm_emit_lower_module(cm_arena *arena, const cm_target_desc *t,
     // -g: function ranges for subprogram DIEs (collected during the loop).
     cm_dwarf_func *dfuncs = nullptr; size_t ndfunc = 0, dfcap = 0;
 
+    // .eh_frame: per-function frame descriptors (always collected; CFI is a
+    // deterministic function of the prologue, emitted for all ELF objects).
+    cm_eh_func *ehfuncs = nullptr; size_t nehfunc = 0, ehcap = 0;
+
     for (const cm_func *fn = m->funcs; fn; fn = fn->next) {
         if (!fn->is_definition) continue;
 
@@ -366,6 +372,32 @@ cm_status cm_emit_lower_module(cm_arena *arena, const cm_target_desc *t,
                 .decl_loc = decl,
                 .ret_type = fn->type ? fn->type->u.fn.ret : nullptr,
                 .locals = locs, .nlocal = nloc };
+        }
+
+        // .eh_frame: collect this function's frame descriptor from the post-PEI
+        // MIR state (frame_size + callee-saved set). Custom-section functions are
+        // skipped here (they are not part of the .text the FDEs describe). The
+        // csr push order on x86 mirrors enc_prologue: pregs 0..15 minus fp/sp.
+        if (!moved_to_nsec) {
+            uint32_t *csr = nullptr; size_t ncsr = 0;
+            if (arch != CM_ARCH_AARCH64) {
+                csr = cm_arena_alloc(arena, 16 * sizeof *csr, alignof(uint32_t));
+                const cm_reginfo *ri = t->regs;
+                for (uint32_t pr = 0; pr < 16; pr++) {
+                    if (pr == ri->fp_reg || pr == ri->sp_reg) continue;
+                    if (mf->used_callee_saved & (1ull << pr)) csr[ncsr++] = pr;
+                }
+            }
+            if (nehfunc == ehcap) {
+                size_t nc = ehcap ? ehcap * 2 : 16;
+                cm_eh_func *ne = cm_arena_alloc(arena, nc * sizeof *ne, alignof(cm_eh_func));
+                if (nehfunc) memcpy(ne, ehfuncs, nehfunc * sizeof *ne);
+                ehfuncs = ne; ehcap = nc;
+            }
+            ehfuncs[nehfunc++] = (cm_eh_func){
+                .name = cm_arena_strdup(arena, fn->name),
+                .text_off = start, .text_len = ctx.code_len - start,
+                .frame_size = mf->frame_size, .csr = csr, .ncsr = ncsr };
         }
     }
 
@@ -651,6 +683,22 @@ cm_status cm_emit_lower_module(cm_arena *arena, const cm_target_desc *t,
             .rows = ctx.rows, .nrow = ctx.nrow };
         CM_TRY(cm_dwarf_emit(arena, &di, &dsink));
         secs = dctx.secs; nsec = dctx.nsec;
+    }
+
+    // ---- .eh_frame + .eh_frame_hdr (CFI; always emitted for unwinding) -------
+    // Gated by CM_NO_EH_FRAME for the self-host bootstrap if it ever perturbs the
+    // byte-identical gate (the CFI is a deterministic function of the prologue, so
+    // it should not — but the escape hatch keeps the gate safe).
+    if (nehfunc && !getenv("CM_NO_EH_FRAME")) {
+        dwarf_emit_ctx ectx = { .ec = &ctx, .secs = secs, .nsec = nsec, .base_nsec = nsec };
+        cm_dwarf_sink esink = { .ctx = &ectx,
+                                .sym_for_text   = dwarf_sym_for_text,
+                                .add_section    = dwarf_add_section,
+                                .sym_for_section= dwarf_sym_for_section,
+                                .add_reloc      = dwarf_add_reloc };
+        cm_eh_info ei = { .arch = (uint8_t)arch, .funcs = ehfuncs, .nfunc = nehfunc };
+        CM_TRY(cm_ehframe_emit(arena, &ei, &esink));
+        secs = ectx.secs; nsec = ectx.nsec;
     }
 
     out->arch = (uint8_t)arch;

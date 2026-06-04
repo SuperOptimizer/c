@@ -16,7 +16,9 @@ _start:
 	add	x1, sp, #8             // argv = sp+8
 	add	x2, x1, x0, lsl #3     // envp = argv + argc*8 ...
 	add	x2, x2, #8             //        ... + 8 (skip NULL terminator)
-	and	sp, sp, #-16           // align
+	mov	x9, sp                 // align sp to 16 (GNU-as/clang-IAS portable:
+	and	x9, x9, #-16           //   `and sp, sp, #imm` is rejected by GNU as,
+	mov	sp, x9                 //   SP is not a valid AND dest there)
 	bl	__cmlibc_start_main    // (argc, argv, envp) -> w0 = exit code
 	mov	x8, #94                // SYS_exit_group
 	svc	#0
@@ -161,5 +163,18 @@ __cm_clone:
 	svc	#0
 	brk	#0
 	.size __cm_clone, .-__cm_clone
+
+// void __cm_bt_capture(bt_regs *out) — snapshot pc/sp/fp of the CALLER.
+// out: {u64 pc; u64 sp; u64 fp}, x0=out.  pc = x30 (our return addr = caller's
+// call site); sp = caller's sp (== our sp, leaf, no frame); fp = x29 (caller fp).
+	.globl __cm_bt_capture
+	.type __cm_bt_capture, %function
+__cm_bt_capture:
+	str	x30, [x0, #0]          // out->pc = return address
+	mov	x1, sp
+	str	x1,  [x0, #8]          // out->sp
+	str	x29, [x0, #16]         // out->fp = caller's frame pointer
+	ret
+	.size __cm_bt_capture, .-__cm_bt_capture
 
 	.section .note.GNU-stack,"",%progbits

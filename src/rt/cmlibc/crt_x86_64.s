@@ -173,4 +173,19 @@ __cm_restore_rt:
 	syscall
 	.size __cm_restore_rt, .-__cm_restore_rt
 
+# void __cm_bt_capture(bt_regs *out) — snapshot pc/sp/fp of the CALLER so the
+# unwinder can step from the call site. out: {u64 pc; u64 sp; u64 fp}, rdi=out.
+# pc  = return address (the instruction after the call to __cm_bt_capture);
+# sp  = caller's rsp after our ret; fp  = caller's rbp.
+	.globl __cm_bt_capture
+	.type __cm_bt_capture, @function
+__cm_bt_capture:
+	movq	(%rsp), %rax            # return address = caller pc
+	movq	%rax, 0(%rdi)           # out->pc
+	leaq	8(%rsp), %rax           # caller's rsp (after our ret)
+	movq	%rax, 8(%rdi)           # out->sp
+	movq	%rbp, 16(%rdi)          # out->fp = caller's rbp
+	ret
+	.size __cm_bt_capture, .-__cm_bt_capture
+
 	.section .note.GNU-stack,"",@progbits
