@@ -4,6 +4,8 @@
 // model. See cm_regalloc.h for the contract.
 #include "cm_regalloc.h"
 
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "cm_target.h"
@@ -285,8 +287,33 @@ static void ra_touch(ra_interval *iv, cm_vreg v, int32_t p, bool def, uint8_t cl
     // destroyed. We model this as a per-vreg "forbidden" preg mask. A vreg that
     // is merely defined or last-used AT point p is not spanning it, so we use a
     // strict interior test (first < p < last), matching the call-crossing rule.
+    //
+    // SOUNDNESS — explicit fixed-PREG operands (the gap that killed the prior
+    // graph-coloring attempt). isel emits fixed physical registers DIRECTLY as
+    // CM_MOP_PREG operands (e.g. `mov RAX <- cap0` for a return value, the RCX
+    // shift-count pin, the RAX/RDX division dance, return-value and call-arg
+    // moves). Historically the allocator relied ENTIRELY on isel ALSO setting a
+    // matching `implicit_defs` bit on the same instruction — a fragile redundancy
+    // the isel does NOT always honor (the small-aggregate and scalar RETURN-value
+    // moves write RAX/RDX/XMM0 with NO implicit_defs, staying correct only because
+    // nothing *happened* to be live across them). A live vreg that SPANS an
+    // instruction which writes a fixed preg P must avoid P regardless of whether
+    // implicit_defs advertised it, or that write silently destroys the vreg. We
+    // therefore derive the clobber set from BOTH implicit_defs AND every fixed-
+    // PREG operand that is a def (or read-modify-write def) on the instruction —
+    // making the interference model COMPLETE and independent of the isel's
+    // bookkeeping. (A PREG that is a pure use, e.g. `%cl` source of a shift, is
+    // NOT a clobber and is not added.) The strict-interior test (first < p < last)
+    // means a vreg merely defined-at or last-used-at p does not "span" p, so the
+    // consumer/producer of the very preg is unaffected — matching the call rule.
     for (uint32_t p = 0; p < ninst; p++) {
-        uint64_t cl = flat[p].inst->implicit_defs;
+        cm_mir_inst *in = flat[p].inst;
+        uint64_t cl = in->implicit_defs;
+        for (uint16_t o = 0; o < in->noperands; o++) {
+            cm_mop *m = &in->operands[o];
+            if (m->kind == CM_MOP_PREG && m->is_def && m->u.preg < 64)
+                cl |= (1ull << m->u.preg);
+        }
         if (!cl) continue;
         for (uint32_t v = 0; v < f->next_vreg; v++)
             if (iv[v].live && iv[v].first < (int32_t)p && iv[v].last > (int32_t)p)
@@ -310,14 +337,20 @@ static void ra_touch(ra_interval *iv, cm_vreg v, int32_t p, bool def, uint8_t cl
     ra_pool *pools = CM_ARENA_NEW_N(a, ra_pool, ri->n_classes);
     uint32_t (*scratch)[RA_NSCRATCH] =
         (uint32_t (*)[RA_NSCRATCH])CM_ARENA_NEW_N(a, uint32_t, (size_t)ri->n_classes * RA_NSCRATCH);
-    for (size_t c = 0; c < ri->n_classes; c++) {
-        pools[c].members = ri->classes[c].members;
-        size_t total = ri->classes[c].n_members;
-        size_t reserve = total > RA_NSCRATCH ? RA_NSCRATCH : 0;  // never starve tiny classes
-        pools[c].n = total - reserve;
-        for (uint32_t s = 0; s < RA_NSCRATCH; s++)
-            scratch[c][s] = ri->classes[c].members[total - 1 - (s % (reserve ? reserve : 1))];
-    }
+    // SCRATCH RESERVATION is only NEEDED when the function actually spills (the
+    // reserved pregs carry reload/store traffic). Carving 3 pregs off the top of
+    // every class unconditionally shrinks the allocatable GR pool 16->13 (and XMM
+    // 16->13), which can *itself induce spills* in a function that would otherwise
+    // fit. So we allocate in up to two passes: pass 0 uses the FULL pool (reserve
+    // 0) — if it spills nothing, no scratch is ever needed and we keep that denser
+    // result; only if pass 0 spilled do we redo with reserve=RA_NSCRATCH so the
+    // spill rewrite has its dedicated scratch pregs. This strictly reduces spills
+    // vs the old always-reserve scheme, never causes a spilled function to lose
+    // its scratch (a spilling function always runs the reserved pass), and stays
+    // deterministic (so stage2==stage3 self-host holds). `scratch[]` is rebuilt
+    // each pass to match the reserve in force. NOTE: pass 0's scratch[] is the
+    // FULL-pool layout but is never consulted because pass 0 produced no spills.
+    uint32_t saved_nslots = f->nslots;   // restore point if we must retry
 
     // Order vregs by interval start for the linear scan.
     uint32_t *order = CM_ARENA_NEW_N(a, uint32_t, f->next_vreg);
@@ -340,76 +373,112 @@ static void ra_touch(ra_interval *iv, cm_vreg v, int32_t p, bool def, uint8_t cl
     uint32_t  *nactive = CM_ARENA_NEW_N(a, uint32_t, ri->n_classes);
     // free reg bitsets per class (over physreg id space, max 64 regs)
     uint64_t  *busy = CM_ARENA_NEW_N(a, uint64_t, ri->n_classes);
-    for (size_t c = 0; c < ri->n_classes; c++) {
+    for (size_t c = 0; c < ri->n_classes; c++)
         active[c] = CM_ARENA_NEW_N(a, uint32_t, nlive ? nlive : 1);
-        nactive[c] = 0; busy[c] = 0;
-    }
 
     uint64_t caller_saved = t->cc.caller_saved;
 
-    // Helper: try to grab a free preg of class c, avoiding caller-saved if asked.
-    // Returns preg id or 0xFFFFFFFF.
-    for (uint32_t oi = 0; oi < nlive; oi++) {
-        uint32_t v = order[oi];
-        uint8_t c = iv[v].cls;
-        int32_t start = iv[v].first;
-
-        // Expire old intervals in this class whose end < start.
-        uint32_t w = 0;
-        for (uint32_t k = 0; k < nactive[c]; k++) {
-            uint32_t av = active[c][k];
-            if (iv[av].last < start && f->vreg_assign[av] >= 0) {
-                busy[c] &= ~(1ull << (uint32_t)f->vreg_assign[av]);
-            } else {
-                active[c][w++] = av;
-            }
+    // ----- the linear scan, run in up to two passes (see SCRATCH RESERVATION) ---
+    // Pass 0: reserve=0 (full pool). If it spills, Pass 1: reserve=RA_NSCRATCH.
+    bool any_spill = false;
+    for (int rpass = 0; rpass < 2; rpass++) {
+        size_t reserve = (rpass == 0) ? 0 : RA_NSCRATCH;
+        // (Re)build the class pools + scratch layout for this reserve level.
+        for (size_t c = 0; c < ri->n_classes; c++) {
+            pools[c].members = ri->classes[c].members;
+            size_t total = ri->classes[c].n_members;
+            size_t res = (total > reserve) ? reserve : 0;  // never starve tiny classes
+            pools[c].n = total - res;
+            for (uint32_t s = 0; s < RA_NSCRATCH; s++)
+                scratch[c][s] = ri->classes[c].members[total - 1 - (s % (res ? res : 1))];
         }
-        nactive[c] = w;
+        // Reset all mutable allocation state for a clean pass.
+        for (uint32_t i = 0; i < f->next_vreg; i++) { f->vreg_assign[i] = -1; f->vreg_spill[i] = -1; }
+        f->used_callee_saved = 0;
+        f->nslots = saved_nslots;
+        for (size_t c = 0; c < ri->n_classes; c++) { nactive[c] = 0; busy[c] = 0; }
+        any_spill = false;
 
-        // Pick a register.
-        uint32_t chosen = 0xFFFFFFFFu;
-        // Prefer callee-saved if the value crosses a call; else prefer caller-saved.
-        for (int pass = 0; pass < 2 && chosen == 0xFFFFFFFFu; pass++) {
-            for (size_t mi = 0; mi < pools[c].n; mi++) {
-                uint32_t pr = pools[c].members[mi];
-                if (busy[c] & (1ull << pr)) continue;
-                if (iv[v].forbidden & (1ull << pr)) continue;  // clobbered across this range
-                bool is_caller = (caller_saved & (1ull << pr)) != 0;
-                bool want_caller = !iv[v].crosses_call;
-                if (pass == 0 && is_caller != want_caller) continue;
-                chosen = pr; break;
-            }
-        }
+        for (uint32_t oi = 0; oi < nlive; oi++) {
+            uint32_t v = order[oi];
+            uint8_t c = iv[v].cls;
+            int32_t start = iv[v].first;
 
-        if (chosen != 0xFFFFFFFFu) {
-            f->vreg_assign[v] = (int32_t)chosen;
-            busy[c] |= (1ull << chosen);
-            if (!(caller_saved & (1ull << chosen)) && chosen != ri->sp_reg && chosen != ri->fp_reg)
-                f->used_callee_saved |= (1ull << chosen);
-            // insert into active sorted by end
-            uint32_t pos = nactive[c];
-            active[c][pos] = v;
-            while (pos > 0 && iv[active[c][pos-1]].last > iv[v].last) {
-                uint32_t tmp = active[c][pos-1]; active[c][pos-1] = active[c][pos]; active[c][pos] = tmp; pos--;
+            // Expire old intervals in this class whose end < start.
+            uint32_t w = 0;
+            for (uint32_t k = 0; k < nactive[c]; k++) {
+                uint32_t av = active[c][k];
+                if (iv[av].last < start && f->vreg_assign[av] >= 0) {
+                    busy[c] &= ~(1ull << (uint32_t)f->vreg_assign[av]);
+                } else {
+                    active[c][w++] = av;
+                }
             }
-            nactive[c]++;
-        } else {
-            // Spill: pick active interval with furthest end (incl. current).
-            uint32_t spill = v;
-            for (uint32_t k = 0; k < nactive[c]; k++)
-                if (iv[active[c][k]].last > iv[spill].last) spill = active[c][k];
-            if (spill == v) {
-                f->vreg_spill[v] = (int32_t)cm_mir_new_slot(f, 8, 8);
+            nactive[c] = w;
+
+            // Pick a register.
+            uint32_t chosen = 0xFFFFFFFFu;
+            // Prefer callee-saved if the value crosses a call; else prefer caller-saved.
+            for (int pass = 0; pass < 2 && chosen == 0xFFFFFFFFu; pass++) {
+                for (size_t mi = 0; mi < pools[c].n; mi++) {
+                    uint32_t pr = pools[c].members[mi];
+                    if (busy[c] & (1ull << pr)) continue;
+                    if (iv[v].forbidden & (1ull << pr)) continue;  // clobbered across this range
+                    bool is_caller = (caller_saved & (1ull << pr)) != 0;
+                    bool want_caller = !iv[v].crosses_call;
+                    if (pass == 0 && is_caller != want_caller) continue;
+                    chosen = pr; break;
+                }
+            }
+
+            if (chosen != 0xFFFFFFFFu) {
+                f->vreg_assign[v] = (int32_t)chosen;
+                busy[c] |= (1ull << chosen);
+                if (!(caller_saved & (1ull << chosen)) && chosen != ri->sp_reg && chosen != ri->fp_reg)
+                    f->used_callee_saved |= (1ull << chosen);
+                // insert into active sorted by end
+                uint32_t pos = nactive[c];
+                active[c][pos] = v;
+                while (pos > 0 && iv[active[c][pos-1]].last > iv[v].last) {
+                    uint32_t tmp = active[c][pos-1]; active[c][pos-1] = active[c][pos]; active[c][pos] = tmp; pos--;
+                }
+                nactive[c]++;
             } else {
-                // give current the spilled one's register, spill the other.
-                uint32_t pr = (uint32_t)f->vreg_assign[spill];
-                f->vreg_assign[v] = (int32_t)pr;
-                f->vreg_spill[spill] = (int32_t)cm_mir_new_slot(f, 8, 8);
-                f->vreg_assign[spill] = -1;
-                // replace spill with v in active
+                any_spill = true;
+                // Spill: pick active interval with furthest end (incl. current).
+                uint32_t spill = v;
                 for (uint32_t k = 0; k < nactive[c]; k++)
-                    if (active[c][k] == spill) { active[c][k] = v; break; }
+                    if (iv[active[c][k]].last > iv[spill].last) spill = active[c][k];
+                if (spill == v) {
+                    f->vreg_spill[v] = (int32_t)cm_mir_new_slot(f, 8, 8);
+                } else {
+                    // give current the spilled one's register, spill the other.
+                    uint32_t pr = (uint32_t)f->vreg_assign[spill];
+                    f->vreg_assign[v] = (int32_t)pr;
+                    f->vreg_spill[spill] = (int32_t)cm_mir_new_slot(f, 8, 8);
+                    f->vreg_assign[spill] = -1;
+                    // replace spill with v in active
+                    for (uint32_t k = 0; k < nactive[c]; k++)
+                        if (active[c][k] == spill) { active[c][k] = v; break; }
+                }
             }
+        }
+        // Pass 0 with the full pool succeeded with no spills => keep it (no scratch
+        // needed). Otherwise loop once more with scratch reserved.
+        if (!any_spill) break;
+    }
+
+    // Optional spill-accounting (CM_RA_STATS=1): report per-function spill count
+    // and vreg count to stderr. Test-only; off by default so it never perturbs a
+    // normal compile. Used to measure the allocator's effectiveness on tests/bench.
+    {
+        static int ra_stats = -1;
+        if (ra_stats < 0) { const char *e = getenv("CM_RA_STATS"); ra_stats = (e && *e == '1') ? 1 : 0; }
+        if (ra_stats) {
+            uint32_t nsp = 0;
+            for (uint32_t v = 0; v < f->next_vreg; v++) if (f->vreg_spill[v] >= 0) nsp++;
+            fprintf(stderr, "RA_STATS %s vregs=%u spills=%u\n",
+                    f->name ? f->name : "?", f->next_vreg, nsp);
         }
     }
 
