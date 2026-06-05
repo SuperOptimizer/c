@@ -27,6 +27,7 @@
 // unchanged in v1; the value is a sound, deterministic, byte-stable unroller for
 // the cases it does prove, leaving the door open for SCEV-driven generality.
 #include <string.h>
+#include <stdlib.h>   // getenv (autotuning knobs, see unroll_max_trips/budget)
 
 #include "cm_analysis.h"
 #include "cm_arena.h"
@@ -38,6 +39,36 @@
 // Fixed v1 budgets (no -O level is threaded into a FUNC pass; deterministic).
 #define CM_UNROLL_MAX_TRIPS 8u
 #define CM_UNROLL_BUDGET    64u    // trips * body-instruction-count ceiling
+
+// -Omax autotuning knobs (docs/PLAN-optimization-dominance.md, "offline tier").
+// The trip-count cap and the size budget are the defaults above unless the
+// environment overrides them via CM_UNROLL_MAX_TRIPS=N / CM_UNROLL_BUDGET=N
+// (read ONCE, cached). When the env vars are ABSENT the values are exactly the
+// #defines, so codegen is bit-identical to today and self-host is unaffected.
+// (NB: v1 unroll proves the trip count but applies no mutation, so these only
+// drive the *recognizer* today; they are plumbed runtime-searchable now so the
+// autotuner can sweep them once the SCEV-backed transform lands.) Idiom mirrors
+// CM_ARENA_MAX_MB in cm_arena.c.
+static uint32_t env_u32(const char *name, uint32_t dflt) {
+    const char *e = getenv(name);
+    if (!e || !*e) return dflt;
+    unsigned long v = 0; bool any = false;
+    for (const char *p = e; *p >= '0' && *p <= '9'; p++) {
+        v = v*10 + (unsigned long)(*p - '0'); any = true;
+    }
+    if (!any) return dflt;
+    return (v > 0xffffffffUL) ? 0xffffffffu : (uint32_t)v;
+}
+static uint32_t unroll_max_trips(void) {
+    static uint32_t cached = 0;
+    if (cached == 0) cached = env_u32("CM_UNROLL_MAX_TRIPS", CM_UNROLL_MAX_TRIPS);
+    return cached;
+}
+static uint32_t unroll_budget(void) {
+    static uint32_t cached = 0;
+    if (cached == 0) cached = env_u32("CM_UNROLL_BUDGET", CM_UNROLL_BUDGET);
+    return cached;
+}
 
 // In v1 we only recognize the shape; performing the clone+rewire safely for the
 // general single-block case is deferred to the SCEV-backed implementation. To
@@ -149,11 +180,11 @@ cm_pass_result cm_pass_unroll_run(cm_pass_ctx *ctx, cm_func *f) {
 
         uint32_t trips = 0;
         if (!compute_trip_count(h, &trips)) continue;
-        if (trips == 0 || trips > CM_UNROLL_MAX_TRIPS) continue;
+        if (trips == 0 || trips > unroll_max_trips()) continue;
 
         uint32_t body = 0;
         for (const cm_inst *in = h->first; in; in = in->next) body++;
-        if (trips * body > CM_UNROLL_BUDGET) continue;
+        if (trips * body > unroll_budget()) continue;
 
         // Proven fully unrollable. v1 stops here (no clone yet); a later SCEV
         // phase performs the replication. No IR change => no invalidation.

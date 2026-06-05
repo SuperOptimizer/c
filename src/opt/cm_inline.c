@@ -32,6 +32,7 @@
 // Bottom-up, deterministic traversal (functions in module order; calls in IR
 // order). Recursion is declined (callee == caller).
 #include <string.h>
+#include <stdlib.h>   // getenv (autotuning knob, see inline_threshold)
 
 #include "cm_analysis.h"
 #include "cm_arena.h"
@@ -41,6 +42,29 @@
 #include "cm_passes.h"
 
 #define CM_INLINE_THRESHOLD 16u    // callee body inst count ceiling (fixed v1)
+
+// -Omax autotuning knob (docs/PLAN-optimization-dominance.md, "offline tier").
+// The inline cost ceiling is the default CM_INLINE_THRESHOLD unless the
+// environment overrides it via CM_INLINE_THRESHOLD=N (read ONCE, cached). When
+// the env var is ABSENT the value is exactly CM_INLINE_THRESHOLD, so codegen is
+// bit-identical to today and self-host is unaffected. This makes the knob
+// runtime-searchable by the autotuner (tests/bench/autotune.sh) without changing
+// any default -O behavior. Idiom mirrors CM_ARENA_MAX_MB in cm_arena.c.
+static uint32_t inline_threshold(void) {
+    static uint32_t cached = 0;          // 0 = not yet computed
+    if (cached == 0) {
+        cached = CM_INLINE_THRESHOLD;
+        const char *e = getenv("CM_INLINE_THRESHOLD");
+        if (e && *e) {
+            unsigned long v = 0; bool any = false;
+            for (const char *p = e; *p >= '0' && *p <= '9'; p++) {
+                v = v*10 + (unsigned long)(*p - '0'); any = true;
+            }
+            if (any) cached = (v > 0xffffffffUL) ? 0xffffffffu : (uint32_t)v;
+        }
+    }
+    return cached;
+}
 
 // A small ordered value map (callee value -> cloned caller value). Linear scan;
 // deterministic; sized to the callee value count upper bound.
@@ -232,7 +256,7 @@ cm_pass_result cm_pass_inline_run(cm_pass_ctx *ctx, cm_module *m) {
                         // are left to later passes rather than erroring, so valid
                         // kernel code never fails to compile).
                         bool profitable = callee->always_inline ||
-                                          (bodyn <= CM_INLINE_THRESHOLD) ||
+                                          (bodyn <= inline_threshold()) ||
                                           (sites == 1u);
                         if (profitable) {
                             do_inline(f, i, callee, cret);
