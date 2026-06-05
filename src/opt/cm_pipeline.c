@@ -150,6 +150,11 @@ MOD_PASS(P_globaldce, "globaldce", CM_AN_BIT(CM_AN_CALLGRAPH), CM_AN_NONE, cm_pa
 // Tail-call optimization: self-recursive tail call -> loop. No analysis input;
 // rewrites the CFG so it preserves nothing.
 FUNC_PASS(P_tailcall, "tailcall", CM_AN_NONE, CM_AN_NONE, cm_pass_tailcall_run);
+// X3 PROTOTYPE e-graph pass. Registered so it can be appended to a pipeline
+// (or driven on a targeted input), but deliberately NOT sequenced into any -O
+// level: it is a derisking prototype. Pure value rewrite; preserves CFG/DOMTREE.
+FUNC_PASS(P_egraph, "egraph", CM_AN_NONE,
+          CM_AN_BIT(CM_AN_CFG) | CM_AN_BIT(CM_AN_DOMTREE), cm_pass_egraph_run);
 
 static const cm_pass *const k_all_passes[] = {
     &P_mem2reg, &P_constfold, &P_sccp, &P_instcombine, &P_simplifycfg,
@@ -157,6 +162,7 @@ static const cm_pass *const k_all_passes[] = {
     &P_dce, &P_dse, &P_reassociate, &P_cse, &P_gvn, &P_licm, &P_memidiom, &P_unroll, &P_lsr,
     &P_adce, &P_ifconvert, &P_inline, &P_globaldce,
     &P_tailcall,
+    &P_egraph,   // X3 prototype: registered, NOT sequenced into any -O level.
 };
 
 // Register every v1 pass once (idempotent across a fresh manager).

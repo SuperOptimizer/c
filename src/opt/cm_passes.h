@@ -118,4 +118,13 @@
 // preserves nothing.
 [[nodiscard]] cm_pass_result cm_pass_tailcall_run(cm_pass_ctx *ctx, cm_func *f);
 
+// X3 PROTOTYPE — e-graph / equality-saturation simplification of pure integer
+// expression DAGs (FUNC). Builds an egg-style acyclic e-graph per block over the
+// side-effect-free integer ops, saturates a SOUND rule set (identities, strength
+// reduction, constant folding) with deferred rebuilding, extracts the lowest-cost
+// form, and rewrites on a strict op-count win. Value-preserving at two's-complement
+// wrapping semantics (no UB assumption; drops nsw/nuw). Registered but left OUT of
+// the default pipeline (prototype). Preserves CFG/DOMTREE (pure value rewrite).
+[[nodiscard]] cm_pass_result cm_pass_egraph_run(cm_pass_ctx *ctx, cm_func *f);
+
 #endif // CM_OPT_CM_PASSES_H
