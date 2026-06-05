@@ -116,6 +116,9 @@ const cm_loopinfo *cm_pm_loopinfo(cm_pass_ctx *ctx, const cm_func *f) {
 const cm_aliasinfo *cm_pm_alias(cm_pass_ctx *ctx, const cm_func *f) {
     return (const cm_aliasinfo *)cm_pm_get_analysis(ctx, CM_AN_ALIAS, f);
 }
+const cm_scevinfo *cm_pm_scev(cm_pass_ctx *ctx, const cm_func *f) {
+    return (const cm_scevinfo *)cm_pm_get_analysis(ctx, CM_AN_SCEV, f);
+}
 
 void cm_pm_invalidate_func(cm_pass_ctx *ctx, const cm_func *f,
                            cm_analysis_set keep) {
@@ -135,9 +138,10 @@ static cm_analysis_result *run_analysis(cm_pass_ctx *ctx, cm_analysis_id id,
         case CM_AN_DOMTREE:  return cm_compute_domtree(ctx, f);
         case CM_AN_LOOPINFO: return cm_compute_loopinfo(ctx, f);
         case CM_AN_ALIAS:    return cm_compute_alias(ctx, f);
+        case CM_AN_SCEV:     return cm_compute_scev(ctx, f);
         default: break;
     }
-    // Unimplemented analyses (POSTDOM/CFG/SCEV/CALLGRAPH) are reserved in v1;
+    // Unimplemented analyses (POSTDOM/CFG/CALLGRAPH) are reserved in v1;
     // returning an empty envelope keeps the seam linkable for stub consumers.
     cm_analysis_result *r = CM_ARENA_NEW(ctx->arena, cm_analysis_result);
     *r = (cm_analysis_result){ .kind = id, .for_func = f, .for_module = m };

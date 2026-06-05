@@ -160,6 +160,7 @@ bool cm_opt_remark(cm_pass_ctx *ctx, cm_ub_assumption a, const char *remark);
 [[nodiscard]] const cm_domtree  *cm_pm_domtree (cm_pass_ctx *ctx, const cm_func *f);
 [[nodiscard]] const cm_loopinfo *cm_pm_loopinfo(cm_pass_ctx *ctx, const cm_func *f);
 [[nodiscard]] const cm_aliasinfo*cm_pm_alias   (cm_pass_ctx *ctx, const cm_func *f);
+[[nodiscard]] const cm_scevinfo *cm_pm_scev    (cm_pass_ctx *ctx, const cm_func *f);
 
 // Explicitly invalidate a (unit, id) cache slot (rare; the PM does this from
 // the preserve set automatically after each changed transform).

@@ -783,6 +783,236 @@ cm_analysis_result *cm_compute_alias(cm_pass_ctx *ctx, const cm_func *f) {
 }
 
 // ===========================================================================
+// CM_AN_SCEV — affine induction variables (see header for the contract).
+// ===========================================================================
+
+// Extract a constant i64 from an integer-constant value; false if not one.
+static bool scev_const_i64(const cm_value *v, int64_t *out) {
+    if (!v || cm_value_kind(v) != CM_VAL_CONST_INT) return false;
+    if (v->type->kind != CM_TY_INT || v->type->u.i.bits > 64) return false;
+    *out = (int64_t)cm_apint_to_u64(v->u.cint);
+    return true;
+}
+
+// Is value `v` defined outside the block set `inloop` (id-indexed)? Constants/
+// args/globals/block-params are outside. Used to confirm a START is invariant.
+static bool scev_defined_outside(const cm_value *v, const bool *inloop,
+                                 uint32_t dim) {
+    if (!v) return true;
+    if (cm_value_kind(v) != CM_VAL_INST) return true;
+    const cm_inst *def = v->u.inst;
+    if (!def || !def->parent) return true;
+    uint32_t bid = def->parent->id;
+    return !(bid < dim && inloop[bid]);
+}
+
+cm_analysis_result *cm_compute_scev(cm_pass_ctx *ctx, const cm_func *f) {
+    cm_arena *a = ctx->arena;
+    const cm_loopinfo *li = (const cm_loopinfo *)cm_pm_loopinfo(ctx, f);
+    cm_scevinfo *se = CM_ARENA_NEW(a, cm_scevinfo);
+    *se = (cm_scevinfo){ .base = { .kind = CM_AN_SCEV, .for_func = f } };
+    if (f->nblocks == 0 || li->nloops == 0) return &se->base;
+
+    uint32_t dim = li->nblocks ? li->nblocks : 1;
+    cm_block **by_id = CM_ARENA_NEW_N(a, cm_block *, dim);
+    memset(by_id, 0, (size_t)dim * sizeof(cm_block *));
+    for (uint32_t i = 0; i < f->nblocks; i++)
+        if (f->blocks[i]->id < dim) by_id[f->blocks[i]->id] = f->blocks[i];
+
+    // Upper bound on IVs: at most one per header phi. Count phis in headers.
+    uint32_t cap = 0;
+    for (uint32_t l = 0; l < li->nloops; l++) {
+        cm_block *h = by_id[li->loops[l].header];
+        if (!h) continue;
+        for (const cm_inst *in = h->first; in && in->op == CM_OP_PHI; in = in->next)
+            cap++;
+    }
+    if (cap == 0) return &se->base;
+    se->ivs = CM_ARENA_NEW_N(a, cm_iv, cap);
+
+    bool *inloop = CM_ARENA_NEW_N(a, bool, dim);
+    for (uint32_t l = 0; l < li->nloops; l++) {
+        const cm_loop *lp = &li->loops[l];
+        cm_block *h = by_id[lp->header];
+        if (!h) continue;
+        memset(inloop, 0, (size_t)dim * sizeof(bool));
+        for (uint32_t k = 0; k < lp->nblocks; k++)
+            if (lp->blocks[k] < dim) inloop[lp->blocks[k]] = true;
+
+        for (cm_inst *phi = h->first; phi && phi->op == CM_OP_PHI;
+             phi = phi->next) {
+            if (phi->x.phi.nedges != 2 || !phi->result) continue;
+            if (phi->result->type->kind != CM_TY_INT) continue;
+            // classify the two edges: one from inside the loop (recurrence),
+            // one from outside (start). Require exactly one of each.
+            const cm_value *start_v = nullptr, *next_v = nullptr;
+            uint32_t n_in = 0, n_out = 0;
+            for (uint32_t e = 0; e < 2; e++) {
+                cm_block *pred = phi->x.phi.edges[e].pred;
+                bool inside = pred && pred->id < dim && inloop[pred->id];
+                if (inside) { next_v = phi->x.phi.edges[e].value; n_in++; }
+                else        { start_v = phi->x.phi.edges[e].value; n_out++; }
+            }
+            if (n_in != 1 || n_out != 1) continue;
+            if (!scev_defined_outside(start_v, inloop, dim)) continue;
+            if (!next_v || cm_value_kind(next_v) != CM_VAL_INST) continue;
+            // next must be `add(phi, const)` or `add(const, phi)`.
+            const cm_inst *add = next_v->u.inst;
+            if (!add || add->op != CM_OP_ADD || add->num_operands != 2) continue;
+            int64_t step = 0;
+            if (add->operands[0] == phi->result &&
+                scev_const_i64(add->operands[1], &step)) { /* ok */ }
+            else if (add->operands[1] == phi->result &&
+                     scev_const_i64(add->operands[0], &step)) { /* ok */ }
+            else continue;
+            if (step == 0) continue;
+            // The add must itself live in the loop (a real recurrence) and the
+            // phi must have NO other in-loop redefinition path: guaranteed by
+            // SSA (a phi result is defined once). Record the IV.
+            se->ivs[se->nivs++] = (cm_iv){
+                .phi = phi->result, .next = next_v, .start = start_v,
+                .step = step, .loop = l,
+                .width = phi->result->type->u.i.bits };
+        }
+    }
+    return &se->base;
+}
+
+const cm_iv *cm_scev_iv_of(const cm_scevinfo *se, const cm_value *v) {
+    if (!se || !v) return nullptr;
+    for (uint32_t i = 0; i < se->nivs; i++)
+        if (se->ivs[i].phi == v || se->ivs[i].next == v) return &se->ivs[i];
+    return nullptr;
+}
+
+// ===========================================================================
+// Loop-carried dependence test (header contract). Resolves each pointer to
+// base + single affine subscript (coeff*iv + offset) in *index* units off the
+// innermost GEP, then applies the GCD / equal-stride disjointness tests.
+// ===========================================================================
+
+// Resolve `p` = GEP(base, idx) where idx == coeff*iv.phi + offset (affine in the
+// IV). Returns true with *base/*coeff/*offset filled on success. Only a single
+// one-index GEP whose index is { iv, iv+/-c, iv*c (via the next/phi directly),
+// or a constant } is recognized — everything else => false (assume dependent).
+//
+// Supported index forms (X is iv->phi or iv->next; c integer constant):
+//   X                -> coeff=1 (phi) or coeff=1,offset=step (next)
+//   add(X, c)/add(c,X)-> coeff=1, offset=c (+step if X==next)
+//   sub(X, c)        -> coeff=1, offset=-c (+step if X==next)
+//   mul(X, c)/mul(c,X)-> coeff=c, offset=0 (+c*step if X==next)
+//   c (constant)     -> coeff=0, offset=c
+static bool dep_resolve_index(const cm_value *idx, const cm_iv *iv,
+                              int64_t *coeff, int64_t *offset) {
+    // Map a use of the IV (phi or next) to (coeff,offset) base contribution.
+    // The phi value at iteration t is start+t*step; next is start+(t+1)*step.
+    // For dependence we only need the per-iteration *coefficient* in iterations,
+    // so phi contributes (1 iter-unit), next contributes (1 iter-unit) shifted
+    // by one step in the index offset. We express index as f(t)=coeff*t+offset.
+    if (idx == iv->phi)  { *coeff = 1; *offset = 0; return true; }
+    if (idx == iv->next) { *coeff = 1; *offset = iv->step; return true; }
+    int64_t c = 0;
+    if (scev_const_i64(idx, &c)) { *coeff = 0; *offset = c; return true; }
+    if (cm_value_kind(idx) != CM_VAL_INST) return false;
+    const cm_inst *in = idx->u.inst;
+    if (!in || in->num_operands != 2) return false;
+    const cm_value *x = nullptr; int64_t k = 0; bool kc = false;
+    // identify (X, const) in either operand order
+    if (scev_const_i64(in->operands[1], &k)) { x = in->operands[0]; kc = true; }
+    else if (scev_const_i64(in->operands[0], &k)) { x = in->operands[1]; kc = true; }
+    if (!kc) return false;
+    // base contribution from X must be the IV itself (phi or next).
+    int64_t base_off = 0;
+    if (x == iv->phi)       base_off = 0;
+    else if (x == iv->next) base_off = iv->step;
+    else return false;
+    switch (in->op) {
+        case CM_OP_ADD: *coeff = 1; *offset = base_off + k; return true;
+        case CM_OP_SUB:
+            // only X - c (X on the lhs); c - X would flip the sign of coeff.
+            if (in->operands[0] != x) return false;
+            *coeff = 1; *offset = base_off - k; return true;
+        case CM_OP_MUL: *coeff = k; *offset = base_off * k; return true;
+        case CM_OP_SHL:
+            if (in->operands[0] != x || k < 0 || k >= 62) return false;
+            *coeff = (int64_t)1 << k; *offset = base_off << k; return true;
+        default: return false;
+    }
+}
+
+// Resolve `p` to (base, coeff, offset): p == GEP(base, coeff*iv + offset) with a
+// single index level. Transparent through one GEP only. Returns false if not in
+// that shape.
+static bool dep_resolve_addr(const cm_value *p, const cm_iv *iv,
+                             const cm_value **base, int64_t *coeff,
+                             int64_t *offset) {
+    if (!p || cm_value_kind(p) != CM_VAL_INST) return false;
+    const cm_inst *g = p->u.inst;
+    if (!g || g->op != CM_OP_GEP || g->num_operands != 2) return false;
+    *base = g->operands[0];
+    return dep_resolve_index(g->operands[1], iv, coeff, offset);
+}
+
+static int64_t dep_gcd(int64_t a, int64_t b) {
+    if (a < 0) a = -a;
+    if (b < 0) b = -b;
+    while (b) { int64_t t = a % b; a = b; b = t; }
+    return a;
+}
+
+cm_dep_result cm_loop_dep_test(const cm_aliasinfo *ai, const cm_iv *iv,
+                               const cm_value *pa, const cm_type *tya,
+                               const cm_value *pb, const cm_type *tyb) {
+    if (!iv) return CM_DEP_MAYBE;
+    // First: if the alias oracle already proves disjoint bases, independent.
+    if (cm_alias_query(ai, pa, tya, pb, tyb) == CM_ALIAS_NO)
+        return CM_DEP_INDEPENDENT;
+
+    const cm_value *ba = nullptr, *bb = nullptr;
+    int64_t ca = 0, oa = 0, cb = 0, ob = 0;
+    if (!dep_resolve_addr(pa, iv, &ba, &ca, &oa)) return CM_DEP_MAYBE;
+    if (!dep_resolve_addr(pb, iv, &bb, &cb, &ob)) return CM_DEP_MAYBE;
+
+    // Different concrete base objects (per the alias oracle on the bases): the
+    // subscripts can never collide regardless of coefficients.
+    if (cm_alias_query(ai, ba, tya, bb, tyb) == CM_ALIAS_NO)
+        return CM_DEP_INDEPENDENT;
+    // We require the SAME base object to reason about subscripts; an unknown /
+    // may-alias base relationship is not affine-analyzable here.
+    if (ba != bb) return CM_DEP_MAYBE;
+
+    // Same base. A cross-iteration dependence requires distinct iterations
+    // x != y with ca*x + oa == cb*y + ob, i.e. ca*x - cb*y = ob - oa.
+    // GCD test: solvable in integers only if gcd(ca,cb) | (ob - oa).
+    int64_t g = dep_gcd(ca, cb);
+    int64_t d = ob - oa;
+    if (g == 0) {
+        // Both subscripts loop-invariant (coeff 0). If the offsets differ they
+        // hit different fixed cells => independent. If they are the SAME fixed
+        // cell and one access is a store, every iteration touches it, so the
+        // iteration order is observable (last-writer wins) => a loop-carried
+        // dependence. We do not know store-vs-load here, so stay conservative
+        // when the cells coincide.
+        return (d != 0) ? CM_DEP_INDEPENDENT : CM_DEP_MAYBE;
+    }
+    if (d % g != 0) return CM_DEP_INDEPENDENT;   // no integer solution at all
+
+    // Equal stride (ca == cb): solutions are x - y == d/ca. A loop-carried
+    // dependence (x != y) exists iff d/ca != 0, i.e. the two streams are the
+    // same array shifted by a nonzero constant => they DO overlap across
+    // iterations. Different offset with equal stride is the classic a[i] vs
+    // a[i-1] recurrence: dependent. Only when d == 0 AND ca==cb is every
+    // collision same-iteration (independent).
+    if (ca == cb) {
+        if (d == 0) return CM_DEP_INDEPENDENT;   // a[i] vs a[i]: same iter only
+        return CM_DEP_MAYBE;                      // a[i] vs a[i±k]: carried dep
+    }
+    // Unequal nonzero strides passing the GCD test: a solution may exist within
+    // range. Be conservative.
+    return CM_DEP_MAYBE;
+}
+
+// ===========================================================================
 const char *cm_analysis_name(cm_analysis_id id) {
     switch (id) {
         case CM_AN_DOMTREE:   return "domtree";

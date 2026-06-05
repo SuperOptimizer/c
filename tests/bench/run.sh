@@ -30,7 +30,7 @@ set -u
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
 . "$HERE/lib.sh"
 
-PROGS="branchy int_kernel mem_loop recurse"
+PROGS="branchy int_kernel mem_loop recurse lsr_index redundant_loads loop_invariant nested_locality"
 NO_VM="${BENCH_NO_VM:-0}"
 
 mkdir -p "$BENCH_ROOT/work/cand"

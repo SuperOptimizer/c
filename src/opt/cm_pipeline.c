@@ -139,6 +139,10 @@ FUNC_PASS(P_memidiom, "memidiom",
 FUNC_PASS(P_unroll, "unroll",
           CM_AN_BIT(CM_AN_LOOPINFO) | CM_AN_BIT(CM_AN_DOMTREE) | CM_AN_BIT(CM_AN_SCEV),
           CM_AN_NONE, cm_pass_unroll_run);
+FUNC_PASS(P_lsr, "lsr",
+          CM_AN_BIT(CM_AN_LOOPINFO) | CM_AN_BIT(CM_AN_DOMTREE) | CM_AN_BIT(CM_AN_SCEV),
+          CM_AN_BIT(CM_AN_LOOPINFO) | CM_AN_BIT(CM_AN_DOMTREE) | CM_AN_BIT(CM_AN_CFG),
+          cm_pass_lsr_run);
 FUNC_PASS(P_adce, "adce", CM_AN_NONE, CM_AN_NONE, pass_adce);
 FUNC_PASS(P_ifconvert, "ifconvert", CM_AN_NONE, CM_AN_NONE, cm_pass_ifconvert_run);
 MOD_PASS(P_inline, "inline", CM_AN_BIT(CM_AN_CALLGRAPH), CM_AN_NONE, cm_pass_inline_run);
@@ -150,7 +154,7 @@ FUNC_PASS(P_tailcall, "tailcall", CM_AN_NONE, CM_AN_NONE, cm_pass_tailcall_run);
 static const cm_pass *const k_all_passes[] = {
     &P_mem2reg, &P_constfold, &P_sccp, &P_instcombine, &P_simplifycfg,
     &P_jumpthread,
-    &P_dce, &P_dse, &P_reassociate, &P_cse, &P_gvn, &P_licm, &P_memidiom, &P_unroll,
+    &P_dce, &P_dse, &P_reassociate, &P_cse, &P_gvn, &P_licm, &P_memidiom, &P_unroll, &P_lsr,
     &P_adce, &P_ifconvert, &P_inline, &P_globaldce,
     &P_tailcall,
 };
@@ -237,6 +241,17 @@ cm_status cm_opt_build_pipeline(cm_pass_manager *pm, cm_opt_level lvl, bool debu
             // set (§9.1), never in the pass list.
             SEQ(pm, "mem2reg", "sccp", "instcombine", "simplifycfg", "inline");
             SEQ(pm, "tailcall", "simplifycfg");   // self-recursion -> loop
+            // NOTE: "lsr" (loop strength reduction, cm_lsr.c) is implemented,
+            // correct (dual-oracle clean at -O0/-O2/-O3/-Os) and REGISTERED, but
+            // deliberately NOT sequenced here. Measurement showed it a net SIZE
+            // REGRESSION at -O3: the existing reassociate+instcombine+gvn chain
+            // (and the backend's scaled-addressing / LEA strength reduction)
+            // already eliminate the affine index multiplies on every bench case,
+            // so the additive IV (extra header phi + back-edge add) LSR inserts
+            // is pure overhead the downstream cleanup does not reclaim. Re-enable
+            // only behind a register-pressure-aware cost model that proves the
+            // eliminated MUL is not otherwise removed. (This repeats the prior
+            // fan-out LSR regression the milestone warned about — left disabled.)
             for (int r = 0; r < 3; r++)   // extra repeat round vs O2
                 // "dse" runs after "gvn" (see the O2 note above): the backend
                 // dead-argument lowering miscompile it used to expose is now

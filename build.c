@@ -409,6 +409,8 @@ static const char *const OPT_licm_in[]      = { "src/opt/cm_licm.c", nullptr };
 static const char *const OPT_licm_out[]     = { "out/cm_licm.o", nullptr };
 static const char *const OPT_unroll_in[]    = { "src/opt/cm_unroll.c", nullptr };
 static const char *const OPT_unroll_out[]   = { "out/cm_unroll.o", nullptr };
+static const char *const OPT_lsr_in[]        = { "src/opt/cm_lsr.c", nullptr };
+static const char *const OPT_lsr_out[]       = { "out/cm_lsr.o", nullptr };
 static const char *const OPT_inline_in[]    = { "src/opt/cm_inline.c", nullptr };
 static const char *const OPT_inline_out[]   = { "out/cm_inline.o", nullptr };
 static const char *const OPT_globaldce_in[] = { "src/opt/cm_globaldce.c", nullptr };
@@ -500,7 +502,7 @@ static const char *const CMCC_in[] = {
     "out/cm_opt_util.o", "out/cm_valuenum.o", "out/cm_opt_cfg.o",
     "out/cm_mem2reg.o", "out/cm_sccp.o", "out/cm_instcombine.o",
     "out/cm_simplifycfg.o", "out/cm_dce.o", "out/cm_dse.o", "out/cm_cse.o", "out/cm_gvn.o",
-    "out/cm_licm.o", "out/cm_unroll.o", "out/cm_inline.o", "out/cm_globaldce.o",
+    "out/cm_licm.o", "out/cm_unroll.o", "out/cm_lsr.o", "out/cm_inline.o", "out/cm_globaldce.o",
     "out/cm_peephole.o", "out/cm_reassociate.o", "out/cm_jumpthread.o",
     "out/cm_tailcall.o", "out/cm_memidiom.o", "out/cm_ifconvert.o",
     "out/cm_cppdrv.o", "out/cm_lex.o", "out/cm_macro.o", "out/cm_ppexpr.o",
@@ -533,7 +535,7 @@ static const char *const CMCC_argv[] = {
     "out/cm_opt_util.o", "out/cm_valuenum.o", "out/cm_opt_cfg.o",
     "out/cm_mem2reg.o", "out/cm_sccp.o", "out/cm_instcombine.o",
     "out/cm_simplifycfg.o", "out/cm_dce.o", "out/cm_dse.o", "out/cm_cse.o", "out/cm_gvn.o",
-    "out/cm_licm.o", "out/cm_unroll.o", "out/cm_inline.o", "out/cm_globaldce.o",
+    "out/cm_licm.o", "out/cm_unroll.o", "out/cm_lsr.o", "out/cm_inline.o", "out/cm_globaldce.o",
     "out/cm_peephole.o", "out/cm_reassociate.o", "out/cm_jumpthread.o",
     "out/cm_tailcall.o", "out/cm_memidiom.o", "out/cm_ifconvert.o",
     "out/cm_cppdrv.o", "out/cm_lex.o", "out/cm_macro.o", "out/cm_ppexpr.o",
@@ -580,7 +582,7 @@ static const char *const CMAS_argv[] = {
     "out/cm_opt_util.o", "out/cm_valuenum.o", "out/cm_opt_cfg.o", \
     "out/cm_mem2reg.o", "out/cm_sccp.o", "out/cm_instcombine.o", \
     "out/cm_simplifycfg.o", "out/cm_dce.o", "out/cm_dse.o", "out/cm_cse.o", "out/cm_gvn.o", \
-    "out/cm_licm.o", "out/cm_unroll.o", "out/cm_inline.o", "out/cm_globaldce.o", \
+    "out/cm_licm.o", "out/cm_unroll.o", "out/cm_lsr.o", "out/cm_inline.o", "out/cm_globaldce.o", \
     "out/cm_peephole.o", "out/cm_reassociate.o", "out/cm_jumpthread.o", \
     "out/cm_tailcall.o", "out/cm_memidiom.o", "out/cm_ifconvert.o"
 
@@ -1126,6 +1128,7 @@ CM_COMPILE_OPT_ARGV(AV_opt_simplifycfg, "src/opt/cm_simplifycfg.c", "out/cm_simp
 CM_COMPILE_OPT_ARGV(AV_opt_cfg,      "src/opt/cm_opt_cfg.c",  "out/cm_opt_cfg.o");
 CM_COMPILE_OPT_ARGV(AV_opt_licm,     "src/opt/cm_licm.c",     "out/cm_licm.o");
 CM_COMPILE_OPT_ARGV(AV_opt_unroll,   "src/opt/cm_unroll.c",   "out/cm_unroll.o");
+CM_COMPILE_OPT_ARGV(AV_opt_lsr,      "src/opt/cm_lsr.c",      "out/cm_lsr.o");
 CM_COMPILE_OPT_ARGV(AV_opt_inline,   "src/opt/cm_inline.c",   "out/cm_inline.o");
 CM_COMPILE_OPT_ARGV(AV_opt_globaldce,"src/opt/cm_globaldce.c","out/cm_globaldce.o");
 CM_COMPILE_OPT_ARGV(AV_opt_peephole, "src/opt/cm_peephole.c", "out/cm_peephole.o");
@@ -1299,6 +1302,7 @@ static const cm_step cm_graph[] = {
     { "opt/cm_opt_cfg",    OPT_cfg_in,      OPT_cfg_out,      AV_opt_cfg,      0 },
     { "opt/cm_licm",       OPT_licm_in,     OPT_licm_out,     AV_opt_licm,     0 },
     { "opt/cm_unroll",     OPT_unroll_in,   OPT_unroll_out,   AV_opt_unroll,   0 },
+    { "opt/cm_lsr",        OPT_lsr_in,      OPT_lsr_out,      AV_opt_lsr,      0 },
     { "opt/cm_inline",     OPT_inline_in,   OPT_inline_out,   AV_opt_inline,   0 },
     { "opt/cm_globaldce",  OPT_globaldce_in, OPT_globaldce_out, AV_opt_globaldce, 0 },
     { "opt/cm_peephole",   OPT_peephole_in, OPT_peephole_out, AV_opt_peephole, 0 },

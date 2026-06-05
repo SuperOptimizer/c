@@ -81,6 +81,17 @@
 // LOOPINFO+DOMTREE; preserves nothing (rewrites the CFG + loop structure).
 [[nodiscard]] cm_pass_result cm_pass_unroll_run(cm_pass_ctx *ctx, cm_func *f);
 
+// §6.8 — loop strength reduction (FUNC). For a basic affine IV `i = {s,+,k}`
+// recognized by CM_AN_SCEV, replaces an in-loop derived multiply `i * C` (C a
+// loop-invariant integer constant) that feeds a use with a fresh additive IV
+// `j = {s*C, +, k*C}`: the per-iteration MUL becomes dead (later DCE removes
+// it) and is replaced by a back-edge ADD. Only fires when it is a clear win
+// (one MUL eliminated for one ADD + one phi, the phi sharing the IV's existing
+// back edge). Requires LOOPINFO+DOMTREE+SCEV; preserves nothing structural
+// (it inserts a header phi). Sound unconditionally (pure arithmetic identity
+// in two's-complement wrap semantics; no UB assumption).
+[[nodiscard]] cm_pass_result cm_pass_lsr_run(cm_pass_ctx *ctx, cm_func *f);
+
 // §6.5 — function inlining (MODULE). Cost-model-driven; single-call-site
 // always-inline then delete the (internal) callee. Carries callee assumption
 // metadata into the caller via the §06-Q3 intersection fallback when the
