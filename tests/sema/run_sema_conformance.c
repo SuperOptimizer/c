@@ -47,6 +47,7 @@ static const sema_case CASES[] = {
     // ---------------- must-ACCEPT: well-formed C23 + GNU ----------------
     { "acc_uac",        "-std=c23",   SEMA_ACCEPT, nullptr },  // usual arithmetic conv
     { "acc_ptr",        "-std=c23",   SEMA_ACCEPT, nullptr },  // pointer arithmetic
+    { "acc_ptr_const",  "-std=c23",   SEMA_ACCEPT, nullptr },  // ptr-const placement
     { "acc_generic",    "-std=c23",   SEMA_ACCEPT, nullptr },  // _Generic selection
     { "acc_constexpr",  "-std=c23",   SEMA_ACCEPT, nullptr },  // constexpr + auto
     { "acc_bitint",     "-std=c23",   SEMA_ACCEPT, nullptr },  // _BitInt arithmetic
@@ -59,6 +60,8 @@ static const sema_case CASES[] = {
 
     // ---------------- must-REJECT: one constraint violation each --------
     { "rej_const_assign",  "-std=c23", SEMA_REJECT,
+      "assignment to a 'const'-qualified type" },
+    { "rej_const_deref",   "-std=c23", SEMA_REJECT,
       "assignment to a 'const'-qualified type" },
     { "rej_undeclared",    "-std=c23", SEMA_REJECT,
       "use of undeclared identifier" },

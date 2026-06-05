@@ -950,11 +950,18 @@ static cm_status parse_declarator_ops(cm_parser *p, bool allow_abstract,
         return CM_ERR_PARSE;
     }
 
-    // --- 1) prefix pointers (innermost at this level). The RIGHTMOST '*' (the
-    // one adjacent to the direct-declarator) binds the tightest, so apply the
-    // source-order list in reverse: `int * const * p` => p is a pointer to a
-    // const pointer to int. ---
-    for (size_t i = ptr_quals.len; i-- > 0;) {
+    // --- 1) prefix pointers (innermost at this level). For a `*` run the
+    // LEFTMOST '*' (adjacent to the type specifier) is the INNERMOST pointer
+    // (closest to the base type); the rightmost '*' (adjacent to the
+    // direct-declarator) is the outermost. Each '*' carries the qualifiers
+    // parsed immediately after it (parse_pointer_quals). ops[0] is applied to
+    // base first (innermost), so push the source-order list as-is:
+    //   `int * const * p` => the leftmost '*'+const is the innermost (a const
+    //   pointer to int), the rightmost '*' is the outer pointer:
+    //     p : int * const *   (p is a pointer to a const pointer to int)
+    //   `int ** const p`     => leftmost '*' (no qual) innermost, rightmost
+    //     '*'+const outermost:  p : int ** const  (a const pointer to int*). ---
+    for (size_t i = 0; i < ptr_quals.len; i++) {
         declop op = (declop){ .kind = OP_PTR,
                               .ptr_quals = CM_VEC_AT(&ptr_quals, uint8_t, i) };
         CM_VEC_PUSH(ops, declop, op);
