@@ -461,6 +461,24 @@ cm_token cm_token_next(cm_token_converter *cv) {
             .at_bol = pt.at_bol,
             .has_leading_space = pt.has_leading_space,
         };
+        // A `#` at beginning-of-line surviving into phase 7a is a `#pragma`
+        // line that the directive/cpp layer did not act on and re-emitted into
+        // the token stream (e.g. `#pragma pack(...)`, `#pragma GCC ...`). Real
+        // directives were already consumed; the only `#` that reaches here is
+        // such a pragma remnant. The C standard says an unsupported pragma is
+        // IGNORED — so skip the whole logical line up to (and including) its
+        // terminating newline, then continue. Mapping `#` to EOF (as the
+        // punctuator converter does for a stray `#`) would silently truncate
+        // the rest of the translation unit at the first unhandled pragma.
+        if (pt.kind == CM_PPTOK_PUNCT && pt.punct == CM_PUNCT_HASH &&
+            pt.at_bol) {
+            for (;;) {
+                cm_pptok nx = pull(cv);
+                if (nx.kind == CM_PPTOK_NEWLINE) break;
+                if (nx.kind == CM_PPTOK_EOF) { unpull(cv, nx); break; }
+            }
+            continue;
+        }
         switch (pt.kind) {
             case CM_PPTOK_EOF:
                 tok.kind = CM_TOK_EOF;
