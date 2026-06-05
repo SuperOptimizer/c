@@ -258,9 +258,14 @@ static cm_type *int_lit_type(cm_sema *s, const cm_literal *lit) {
         uint16_t w = cand[ci];
         if (w < floor_w) continue;
         // Try signed (unless the 'u' suffix forces unsigned): fits if the value
-        // has the top bit clear at this width.
+        // has the top bit clear at this width.  NOTE: the sign-bit test must run
+        // even at w==64 — a value with bit 63 set (e.g. 0xD624...LL) exceeds
+        // LLONG_MAX and is NOT representable as signed long long, so it must fall
+        // through to the unsigned candidate.  (`w - 1u` is 63 here, a well-defined
+        // 64-bit shift; only the *unsigned* `value >> w` below needs the w>=64
+        // guard to avoid a shift-by-64.)
         if (!u) {
-            if (w >= 64 || (value >> (w - 1u)) == 0)
+            if ((value >> (w - 1u)) == 0)
                 return builtin(s, signed_kind[ci]);
         }
         // Try unsigned (always a candidate for hex/octal/binary, or with 'u').
