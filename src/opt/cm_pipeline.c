@@ -123,6 +123,7 @@ FUNC_PASS(P_instcombine, "instcombine", CM_AN_NONE,
 FUNC_PASS(P_simplifycfg, "simplifycfg", CM_AN_BIT(CM_AN_CFG), CM_AN_NONE, cm_pass_simplifycfg_run);
 FUNC_PASS(P_jumpthread, "jumpthread", CM_AN_BIT(CM_AN_CFG), CM_AN_NONE, cm_pass_jumpthread_run);
 FUNC_PASS(P_dce, "dce", CM_AN_NONE, CM_AN_NONE, cm_pass_dce_run);
+FUNC_PASS(P_dse, "dse", CM_AN_BIT(CM_AN_ALIAS), CM_AN_ALL, cm_pass_dse_run);
 FUNC_PASS(P_reassociate, "reassociate", CM_AN_NONE,
           CM_AN_BIT(CM_AN_CFG) | CM_AN_BIT(CM_AN_DOMTREE), cm_pass_reassociate_run);
 FUNC_PASS(P_cse, "cse", CM_AN_BIT(CM_AN_DOMTREE),
@@ -149,7 +150,7 @@ FUNC_PASS(P_tailcall, "tailcall", CM_AN_NONE, CM_AN_NONE, cm_pass_tailcall_run);
 static const cm_pass *const k_all_passes[] = {
     &P_mem2reg, &P_constfold, &P_sccp, &P_instcombine, &P_simplifycfg,
     &P_jumpthread,
-    &P_dce, &P_reassociate, &P_cse, &P_gvn, &P_licm, &P_memidiom, &P_unroll,
+    &P_dce, &P_dse, &P_reassociate, &P_cse, &P_gvn, &P_licm, &P_memidiom, &P_unroll,
     &P_adce, &P_ifconvert, &P_inline, &P_globaldce,
     &P_tailcall,
 };
@@ -214,6 +215,17 @@ cm_status cm_opt_build_pipeline(cm_pass_manager *pm, cm_opt_level lvl, bool debu
             // size-first Os/Oz levels which share this case body.
             if (lvl == CM_OPT_O2) SEQ(pm, "tailcall", "simplifycfg");
             for (int r = 0; r < 2; r++)   // repeat(2){...}
+                // NOTE: "dse" is implemented + registered but intentionally NOT
+                // sequenced here (see cm_dse.c header). It is sound on its own
+                // IR, but it EXPOSES a pre-existing backend miscompile: a
+                // function with a dead INTEGER ARGUMENT (which DSE creates by
+                // deleting the store that was the arg's only use) is mis-lowered
+                // — the backend's argument register assignment reads the wrong
+                // arg. That bug reproduces on the PRISTINE compiler at -O0 with
+                // hand-written dead-arg source (f(p,q,v1,v2,w){(void)v1; *q=w;
+                // *p=v2; return *p;} returns v1), so it is NOT DSE's fault, but
+                // enabling DSE would turn it into visible miscompiles. Re-add
+                // "dse" right after "gvn" once the backend arg-lowering is fixed.
                 SEQ(pm, "sccp", "instcombine", "reassociate", "gvn", "licm",
                     "memidiom", "dce", "simplifycfg", "jumpthread");
             // Branch-to-select (cmov/csel); simplifycfg then reclaims dead arms.
@@ -229,6 +241,9 @@ cm_status cm_opt_build_pipeline(cm_pass_manager *pm, cm_opt_level lvl, bool debu
             SEQ(pm, "mem2reg", "sccp", "instcombine", "simplifycfg", "inline");
             SEQ(pm, "tailcall", "simplifycfg");   // self-recursion -> loop
             for (int r = 0; r < 3; r++)   // extra repeat round vs O2
+                // "dse" intentionally NOT sequenced (see the O2 note above and
+                // cm_dse.c): it exposes a pre-existing backend dead-argument
+                // lowering miscompile. Re-add after "gvn" once that is fixed.
                 SEQ(pm, "sccp", "instcombine", "reassociate", "gvn", "licm",
                     "memidiom", "unroll", "dce", "simplifycfg", "jumpthread");
             // Branch-to-select (cmov/csel); simplifycfg then reclaims dead arms.

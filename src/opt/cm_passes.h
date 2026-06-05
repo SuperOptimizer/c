@@ -40,6 +40,11 @@
 // is removed (reported at runtime).
 [[nodiscard]] cm_pass_result cm_pass_dce_run(cm_pass_ctx *ctx, cm_func *f);
 
+// §6.3 — dead store elimination (FUNC, block-local, alias-gated). Removes a
+// store fully overwritten by a later MUST-alias store before any may-alias read.
+// Requires CM_AN_ALIAS; preserves everything (only deletes resultless stores).
+[[nodiscard]] cm_pass_result cm_pass_dse_run(cm_pass_ctx *ctx, cm_func *f);
+
 // §6.10 — control-flow simplification (FUNC). Folds constant conditional
 // branches, removes unreachable/empty blocks, merges single-pred/single-succ
 // chains. No UB assumptions. Invalidates CFG/DOM/LOOP when it changes the CFG.

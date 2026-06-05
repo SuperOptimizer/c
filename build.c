@@ -398,6 +398,8 @@ static const char *const OPT_instcombine_in[]  = { "src/opt/cm_instcombine.c", n
 static const char *const OPT_instcombine_out[] = { "out/cm_instcombine.o", nullptr };
 static const char *const OPT_dce_in[]       = { "src/opt/cm_dce.c", nullptr };
 static const char *const OPT_dce_out[]      = { "out/cm_dce.o", nullptr };
+static const char *const OPT_dse_in[]       = { "src/opt/cm_dse.c", nullptr };
+static const char *const OPT_dse_out[]      = { "out/cm_dse.o", nullptr };
 static const char *const OPT_simplifycfg_in[]  = { "src/opt/cm_simplifycfg.c", nullptr };
 static const char *const OPT_simplifycfg_out[] = { "out/cm_simplifycfg.o", nullptr };
 // M5 Set-C loop + module transforms + shared CFG edit helpers.
@@ -497,7 +499,7 @@ static const char *const CMCC_in[] = {
     "out/cm_pass.o", "out/cm_analysis.o", "out/cm_pipeline.o",
     "out/cm_opt_util.o", "out/cm_valuenum.o", "out/cm_opt_cfg.o",
     "out/cm_mem2reg.o", "out/cm_sccp.o", "out/cm_instcombine.o",
-    "out/cm_simplifycfg.o", "out/cm_dce.o", "out/cm_cse.o", "out/cm_gvn.o",
+    "out/cm_simplifycfg.o", "out/cm_dce.o", "out/cm_dse.o", "out/cm_cse.o", "out/cm_gvn.o",
     "out/cm_licm.o", "out/cm_unroll.o", "out/cm_inline.o", "out/cm_globaldce.o",
     "out/cm_peephole.o", "out/cm_reassociate.o", "out/cm_jumpthread.o",
     "out/cm_tailcall.o", "out/cm_memidiom.o", "out/cm_ifconvert.o",
@@ -530,7 +532,7 @@ static const char *const CMCC_argv[] = {
     "out/cm_pass.o", "out/cm_analysis.o", "out/cm_pipeline.o",
     "out/cm_opt_util.o", "out/cm_valuenum.o", "out/cm_opt_cfg.o",
     "out/cm_mem2reg.o", "out/cm_sccp.o", "out/cm_instcombine.o",
-    "out/cm_simplifycfg.o", "out/cm_dce.o", "out/cm_cse.o", "out/cm_gvn.o",
+    "out/cm_simplifycfg.o", "out/cm_dce.o", "out/cm_dse.o", "out/cm_cse.o", "out/cm_gvn.o",
     "out/cm_licm.o", "out/cm_unroll.o", "out/cm_inline.o", "out/cm_globaldce.o",
     "out/cm_peephole.o", "out/cm_reassociate.o", "out/cm_jumpthread.o",
     "out/cm_tailcall.o", "out/cm_memidiom.o", "out/cm_ifconvert.o",
@@ -577,7 +579,7 @@ static const char *const CMAS_argv[] = {
     "out/cm_pass.o", "out/cm_analysis.o", "out/cm_pipeline.o", \
     "out/cm_opt_util.o", "out/cm_valuenum.o", "out/cm_opt_cfg.o", \
     "out/cm_mem2reg.o", "out/cm_sccp.o", "out/cm_instcombine.o", \
-    "out/cm_simplifycfg.o", "out/cm_dce.o", "out/cm_cse.o", "out/cm_gvn.o", \
+    "out/cm_simplifycfg.o", "out/cm_dce.o", "out/cm_dse.o", "out/cm_cse.o", "out/cm_gvn.o", \
     "out/cm_licm.o", "out/cm_unroll.o", "out/cm_inline.o", "out/cm_globaldce.o", \
     "out/cm_peephole.o", "out/cm_reassociate.o", "out/cm_jumpthread.o", \
     "out/cm_tailcall.o", "out/cm_memidiom.o", "out/cm_ifconvert.o"
@@ -1119,6 +1121,7 @@ CM_COMPILE_OPT_ARGV(AV_opt_mem2reg,  "src/opt/cm_mem2reg.c",  "out/cm_mem2reg.o"
 CM_COMPILE_OPT_ARGV(AV_opt_sccp,     "src/opt/cm_sccp.c",     "out/cm_sccp.o");
 CM_COMPILE_OPT_ARGV(AV_opt_instcombine, "src/opt/cm_instcombine.c", "out/cm_instcombine.o");
 CM_COMPILE_OPT_ARGV(AV_opt_dce,      "src/opt/cm_dce.c",      "out/cm_dce.o");
+CM_COMPILE_OPT_ARGV(AV_opt_dse,      "src/opt/cm_dse.c",      "out/cm_dse.o");
 CM_COMPILE_OPT_ARGV(AV_opt_simplifycfg, "src/opt/cm_simplifycfg.c", "out/cm_simplifycfg.o");
 CM_COMPILE_OPT_ARGV(AV_opt_cfg,      "src/opt/cm_opt_cfg.c",  "out/cm_opt_cfg.o");
 CM_COMPILE_OPT_ARGV(AV_opt_licm,     "src/opt/cm_licm.c",     "out/cm_licm.o");
@@ -1291,6 +1294,7 @@ static const cm_step cm_graph[] = {
     { "opt/cm_sccp",       OPT_sccp_in,     OPT_sccp_out,     AV_opt_sccp,     0 },
     { "opt/cm_instcombine", OPT_instcombine_in, OPT_instcombine_out, AV_opt_instcombine, 0 },
     { "opt/cm_dce",        OPT_dce_in,      OPT_dce_out,      AV_opt_dce,      0 },
+    { "opt/cm_dse",        OPT_dse_in,      OPT_dse_out,      AV_opt_dse,      0 },
     { "opt/cm_simplifycfg", OPT_simplifycfg_in, OPT_simplifycfg_out, AV_opt_simplifycfg, 0 },
     { "opt/cm_opt_cfg",    OPT_cfg_in,      OPT_cfg_out,      AV_opt_cfg,      0 },
     { "opt/cm_licm",       OPT_licm_in,     OPT_licm_out,     AV_opt_licm,     0 },
