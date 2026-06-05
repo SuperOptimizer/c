@@ -1342,6 +1342,55 @@ static cm_status check_array_bounds(cm_sema *s, cm_type *t, cm_range r,
     }
 }
 
+// Upper bound on VLA-bound parameter size expressions we evaluate at entry for a
+// single function. Practically tiny (a parameter list rarely has more than a
+// handful of array params); a list longer than this simply does not get the
+// extra entry-time evaluations, which is conservative (never miscompiles a
+// constant-bound param, only risks dropping a side effect in pathological cases).
+#define CM_SEMA_MAX_VLA_PARAM_SIZES 64
+
+// Prepend `n` VLA-bound size expressions (in declaration order) to function
+// `decl`'s body as expression-statements, so their side effects run at entry.
+// Each expr is wrapped in a synthesized CM_AST_EXPR_STMT (arena-allocated, id 0,
+// carrying the expr's source range), and the body COMPOUND's kids array is
+// rebuilt with the new statements first. The body is later walked by
+// cm_sema_check_function_body, so these statements are sema-checked and lowered
+// like any user statement — no special-casing in sema or codegen.
+static void prepend_vla_param_size_evals(cm_sema *s, cm_ast_node *decl,
+                                         cm_ast_node *const *sizes, uint32_t n) {
+    if (n == 0) return;
+    // Locate the body (last COMPOUND kid), mirroring cm_sema_check_function_body.
+    cm_ast_node *body = nullptr;
+    for (uint32_t i = decl->kid_count; i-- > 0;) {
+        if (decl->kids[i] && decl->kids[i]->kind == CM_AST_COMPOUND) {
+            body = decl->kids[i];
+            break;
+        }
+    }
+    if (!body) return;
+
+    cm_arena *a = cm_sema_arena(s);
+    uint32_t new_count = body->kid_count + n;
+    cm_ast_node **kids = CM_ARENA_NEW_N(a, cm_ast_node *, new_count);
+    for (uint32_t i = 0; i < n; ++i) {
+        cm_ast_node *es = CM_ARENA_NEW(a, cm_ast_node);
+        *es = (cm_ast_node){
+            .kind = CM_AST_EXPR_STMT,
+            .id = 0,
+            .range = sizes[i]->range,
+        };
+        cm_ast_node **child = CM_ARENA_NEW_N(a, cm_ast_node *, 1);
+        child[0] = sizes[i];
+        es->kids = child;
+        es->kid_count = 1;
+        kids[i] = es;
+    }
+    for (uint32_t i = 0; i < body->kid_count; ++i)
+        kids[n + i] = body->kids[i];
+    body->kids = kids;
+    body->kid_count = new_count;
+}
+
 static cm_status check_object_or_func(cm_sema *s, cm_ast_node *decl) {
     cm_strid name = decl->u.decl.name;
     uint32_t flags = decl->u.decl.flags;
@@ -1655,6 +1704,20 @@ static cm_status check_object_or_func(cm_sema *s, cm_ast_node *decl) {
             }
         }
         if (ft && ft->kind == CM_TYPE_FUNCTION) {
+            // A parameter declared as a VLA — `int a[n]`, where the size is not an
+            // integer constant expression — adjusts to a pointer, but C11 6.7.6.2p5
+            // / 6.9.1 still require the SIZE EXPRESSION to be EVALUATED on every
+            // call, in declaration order, at function entry; its side effects are
+            // part of the program's observable behavior. The canonical case is
+            //   int sub(int i, int a[i++]) { return i; }  // i is 11 in the body
+            // We collect each such size expression here and prepend it (as an
+            // expression-statement, in order) to the function body below, so the
+            // normal body sema + lowering path emits the side effect. (cm does not
+            // codegen a runtime-sized array OBJECT — block-scope VLAs are rejected
+            // — but the parameter is just a pointer, so only the bound's side
+            // effect matters.)
+            cm_ast_node *vla_sizes[CM_SEMA_MAX_VLA_PARAM_SIZES];
+            uint32_t vla_size_n = 0;
             for (uint32_t i = 0; i < ft->u.func.param_count; ++i) {
                 cm_param *pp = &ft->u.func.params[i];
                 // Parameter type adjustment (C23 6.7.6.3p7-8): a parameter
@@ -1670,11 +1733,27 @@ static cm_status check_object_or_func(cm_sema *s, cm_ast_node *decl) {
                 if (pp->type) {
                     cm_type *pd = desugar(s, pp->type);
                     cm_type_ctx *ptc = cm_sema_types(s);
-                    if (pd && pd->kind == CM_TYPE_ARRAY)
+                    if (pd && pd->kind == CM_TYPE_ARRAY) {
+                        // A "constant" array param (`int a[10]`) has a foldable
+                        // length with no side effects — nothing to evaluate. A
+                        // non-constant length is a VLA bound: preserve it for
+                        // entry-time evaluation.
+                        cm_ast_node *len = pd->u.array.length;
+                        if (len && len->kind != CM_AST_ERROR &&
+                            vla_size_n < CM_SEMA_MAX_VLA_PARAM_SIZES) {
+                            cm_const_value cv;
+                            if (!cm_sema_fold(s, len, /*require_int=*/true,
+                                              /*emit=*/false, &cv))
+                                vla_sizes[vla_size_n++] = len;
+                        }
                         pp->type = cm_type_pointer(ptc, pd->u.array.elem, 0);
-                    else if (pd && pd->kind == CM_TYPE_VLA)
+                    } else if (pd && pd->kind == CM_TYPE_VLA) {
+                        cm_ast_node *len = pd->u.vla.size_expr;
+                        if (len && len->kind != CM_AST_ERROR &&
+                            vla_size_n < CM_SEMA_MAX_VLA_PARAM_SIZES)
+                            vla_sizes[vla_size_n++] = len;
                         pp->type = cm_type_pointer(ptc, pd->u.vla.elem, 0);
-                    else if (pd && pd->kind == CM_TYPE_FUNCTION)
+                    } else if (pd && pd->kind == CM_TYPE_FUNCTION)
                         pp->type = cm_type_pointer(ptc, pp->type, 0);
                 }
                 if (pp->name != CM_STRID_NONE) {
@@ -1687,6 +1766,10 @@ static cm_status check_object_or_func(cm_sema *s, cm_ast_node *decl) {
                     psym->duration = CM_SD_AUTOMATIC;
                 }
             }
+            // Prepend the collected VLA-bound expressions to the body so their
+            // side effects run at entry, before the user's first statement.
+            if (vla_size_n > 0)
+                prepend_vla_param_size_evals(s, decl, vla_sizes, vla_size_n);
         }
         // Drive the full function body through the stmt area's entry point: it
         // sets the return-type/cur_func context, walks the body, resolves
