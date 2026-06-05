@@ -187,6 +187,14 @@ static cm_status append_seq(cm_pass_manager *pm, const char *const *names,
                           (uint32_t)(sizeof(seq__) / sizeof(seq__[0]))));      \
     } while (0)
 
+// X3 e-graph in the O2/O3 reassociate slot. Default OFF (prototype). Define
+// CM_ENABLE_EGRAPH at build time to evaluate it in the live pipeline.
+#ifdef CM_ENABLE_EGRAPH
+#  define EGRAPH_SEQ "egraph", "dce",
+#else
+#  define EGRAPH_SEQ
+#endif
+
 // ===========================================================================
 // §9.2 — build the flat pipeline for a level. repeat(N){...} is expanded by
 // literally re-appending the group (docs/06 §4.7).
@@ -233,7 +241,9 @@ cm_status cm_opt_build_pipeline(cm_pass_manager *pm, cm_opt_level lvl, bool debu
                 // (dead scalar param copies are elided so they cannot clobber a
                 // live sibling's incoming argument register), so DSE is sound to
                 // enable.
-                SEQ(pm, "sccp", "instcombine", "reassociate", "gvn", "dse", "licm",
+                SEQ(pm, "sccp", "instcombine", "reassociate",
+                    EGRAPH_SEQ
+                    "gvn", "dse", "licm",
                     "memidiom", "dce", "simplifycfg", "jumpthread");
             // Branch-to-select (cmov/csel); simplifycfg then reclaims dead arms.
             SEQ(pm, "ifconvert", "simplifycfg");
@@ -262,7 +272,9 @@ cm_status cm_opt_build_pipeline(cm_pass_manager *pm, cm_opt_level lvl, bool debu
                 // "dse" runs after "gvn" (see the O2 note above): the backend
                 // dead-argument lowering miscompile it used to expose is now
                 // fixed in cm_x86_isel.c, so it is sound to enable.
-                SEQ(pm, "sccp", "instcombine", "reassociate", "gvn", "dse", "licm",
+                SEQ(pm, "sccp", "instcombine", "reassociate",
+                    EGRAPH_SEQ
+                    "gvn", "dse", "licm",
                     "memidiom", "unroll", "dce", "simplifycfg", "jumpthread");
             // Branch-to-select (cmov/csel); simplifycfg then reclaims dead arms.
             SEQ(pm, "ifconvert", "simplifycfg");

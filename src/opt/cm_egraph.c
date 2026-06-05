@@ -422,6 +422,191 @@ static bool eg_class_pow2_log(egraph *g, uint32_t c, uint64_t *log_out) {
     return true;
 }
 
+// ---------------------------------------------------------------------------
+// BOUNDED CANONICAL AC-NORMALIZATION.
+//
+// For an associative+commutative op k (+,*,&,|,^ — all assoc+comm at wrapping
+// two's-complement integer semantics, regardless of signedness, SOUND), take a
+// node of kind k, FLATTEN the maximal same-op chain reachable through its
+// operand classes into a multiset of operand classes, FOLD all constant
+// operands into ONE constant (via k's combiner), DROP that constant if it is
+// k's identity element, SORT the non-const operands by canonical class id, and
+// build ONE canonical LEFT-LEANING spine. That canonical node is merged into
+// the source class. Because any two parenthesizations of the same chain flatten
+// to the same multiset -> same sorted spine -> the same e-node, (a+b)+c and
+// a+(b+c) become congruent in the e-graph WITHOUT enumerating parenthesizations.
+//
+// Growth is bounded: a chain of m operands yields one spine of (m-1) op nodes;
+// EG_MAX_ENODES / EG_SAT_ROUNDS are the safety valve. No 2^n blowup.
+//
+// Per-op identity element: +,|,^ -> 0 ; * -> 1 ; & -> all-ones (width mask).
+// We DROP nsw/nuw on any materialized spine node (fresh insts carry flags=0 at
+// emit) — dropping a poison flag only admits MORE defined behavior, sound.
+// ---------------------------------------------------------------------------
+static bool eg_op_is_ac(eg_kind k) {
+    // associativity holds (in addition to commutativity) for these, at wrapping.
+    return k == EG_ADD || k == EG_MUL || k == EG_AND || k == EG_OR || k == EG_XOR;
+}
+
+// k's identity element as an apint at the graph width.
+static cm_apint eg_ac_identity(egraph *g, eg_kind k) {
+    switch (k) {
+        case EG_MUL: return cm_apint_from_u64(1, g->bits, false);
+        case EG_AND: return cm_apint_not(cm_apint_zero(g->bits, false));  // all-ones
+        default:     return cm_apint_zero(g->bits, false);                // +,|,^
+    }
+}
+
+// Combine two constants under k (fold all constant operands into one).
+static cm_apint eg_ac_combine(eg_kind k, cm_apint x, cm_apint y) {
+    bool ovf = false;
+    switch (k) {
+        case EG_ADD: return cm_apint_add(x, y, &ovf);
+        case EG_MUL: return cm_apint_mul(x, y, &ovf);
+        case EG_AND: return cm_apint_and(x, y);
+        case EG_OR:  return cm_apint_or(x, y);
+        case EG_XOR: return cm_apint_xor(x, y);
+        default:     return x;   // unreachable
+    }
+}
+
+// Does e-class `c` contain an e-node of kind `k`? If so return its (lowest) node
+// id in *nid_out, for deterministic flattening descent. We descend a class into
+// a same-op node only if one exists; this is a structural canonicalization (it
+// picks one same-op representative per class — sound because every member of a
+// class is, by construction, equal under k).
+static bool eg_class_has_kind(egraph *g, uint32_t c, eg_kind k, uint32_t *nid_out) {
+    c = eg_find(g, c);
+    uint32_t best = UINT32_MAX;
+    for (uint32_t mi = 0; mi < g->classes[c].nmembers; mi++) {
+        uint32_t nid = g->classes[c].members[mi];
+        if (g->nodes[nid].kind == k && g->nodes[nid].nchild == 2 && nid < best)
+            best = nid;
+    }
+    if (best == UINT32_MAX) return false;
+    *nid_out = best; return true;
+}
+
+// Sorted-insert of a class id into a growable multiset (ascending by class id;
+// duplicates kept so a+a flattens to {a,a}).
+static void eg_ms_insert(egraph *g, uint32_t **arr, uint32_t *n, uint32_t *cap,
+                         uint32_t cls) {
+    if (*n == *cap) {
+        uint32_t nc = *cap ? *cap * 2 : 8;
+        uint32_t *na = CM_ARENA_NEW_N(g->arena, uint32_t, nc);
+        if (*n) memcpy(na, *arr, *n * sizeof(uint32_t));
+        *arr = na; *cap = nc;
+    }
+    uint32_t i = *n;                                  // insertion sort, ascending
+    while (i > 0 && (*arr)[i - 1] > cls) { (*arr)[i] = (*arr)[i - 1]; i--; }
+    (*arr)[i] = cls;
+    (*n)++;
+}
+
+// A path-set of e-class ids currently on the flatten descent stack, used to
+// break cycles (an e-graph CAN be cyclic after merges; flattening through a
+// same-op class that is already an ancestor on the path would loop forever).
+typedef struct { uint32_t *ids; uint32_t n, cap; } eg_path;
+static bool eg_path_has(const eg_path *p, uint32_t c) {
+    for (uint32_t i = 0; i < p->n; i++) if (p->ids[i] == c) return true;
+    return false;
+}
+static void eg_path_push(egraph *g, eg_path *p, uint32_t c) {
+    if (p->n == p->cap) {
+        uint32_t nc = p->cap ? p->cap * 2 : 16;
+        uint32_t *na = CM_ARENA_NEW_N(g->arena, uint32_t, nc);
+        if (p->n) memcpy(na, p->ids, p->n * sizeof(uint32_t));
+        p->ids = na; p->cap = nc;
+    }
+    p->ids[p->n++] = c;
+}
+
+// Flatten the maximal kind-k chain starting at operand class `c` into multiset
+// `ms`, folding constant operands into `*acc` (under k). `path` holds the
+// classes on the current descent stack so a CYCLE in the e-graph terminates
+// (the cyclic class is treated as a multiset leaf rather than re-descended).
+// This makes flatten strictly bounded by the number of distinct classes — no
+// unbounded recursion, no node-cap blowup.
+static void eg_ac_flatten(egraph *g, eg_kind k, uint32_t c,
+                          uint32_t **ms, uint32_t *nms, uint32_t *cap_ms,
+                          cm_apint *acc, bool *have_const, eg_path *path) {
+    c = eg_find(g, c);
+    if (g->classes[c].is_const) {                     // const operand: fold
+        if (!*have_const) { *acc = g->classes[c].cval; *have_const = true; }
+        else              { *acc = eg_ac_combine(k, *acc, g->classes[c].cval); }
+        return;
+    }
+    uint32_t sub;                                     // same-op operand: descend
+    if (!eg_path_has(path, c) && eg_class_has_kind(g, c, k, &sub)) {
+        eg_path_push(g, path, c);
+        eg_ac_flatten(g, k, g->nodes[sub].child[0], ms, nms, cap_ms, acc, have_const, path);
+        eg_ac_flatten(g, k, g->nodes[sub].child[1], ms, nms, cap_ms, acc, have_const, path);
+        path->n--;                                    // pop (stack discipline)
+        return;
+    }
+    eg_ms_insert(g, ms, nms, cap_ms, c);              // multiset leaf
+}
+
+// AC-normalize one node of kind k: flatten -> fold consts -> drop identity ->
+// build canonical left-leaning spine -> merge into the node's class. Returns
+// true if it merged something new.
+static bool eg_ac_normalize(egraph *g, uint32_t nid) {
+    eg_node *n = &g->nodes[nid];
+    eg_kind k = n->kind;
+    if (!eg_op_is_ac(k) || n->nchild != 2) return false;
+    uint32_t self = eg_find(g, n->eclass);
+
+    uint32_t *ms = nullptr, nms = 0, cap_ms = 0;
+    cm_apint acc; bool have_const = false;
+    // Seed the path with `self` so the chain cannot fold back into the very
+    // class we are normalizing (the immediate self-cycle), and share one path
+    // across both top-level operands (they are the two children of `self`).
+    eg_path path = {0};
+    eg_path_push(g, &path, self);
+    eg_ac_flatten(g, k, n->child[0], &ms, &nms, &cap_ms, &acc, &have_const, &path);
+    eg_ac_flatten(g, k, n->child[1], &ms, &nms, &cap_ms, &acc, &have_const, &path);
+    if (g->overflow) return false;
+
+    // Fold the constant; drop it when it equals k's identity element.
+    bool keep_const = false;
+    cm_apint identity = eg_ac_identity(g, k);
+    if (have_const) {
+        bool ovf = false;
+        acc = cm_apint_cast(acc, g->bits, false, &ovf);
+        keep_const = !cm_apint_eq(acc, identity);
+    }
+
+    uint32_t nops = nms + (keep_const ? 1u : 0u);
+    if (nops == 0) {                                  // whole chain == identity
+        uint32_t z = eg_add_const(g, identity);
+        return eg_merge(g, self, z);
+    }
+    if (nops == 1) {                                  // chain == one operand
+        uint32_t only = (nms == 1) ? ms[0] : eg_add_const(g, acc);
+        return eg_merge(g, self, eg_find(g, only));
+    }
+
+    // Build the canonical LEFT-LEANING spine over sorted operands (non-const
+    // ascending, folded constant LAST). eg_canon_children re-sorts each binary
+    // node's operands anyway, so placement doesn't affect congruence; fixing it
+    // keeps extraction deterministic.
+    uint32_t cur; uint32_t start;
+    if (nms >= 1) { cur = ms[0]; start = 1; }
+    else          { cur = eg_add_const(g, acc); start = 0; }   // nops>=2 guards
+    for (uint32_t i = start; i < nms; i++) {
+        eg_node sp = { .kind = k, .nchild = 2, .child = { eg_find(g, cur), eg_find(g, ms[i]) } };
+        cur = eg_add_node(g, sp);
+        if (g->overflow) return false;
+    }
+    if (keep_const) {
+        uint32_t cc = eg_add_const(g, acc);
+        eg_node sp = { .kind = k, .nchild = 2, .child = { eg_find(g, cur), eg_find(g, cc) } };
+        cur = eg_add_node(g, sp);
+        if (g->overflow) return false;
+    }
+    return eg_merge(g, self, eg_find(g, cur));
+}
+
 // Apply all rules to one node `nid`. Returns true if anything merged.
 static bool eg_apply_rules_node(egraph *g, uint32_t nid) {
     eg_node *n = &g->nodes[nid];
@@ -438,6 +623,17 @@ static bool eg_apply_rules_node(egraph *g, uint32_t nid) {
     if (eg_node_const(g, n, &cv)) {
         uint32_t cc = eg_add_const(g, cv);
         if (eg_merge(g, self, cc)) changed = true;
+        self = eg_find(g, n->eclass);
+    }
+
+    // Bounded AC-normalization (associativity + constant grouping) for the
+    // assoc+comm ops. This is the win over the linear reassociate pass: it
+    // flattens the WHOLE same-op chain, folds ALL constants together, and emits
+    // one canonical spine — so cross-term constants regroup and duplicate terms
+    // line up regardless of the source parenthesization.
+    if (eg_op_is_ac(n->kind)) {
+        if (eg_ac_normalize(g, nid)) changed = true;
+        n = &g->nodes[nid];               // (array may have grown)
         self = eg_find(g, n->eclass);
     }
 
@@ -527,12 +723,12 @@ static bool eg_apply_rules_node(egraph *g, uint32_t nid) {
     return changed;
 }
 
-// One saturation round over all current nodes. Commutativity/associativity are
-// handled structurally: commutativity by operand-sorting in canon (so a+b and
-// b+a are already the same e-node); associativity is left to the extractor's
-// cost model + the reassociate pass — we do NOT add assoc rewrites here (they
-// are the classic e-graph blowup source and add no value for this prototype's
-// goal of identity/strength/const simplification).
+// One saturation round over all current nodes. Commutativity is handled
+// structurally (operand-sorting in canon, so a+b and b+a are one e-node).
+// Associativity is handled by BOUNDED CANONICAL AC-NORMALIZATION
+// (eg_ac_normalize): each assoc+comm-op node flattens its whole same-op chain to
+// a sorted multiset + folded constant and emits ONE canonical spine, so all
+// parenthesizations become congruent without the classic 2^n assoc blowup.
 static bool eg_saturate_round(egraph *g) {
     bool changed = false;
     uint32_t n = g->nnodes;   // snapshot: new nodes this round get the next round
