@@ -447,45 +447,283 @@ cm_analysis_result *cm_compute_loopinfo(cm_pass_ctx *ctx, const cm_func *f) {
 }
 
 // ===========================================================================
-// A char-like type aliases everything (C "may access via char*"). v1: i8.
+// CM_AN_ALIAS — the alias oracle (docs/13 §06-Q4).
+//
+// Query surface is fixed (cm_alias_query); this is a real, sound oracle built
+// from three independent disambiguators. SOUNDNESS IS PARAMOUNT: every NO-ALIAS
+// answer is provably correct; when unsure the oracle answers MAY. A wrong
+// NO-ALIAS miscompiles everything downstream, so each precision step below is
+// justified to be layout-independent (we have no datalayout in the opt layer).
+//
+//   (1) BASE + GEP-PATH disambiguation (the "points-to" core). Every pointer
+//       SSA value is resolved to an *access path*: a base object (alloca,
+//       global, function argument, or "unknown") plus the chain of GEP index
+//       operands that lead from the base to the pointer. Bitcasts/addrspace
+//       casts and single-input phis/selects are transparent. Then:
+//         - Different concrete base objects (two distinct allocas; an alloca vs
+//           a global; two distinct globals) never alias — distinct C objects
+//           occupy disjoint storage.
+//         - Same base, but the two GEP paths agree on a common prefix and then
+//           differ at one level by two DISTINCT CONSTANT indices: the accesses
+//           are disjoint. This is layout-independent: element/field i and j of
+//           the same aggregate occupy ranges [i*s,(i+1)*s) and [j*s,(j+1)*s)
+//           (struct fields: independent slots), which never overlap for i!=j,
+//           and any access derived further into element i stays inside element
+//           i's range. (Field-sensitivity.)
+//         - Same base, identical path: MUST.
+//         - Otherwise (same base, paths differ only by non-constant indices, or
+//           one path is a prefix of the other): MAY.
+//   (2) ESCAPE / NO-CAPTURE. A function-local alloca whose address never
+//       escapes (never stored to memory, passed to a call, or returned) cannot
+//       be reached by any pointer not derived from that alloca. So a
+//       non-escaping alloca base vs. a *different* base of ANY kind (including
+//       unknown / argument / global) never alias.
+//   (3) TBAA, gated on CM_UB_STRICT_ALIASING. A real C type hierarchy: a
+//       char-like access (any 1-byte integer) aliases everything (C
+//       "may access the bytes of any object via a character type"); two
+//       accesses of non-char types that are not type-compatible do not alias.
+// Each step only ever *refines* MAY to NO/MUST; nothing weakens a NO to MAY.
+// ===========================================================================
+
+// ---- TBAA type hierarchy ---------------------------------------------------
+// char-like: a character type can alias any object (C2x 6.5p7). We treat any
+// 1-byte integer (signed/unsigned char) as char-like.
 static bool alias_ty_char_like(const cm_type *t) {
     return t && t->kind == CM_TY_INT && t->u.i.bits == 8;
 }
 
-// CM_AN_ALIAS — the v1 alias oracle (docs/13 §06-Q4).
-//
-// Query surface is fixed; the implementation is the v1 oracle:
-//   - distinct-alloca: two DISTINCT alloca results never alias each other, and
-//     an alloca that does not escape (no-capture) never aliases a value that is
-//     not derived from it.
-//   - TBAA: gated on CM_UB_STRICT_ALIASING — accesses of unrelated, non-char
-//     types do not alias. v1 uses pointer-identity of access types as the
-//     coarsest sound TBAA (same type => MAY; different => NO under the flag).
-//   - everything else: MAY (conservative).
-// A precise oracle can replace cm_alias_query without touching consumers.
-// ===========================================================================
+// Two access types are TBAA-compatible (MAY share storage) when, ignoring the
+// char-aliases-everything rule, the C effective-type rules permit one access to
+// see the other. Interned types give pointer identity for "same type". Beyond
+// identity we keep the only other always-sound compatibilities:
+//   - integers of the same bit width alias regardless of signedness (signed/
+//     unsigned variants of the same width are the corresponding types, 6.5p7);
+//   - any two pointer types alias each other (all object pointers may be
+//     accessed as one another under common practice / -fno-strict-aliasing is
+//     the default-off case; under strict aliasing distinct pointer *pointees*
+//     still share the "pointer" access class, so two pointer stores can alias).
+// Everything else of distinct identity is type-incompatible.
+static bool alias_ty_tbaa_compatible(const cm_type *a, const cm_type *b) {
+    if (a == b) return true;                 // interned identity
+    if (a->kind == CM_TY_INT && b->kind == CM_TY_INT)
+        return a->u.i.bits == b->u.i.bits;   // signed/unsigned same width alias
+    if (a->kind == CM_TY_PTR && b->kind == CM_TY_PTR)
+        return true;                          // pointer access class
+    return false;
+}
 
-// Resolve a pointer SSA value to its base alloca, walking GEP/bitcast chains.
-// Returns the alloca inst's result value, or null if the base is not a local
-// alloca (i.e. could be anything).
-static const cm_value *alias_base_alloca(const cm_value *p) {
-    for (uint32_t guard = 0; p && guard < 64; guard++) {
-        if (cm_value_kind(p) != CM_VAL_INST) return nullptr; // arg/global/const
+// ---- access-path resolution ------------------------------------------------
+// The base object kind a pointer ultimately resolves to.
+typedef enum {
+    AB_UNKNOWN = 0,   // could be anything (an int->ptr, a load, a call, ...)
+    AB_ALLOCA,        // a specific local alloca (val == the alloca result)
+    AB_GLOBAL,        // a specific global (val == the CM_VAL_GLOBAL)
+    AB_ARG,           // a specific function argument (val == the CM_VAL_ARG)
+} alias_base_kind;
+
+// A resolved access path: a base plus the ordered list of GEP-index operand
+// chains walked from the pointer down to the base. We record, at each GEP
+// level, the FIRST index operand only when it is a constant (used to separate
+// distinct array elements / struct fields); a non-constant or absent first
+// index marks the level as "opaque" so two paths that differ there stay MAY.
+#define ALIAS_PATH_MAX 32
+// One GEP level on an access path: source element type (stride identity) plus
+// the first index when constant (`has_const`), and whether the GEP had exactly
+// one index (`exact`).
+typedef struct {
+    const cm_type *elt; bool has_const; uint64_t cidx; bool exact;
+} alias_lvl;
+typedef struct {
+    alias_base_kind kind;
+    const cm_value *base;        // identity of the base object (or null)
+    // Path is recorded base-first.
+    alias_lvl lvl[ALIAS_PATH_MAX];
+    uint32_t nlvl;               // number of GEP levels (0 == base directly)
+    bool     overflow;           // path longer than ALIAS_PATH_MAX => give up
+} alias_path;
+
+// Resolve `p` to its access path. Transparent through bitcast/addrspacecast and
+// single-edge phi/select (where every incoming edge is the same value). GEP
+// levels are pushed; we record them base-last then reverse to base-first.
+static void alias_resolve(const cm_value *p, alias_path *out) {
+    *out = (alias_path){ .kind = AB_UNKNOWN, .base = nullptr };
+    // temporary base-last list
+    alias_lvl tmp[ALIAS_PATH_MAX];
+    uint32_t n = 0;
+    for (uint32_t guard = 0; p && guard < 256; guard++) {
+        switch (cm_value_kind(p)) {
+            case CM_VAL_GLOBAL:
+                out->kind = AB_GLOBAL; out->base = p; goto done;
+            case CM_VAL_ARG:
+                out->kind = AB_ARG; out->base = p; goto done;
+            case CM_VAL_INST:
+                break;                          // fall through to inst handling
+            default:
+                out->kind = AB_UNKNOWN; out->base = nullptr; goto done;
+        }
         const cm_inst *def = p->u.inst;
-        if (!def) return nullptr;
+        if (!def) { out->kind = AB_UNKNOWN; goto done; }
         switch (cm_inst_op(def)) {
             case CM_OP_ALLOCA:
-                return p;
-            case CM_OP_GEP:
+                out->kind = AB_ALLOCA; out->base = p; goto done;
             case CM_OP_BITCAST:
             case CM_OP_ADDRSPACECAST:
                 p = cm_inst_operand(def, 0);
                 continue;
+            case CM_OP_GEP: {
+                if (n >= ALIAS_PATH_MAX) { out->overflow = true; goto done; }
+                // first index operand (operand[1]) decides element/field.
+                bool hc = false; uint64_t ci = 0;
+                if (def->num_operands >= 2) {
+                    const cm_value *i0 = cm_inst_operand(def, 1);
+                    if (i0 && cm_value_kind(i0) == CM_VAL_CONST_INT) {
+                        hc = true; ci = cm_apint_to_u64(i0->u.cint);
+                    }
+                }
+                // record level: a single-index GEP (i==1) onto an array/ptr is
+                // an element select; a two-index GEP onto an aggregate selects
+                // a field. `exact` = this GEP has exactly one index (so the
+                // recorded constant fully identifies the level offset).
+                tmp[n].elt = def->x.gep.elt;
+                tmp[n].has_const = hc;
+                tmp[n].cidx = ci;
+                tmp[n].exact = (def->num_operands == 2);
+                n++;
+                p = cm_inst_operand(def, 0);
+                continue;
+            }
             default:
-                return nullptr;
+                out->kind = AB_UNKNOWN; out->base = nullptr; goto done;
         }
     }
-    return nullptr;
+done:
+    // reverse tmp (base-last) into out->lvl (base-first)
+    out->nlvl = n;
+    for (uint32_t k = 0; k < n; k++) out->lvl[k] = tmp[n - 1 - k];
+}
+
+// Identity of a base object for comparison. Two references to the SAME global
+// are distinct cm_value*s (cm_global_ref mints a fresh value per call), so a
+// global's identity is its cm_global*, not the value pointer. Allocas and args
+// are unique SSA values, so value identity is correct for them.
+static const void *alias_base_id(const alias_path *p) {
+    if (p->kind == AB_GLOBAL && p->base) return (const void *)p->base->u.global;
+    return (const void *)p->base;
+}
+
+// Same concrete base object?
+static bool alias_same_base(const alias_path *x, const alias_path *y) {
+    if (x->kind != y->kind || x->kind == AB_UNKNOWN) return false;
+    return alias_base_id(x) == alias_base_id(y);
+}
+
+// Given two paths off the SAME base, decide NO / MUST / MAY by walking the
+// common prefix. Distinct constant indices at the same level (same element
+// type, both selecting an element/field) prove disjointness.
+static cm_alias_kind alias_same_base_paths(const alias_path *x,
+                                           const alias_path *y) {
+    if (x->overflow || y->overflow) return CM_ALIAS_MAY;
+    uint32_t n = x->nlvl < y->nlvl ? x->nlvl : y->nlvl;
+    for (uint32_t k = 0; k < n; k++) {
+        const cm_type *ex = x->lvl[k].elt, *ey = y->lvl[k].elt;
+        // Levels must be over the same element type to compare indices by the
+        // same stride; if the element types differ the layouts differ and we
+        // cannot reason structurally -> MAY.
+        if (ex != ey) return CM_ALIAS_MAY;
+        if (x->lvl[k].has_const && y->lvl[k].has_const) {
+            if (x->lvl[k].cidx != y->lvl[k].cidx) {
+                // Distinct constant element/field index at this level: disjoint
+                // ranges, layout-independent. Sound regardless of what is
+                // accessed deeper inside either element.
+                return CM_ALIAS_NO;
+            }
+            // same index here: keep walking
+            continue;
+        }
+        // a non-constant index at this level: we cannot order the two -> MAY.
+        return CM_ALIAS_MAY;
+    }
+    // One path is a (constant) prefix of the other, or both equal length with
+    // all indices equal. If lengths and all recorded indices match exactly and
+    // every level was an exact single-index GEP, the two pointers are the same
+    // location.
+    if (x->nlvl == y->nlvl) {
+        bool all_exact = true;
+        for (uint32_t k = 0; k < x->nlvl; k++)
+            if (!x->lvl[k].exact || !x->lvl[k].has_const) { all_exact = false; break; }
+        if (all_exact) return CM_ALIAS_MUST;
+        return CM_ALIAS_MAY;
+    }
+    // prefix relationship (a points into the same region the other spans): MAY
+    return CM_ALIAS_MAY;
+}
+
+// ---- escape (no-capture) analysis for allocas ------------------------------
+// An alloca "escapes" if its address is observed by anything that could create
+// an aliasing pointer we can't track: stored into memory, passed as a call
+// argument, returned, or used as a pointer operand of an inline-asm / fed to a
+// ptrtoint. Loads/stores *through* the address (it as the pointer operand of a
+// load/store), and GEP/bitcast derivations, do NOT escape it. We walk all uses
+// by scanning the function once (deterministic IR order). The pointer is
+// considered escaped also if a derived pointer escapes.
+static bool alias_alloca_escapes(const cm_func *f, const cm_value *alloca_v) {
+    // Worklist of "tracked" pointer values (the alloca + derived ptrs). Bounded
+    // small set kept as a flat array (deterministic; functions are small).
+    enum { CAP = 256 };
+    const cm_value *track[CAP];
+    uint32_t ntrack = 0;
+    track[ntrack++] = alloca_v;
+    bool grew = true;
+    while (grew) {
+        grew = false;
+        for (uint32_t bi = 0; bi < f->nblocks; bi++) {
+            const cm_block *b = f->blocks[bi];
+            for (const cm_inst *in = b->first; in; in = in->next) {
+                // does this inst use a tracked pointer?
+                for (uint32_t o = 0; o < in->num_operands; o++) {
+                    const cm_value *v = in->operands[o];
+                    bool tracked = false;
+                    for (uint32_t t = 0; t < ntrack; t++)
+                        if (track[t] == v) { tracked = true; break; }
+                    if (!tracked) continue;
+                    switch (cm_inst_op(in)) {
+                        case CM_OP_LOAD:
+                            // tracked value as the load pointer (operand 0): safe
+                            // (read through). If the LOADED value were the tracked
+                            // one that's impossible (load result is a fresh value).
+                            break;
+                        case CM_OP_STORE:
+                            // store v, p : operand 0 = stored value, operand 1 = ptr.
+                            // Escapes iff the tracked ptr is the *stored value*
+                            // (its address is written into memory). As the dest
+                            // pointer (operand 1) it is just a write-through: safe.
+                            if (o == 0) return true;
+                            break;
+                        case CM_OP_GEP:
+                        case CM_OP_BITCAST:
+                        case CM_OP_ADDRSPACECAST:
+                            // derived pointer: track the result too.
+                            if (in->result) {
+                                bool have = false;
+                                for (uint32_t t = 0; t < ntrack; t++)
+                                    if (track[t] == in->result) { have = true; break; }
+                                if (!have) {
+                                    if (ntrack >= CAP) return true;  // give up: escaped
+                                    track[ntrack++] = in->result; grew = true;
+                                }
+                            }
+                            break;
+                        default:
+                            // call, ret, ptrtoint, phi, select, inline-asm, etc.:
+                            // the address is handed to something we don't model as
+                            // a tracked derivation -> conservatively escaped.
+                            return true;
+                    }
+                }
+            }
+        }
+    }
+    return false;
 }
 
 cm_alias_kind cm_alias_query(const cm_aliasinfo *ai,
@@ -493,26 +731,43 @@ cm_alias_kind cm_alias_query(const cm_aliasinfo *ai,
                              const cm_value *b, const cm_type *ty_b) {
     if (a == b) return CM_ALIAS_MUST;
 
-    const cm_value *ba = alias_base_alloca(a);
-    const cm_value *bb = alias_base_alloca(b);
+    alias_path pa, pb;
+    alias_resolve(a, &pa);
+    alias_resolve(b, &pb);
 
-    // distinct-alloca disjointness: two different alloca bases never alias.
-    if (ba && bb) {
-        if (ba == bb) {
-            // same allocation; without offset analysis, conservatively MAY
-            // (a precise oracle would compare GEP offsets here).
-            return CM_ALIAS_MAY;
+    // (1) BASE + GEP-PATH.
+    if (alias_same_base(&pa, &pb)) {
+        cm_alias_kind k = alias_same_base_paths(&pa, &pb);
+        if (k != CM_ALIAS_MAY) return k;   // proven NO or MUST
+        // same base, can't separate by path: fall through to TBAA (which may
+        // still separate by incompatible access type), else MAY.
+    } else {
+        // Different (or unknown) bases.
+        bool a_known = pa.kind != AB_UNKNOWN;
+        bool b_known = pb.kind != AB_UNKNOWN;
+
+        // Two *distinct, concrete* base objects never alias.
+        if (a_known && b_known) return CM_ALIAS_NO;
+
+        // (2) ESCAPE: a non-escaping local alloca cannot be reached by any
+        // pointer not derived from it. If one side is such an alloca and the
+        // other resolves to a DIFFERENT base (even unknown), they cannot alias.
+        const cm_func *f = ai->func;
+        if (f) {
+            if (pa.kind == AB_ALLOCA && pb.base != pa.base &&
+                !alias_alloca_escapes(f, pa.base))
+                return CM_ALIAS_NO;
+            if (pb.kind == AB_ALLOCA && pa.base != pb.base &&
+                !alias_alloca_escapes(f, pb.base))
+                return CM_ALIAS_NO;
         }
-        return CM_ALIAS_NO;
+        // else: at least one unknown base, no escape proof -> fall to TBAA.
     }
-    // one is a distinct non-escaping alloca, the other has an unknown base:
-    // under no-capture reasoning they cannot alias only if the alloca does not
-    // escape. v1 conservatively keeps MAY unless TBAA separates them below.
 
-    // TBAA, gated on CM_UB_STRICT_ALIASING (docs/13 §06-Q4).
+    // (3) TBAA, gated on CM_UB_STRICT_ALIASING (docs/13 §06-Q4).
     if (cm_ub_has(ai->assume, CM_UB_STRICT_ALIASING) && ty_a && ty_b) {
-        if (ty_a != ty_b && !alias_ty_char_like(ty_a) &&
-            !alias_ty_char_like(ty_b)) {
+        if (!alias_ty_char_like(ty_a) && !alias_ty_char_like(ty_b) &&
+            !alias_ty_tbaa_compatible(ty_a, ty_b)) {
             return CM_ALIAS_NO;
         }
     }

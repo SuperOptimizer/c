@@ -40,6 +40,7 @@ typedef struct {
     cm_func          *f;
     const cm_domtree *dt;
     const cm_loopinfo*li;
+    const cm_aliasinfo *ai;        // the alias oracle (for load-hoist gating)
     bool             *in_loop;     // by block id
     uint32_t          dim;         // size of id-indexed arrays
 } licm_state;
@@ -80,20 +81,68 @@ static bool is_pure_movable(const cm_inst *i) {
         case CM_OP_FDIV: case CM_OP_FREM:
             return true;     // movable but faulting: caller gates
         case CM_OP_LOAD:
-            // CORRECTNESS: v1 LICM has no working memory-dependence check. Hoisting
-            // a load out of a loop is sound only if NO may-alias store exists
-            // anywhere in the loop; the guaranteed-execution test alone is
-            // insufficient (a load guaranteed to execute can still be invalidated
-            // by an in-loop store to the same location every iteration). The
-            // cm_pm_alias result is fetched but not consulted per-site, so we must
-            // NOT classify loads as movable. (Previously this returned true and
-            // miscompiled loops with a store aliasing a hoisted load — see
-            // tests/diff/repros/o2_miscompile_cs36.c.) Re-enable only with a real
-            // per-site alias gate.
-            return false;
+            // A LOAD is a hoist *candidate* (its address-invariance is checked by
+            // the operand-invariance fixpoint, its fault-safety by may_hoist).
+            // CORRECTNESS: hoisting is sound only if NO store anywhere in the loop
+            // may-alias the loaded location — checked per-site by load_safe_to_hoist
+            // against the real alias oracle before the inst is chosen. A volatile
+            // load was already rejected above. (This was hard-disabled after a
+            // -O2 miscompile when no alias gate existed — see
+            // tests/diff/repros/o2_miscompile_cs36.c; it is now re-enabled behind
+            // that gate.)
+            return true;
         default:
             return false;
     }
+}
+
+// Find the cm_block* with the given id in `f` (linear; functions are small).
+static cm_block *block_by_id(cm_func *f, uint32_t bid) {
+    for (uint32_t i = 0; i < f->nblocks; i++)
+        if (f->blocks[i]->id == bid) return f->blocks[i];
+    return nullptr;
+}
+
+// CORRECTNESS GATE for hoisting a LOAD out of loop `lp`: return true ONLY if no
+// memory operation anywhere in the loop may modify the loaded location. We scan
+// every loop block and reject if any of:
+//   - a STORE whose destination may-alias the loaded pointer (oracle != NO),
+//   - a CALL (may write through any escaped/global pointer — we cannot prove it
+//     does not touch this location without interprocedural mod-ref),
+//   - an INLINE_ASM (opaque; may clobber memory),
+//   - a volatile memory op anywhere reachable (treated conservatively via the
+//     above; a volatile LOAD itself is already non-movable).
+// SOUNDNESS: any uncertainty -> false (do not hoist). The oracle's NO answers
+// are provably disjoint, so a load with no may-aliasing store is loop-invariant
+// in memory and safe to compute once in the preheader.
+static bool load_safe_to_hoist(licm_state *s, const cm_inst *ld) {
+    const cm_value *lptr = cm_inst_operand(ld, 0);
+    const cm_type  *lty  = ld->x.mem.ty;
+    for (uint32_t k = 0; k < s->dim; k++) {
+        if (!s->in_loop[k]) continue;
+        cm_block *blk = block_by_id(s->f, k);
+        if (!blk) continue;
+        for (const cm_inst *in = blk->first; in; in = in->next) {
+            switch (cm_inst_op(in)) {
+                case CM_OP_STORE: {
+                    const cm_value *sptr = cm_inst_operand(in, 1);
+                    const cm_type  *sty  = in->x.mem.ty;
+                    cm_alias_kind ak =
+                        cm_alias_query(s->ai, lptr, lty, sptr, sty);
+                    if (ak != CM_ALIAS_NO) return false;   // may clobber
+                    break;
+                }
+                case CM_OP_CALL:
+                case CM_OP_INLINE_ASM:
+                    // Opaque memory effect: cannot prove it leaves the location
+                    // unchanged. Refuse to hoist.
+                    return false;
+                default:
+                    break;
+            }
+        }
+    }
+    return true;
 }
 
 // Does `bb` dominate every loop-exiting block of `lp`? (guaranteed execution).
@@ -201,11 +250,11 @@ cm_pass_result cm_pass_licm_run(cm_pass_ctx *ctx, cm_func *f) {
     const cm_loopinfo *li = cm_pm_loopinfo(ctx, f);
     if (li->nloops == 0) return cm_unchanged();
     const cm_domtree *dt = cm_pm_domtree(ctx, f);
-    (void)cm_pm_alias(ctx, f);   // declared dependency; v1 LICM hoists no stores
+    const cm_aliasinfo *ai = cm_pm_alias(ctx, f);   // load-hoist alias gate
 
     bool changed = false;
     uint32_t dim = li->nblocks ? li->nblocks : 1;
-    licm_state s = { .ctx = ctx, .f = f, .dt = dt, .li = li,
+    licm_state s = { .ctx = ctx, .f = f, .dt = dt, .li = li, .ai = ai,
                      .in_loop = CM_ARENA_NEW_N(ctx->arena, bool, dim),
                      .dim = dim };
 
@@ -268,6 +317,13 @@ cm_pass_result cm_pass_licm_run(cm_pass_ctx *ctx, cm_func *f) {
                         bool guaranteed = cm_dom_dominates(dt, bid, lp->header) ||
                                           dominates_all_exits(&s, lp, bid);
                         if (!may_hoist(&s, in, guaranteed)) continue;
+                        // A LOAD is additionally gated on the memory-dependence
+                        // check: refuse if any in-loop store/call/asm may write
+                        // the loaded location (correctness — see the canary
+                        // repros tests/diff/repros/{o2_miscompile_cs36,
+                        // licm_load_hoist_alias}.c).
+                        if (cm_inst_op(in) == CM_OP_LOAD &&
+                            !load_safe_to_hoist(&s, in)) continue;
                         if (nchosen == cap_chosen) {
                             uint32_t nc = cap_chosen * 2;
                             cm_inst **n2 = CM_ARENA_NEW_N(ctx->arena, cm_inst *, nc);
