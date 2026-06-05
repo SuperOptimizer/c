@@ -1348,6 +1348,8 @@ static void isel_inst(isel_ctx *c, cm_mir_block *b, const cm_inst *in) {
                     uint8_t sz = ty_size(c->t, in->operands[0]->type);
                     cm_vreg src = materialize(c, b, in->operands[0]);
                     cm_mir_inst *mv = cm_mir_emit(c->mf, b, X86_MOV, 2);
+                    mv->is_move = true;   // reg<-reg copy hint (enables peephole
+                                          // self-move elimination when src==rax)
                     mv->operands[0] = cm_mop_preg(X64_RAX, true, false, sz);
                     mv->operands[1] = cm_mop_vreg(src, false, true, sz);
                 }

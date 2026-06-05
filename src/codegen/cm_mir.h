@@ -222,6 +222,12 @@ void cm_mir_insert_after (cm_mir_block *b, cm_mir_inst *at, cm_mir_inst *ni);
                                               uint16_t noperands);
 void cm_mir_add_succ(cm_mir_func *f, cm_mir_block *b, uint32_t succ_index);
 
+// --- target-level peephole (src/opt/cm_peephole.c) -------------------------
+// Post-isel, post-regalloc machine-IR peephole. Applies only provably sound,
+// target-neutral local rewrites (currently: redundant self-move elimination).
+// Returns the number of instructions removed. Safe on both x86-64 and arm64.
+uint32_t cm_peephole_run(cm_mir_func *f);
+
 // --- operand builders (value semantics) ------------------------------------
 [[nodiscard]] static inline cm_mop cm_mop_vreg(cm_vreg v, bool def, bool use, uint8_t size) {
     return (cm_mop){ .kind = CM_MOP_VREG, .is_def = def, .is_use = use, .size = size, .u.vreg = v };

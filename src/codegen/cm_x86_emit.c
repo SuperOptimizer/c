@@ -565,6 +565,7 @@ void cm_x86_emit_func(const cm_mir_func *cf, cm_bytes *out) {
         cm_mir_func *mf = cm_x86_isel_func(a, t, fn, diag);
         if (!mf) return CM_ERR_INTERNAL;
         CM_TRY(cm_regalloc_run(mf, diag));
+        (void)cm_peephole_run(mf);   // late peephole: drop post-regalloc no-ops
         cm_x86_emit_func(mf, out);
         cm_text_putc(out, '\n');
     }

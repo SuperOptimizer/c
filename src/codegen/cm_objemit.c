@@ -297,6 +297,9 @@ cm_status cm_emit_lower_module(cm_arena *arena, const cm_target_desc *t,
                               : cm_x86_isel_func(arena, t, fn, diag);
         if (!mf) return CM_ERR_INTERNAL;
         if (arch != CM_ARCH_AARCH64) CM_TRY(cm_regalloc_run(mf, diag));
+        // Late target-level peephole: drop post-regalloc no-ops (self-moves).
+        // Sound on both ISAs; only fires on physreg<-same-physreg copies.
+        (void)cm_peephole_run(mf);
 
         cm_mc_encode_env env = { .ctx = &ctx, .resolve_block = resolve_block,
                                  .resolve_sym = resolve_sym, .sec_base = start,

@@ -121,7 +121,10 @@ FUNC_PASS(P_sccp, "sccp", CM_AN_BIT(CM_AN_CFG), CM_AN_NONE, cm_pass_sccp_run);
 FUNC_PASS(P_instcombine, "instcombine", CM_AN_NONE,
           CM_AN_BIT(CM_AN_CFG) | CM_AN_BIT(CM_AN_DOMTREE), cm_pass_instcombine_run);
 FUNC_PASS(P_simplifycfg, "simplifycfg", CM_AN_BIT(CM_AN_CFG), CM_AN_NONE, cm_pass_simplifycfg_run);
+FUNC_PASS(P_jumpthread, "jumpthread", CM_AN_BIT(CM_AN_CFG), CM_AN_NONE, cm_pass_jumpthread_run);
 FUNC_PASS(P_dce, "dce", CM_AN_NONE, CM_AN_NONE, cm_pass_dce_run);
+FUNC_PASS(P_reassociate, "reassociate", CM_AN_NONE,
+          CM_AN_BIT(CM_AN_CFG) | CM_AN_BIT(CM_AN_DOMTREE), cm_pass_reassociate_run);
 FUNC_PASS(P_cse, "cse", CM_AN_BIT(CM_AN_DOMTREE),
           CM_AN_BIT(CM_AN_CFG) | CM_AN_BIT(CM_AN_DOMTREE), cm_cse_run);
 FUNC_PASS(P_gvn, "gvn", CM_AN_BIT(CM_AN_DOMTREE) | CM_AN_BIT(CM_AN_ALIAS),
@@ -129,16 +132,26 @@ FUNC_PASS(P_gvn, "gvn", CM_AN_BIT(CM_AN_DOMTREE) | CM_AN_BIT(CM_AN_ALIAS),
 FUNC_PASS(P_licm, "licm",
           CM_AN_BIT(CM_AN_LOOPINFO) | CM_AN_BIT(CM_AN_DOMTREE) | CM_AN_BIT(CM_AN_ALIAS),
           CM_AN_BIT(CM_AN_LOOPINFO) | CM_AN_BIT(CM_AN_DOMTREE), cm_pass_licm_run);
+FUNC_PASS(P_memidiom, "memidiom",
+          CM_AN_BIT(CM_AN_LOOPINFO) | CM_AN_BIT(CM_AN_DOMTREE) | CM_AN_BIT(CM_AN_ALIAS),
+          CM_AN_ALL, cm_pass_memidiom_run);
 FUNC_PASS(P_unroll, "unroll",
           CM_AN_BIT(CM_AN_LOOPINFO) | CM_AN_BIT(CM_AN_DOMTREE) | CM_AN_BIT(CM_AN_SCEV),
           CM_AN_NONE, cm_pass_unroll_run);
 FUNC_PASS(P_adce, "adce", CM_AN_NONE, CM_AN_NONE, pass_adce);
+FUNC_PASS(P_ifconvert, "ifconvert", CM_AN_NONE, CM_AN_NONE, cm_pass_ifconvert_run);
 MOD_PASS(P_inline, "inline", CM_AN_BIT(CM_AN_CALLGRAPH), CM_AN_NONE, cm_pass_inline_run);
 MOD_PASS(P_globaldce, "globaldce", CM_AN_BIT(CM_AN_CALLGRAPH), CM_AN_NONE, cm_pass_globaldce_run);
+// Tail-call optimization: self-recursive tail call -> loop. No analysis input;
+// rewrites the CFG so it preserves nothing.
+FUNC_PASS(P_tailcall, "tailcall", CM_AN_NONE, CM_AN_NONE, cm_pass_tailcall_run);
 
 static const cm_pass *const k_all_passes[] = {
     &P_mem2reg, &P_constfold, &P_sccp, &P_instcombine, &P_simplifycfg,
-    &P_dce, &P_cse, &P_gvn, &P_licm, &P_unroll, &P_adce, &P_inline, &P_globaldce,
+    &P_jumpthread,
+    &P_dce, &P_reassociate, &P_cse, &P_gvn, &P_licm, &P_memidiom, &P_unroll,
+    &P_adce, &P_ifconvert, &P_inline, &P_globaldce,
+    &P_tailcall,
 };
 
 // Register every v1 pass once (idempotent across a fresh manager).
@@ -193,8 +206,18 @@ cm_status cm_opt_build_pipeline(cm_pass_manager *pm, cm_opt_level lvl, bool debu
             // gcc-ish moderate. Os/Oz share the O2 shape; their size-first cost
             // models live inside the passes (selected via lvl in the real impl).
             SEQ(pm, "mem2reg", "sccp", "instcombine", "simplifycfg", "inline");
+            // Self-recursive tail call -> loop, after mem2reg/inline (so allocas
+            // are promoted) and before the loop opts (so licm/dce act on it).
+            // It is a SPEED / stack-safety optimization (deep recursion -> O(1)
+            // stack), and can slightly grow .text (a pre-header + phi-lowered
+            // back-edge moves vs a single call), so it runs at O2 but NOT at the
+            // size-first Os/Oz levels which share this case body.
+            if (lvl == CM_OPT_O2) SEQ(pm, "tailcall", "simplifycfg");
             for (int r = 0; r < 2; r++)   // repeat(2){...}
-                SEQ(pm, "sccp", "instcombine", "gvn", "licm", "dce", "simplifycfg");
+                SEQ(pm, "sccp", "instcombine", "reassociate", "gvn", "licm",
+                    "memidiom", "dce", "simplifycfg", "jumpthread");
+            // Branch-to-select (cmov/csel); simplifycfg then reclaims dead arms.
+            SEQ(pm, "ifconvert", "simplifycfg");
             SEQ(pm, "globaldce");
             break;
 
@@ -204,9 +227,12 @@ cm_status cm_opt_build_pipeline(cm_pass_manager *pm, cm_opt_level lvl, bool debu
             // and adce. Ofast == O3 pipeline; differs only in the assumption
             // set (§9.1), never in the pass list.
             SEQ(pm, "mem2reg", "sccp", "instcombine", "simplifycfg", "inline");
+            SEQ(pm, "tailcall", "simplifycfg");   // self-recursion -> loop
             for (int r = 0; r < 3; r++)   // extra repeat round vs O2
-                SEQ(pm, "sccp", "instcombine", "gvn", "licm", "unroll", "dce",
-                    "simplifycfg");
+                SEQ(pm, "sccp", "instcombine", "reassociate", "gvn", "licm",
+                    "memidiom", "unroll", "dce", "simplifycfg", "jumpthread");
+            // Branch-to-select (cmov/csel); simplifycfg then reclaims dead arms.
+            SEQ(pm, "ifconvert", "simplifycfg");
             SEQ(pm, "adce", "globaldce");
             break;
     }

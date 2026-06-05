@@ -45,10 +45,31 @@
 // chains. No UB assumptions. Invalidates CFG/DOM/LOOP when it changes the CFG.
 [[nodiscard]] cm_pass_result cm_pass_simplifycfg_run(cm_pass_ctx *ctx, cm_func *f);
 
+// §6 — integer reassociation (FUNC). Canonicalizes associative+commutative
+// integer op trees (+,*,&,|,^): groups+folds constants and orders variable
+// leaves deterministically so gvn/cse see more redundancy. Value-preserving at
+// two's-complement wrap semantics (no UB assumption); drops NSW/NUW on rewritten
+// nodes (sound). FP is never touched. Preserves CFG/DOMTREE (pure value rewrite).
+[[nodiscard]] cm_pass_result cm_pass_reassociate_run(cm_pass_ctx *ctx, cm_func *f);
+
+// jump threading (FUNC). When a block's conditional branch tests one of its own
+// phis and that phi is constant on an incoming edge, that predecessor edge is
+// threaded directly to the resolved branch target, bypassing the redundant test.
+// No UB assumptions. Invalidates CFG/DOM/LOOP when it changes the CFG.
+[[nodiscard]] cm_pass_result cm_pass_jumpthread_run(cm_pass_ctx *ctx, cm_func *f);
+
 // §6.7 — loop-invariant code motion (FUNC). Hoists loop-invariant, always-safe
 // (or assumption-gated speculatable) computations into a freshly-materialized
 // loop preheader. Requires LOOPINFO+DOMTREE+ALIAS; preserves LOOPINFO+DOMTREE.
 [[nodiscard]] cm_pass_result cm_pass_licm_run(cm_pass_ctx *ctx, cm_func *f);
+
+// §6.9 — memory-idiom recognition (FUNC). Detects single-block counted loops
+// implementing memset/memcpy over a contiguous unit-stride range (the loop-idiom
+// analogue of LLVM's LoopIdiom). v1: recognizes the idiom but applies NO mutation
+// (the loop->libc-call rewrite needs an exact SCEV trip count + overlap proof,
+// both deferred); declining is always sound. Requires LOOPINFO+DOMTREE+ALIAS;
+// preserves everything (no IR change in v1).
+[[nodiscard]] cm_pass_result cm_pass_memidiom_run(cm_pass_ctx *ctx, cm_func *f);
 
 // §6.8 — light loop unrolling (FUNC). v1: full unroll only, for a statically
 // known small constant trip count within the per-level budget. Requires
@@ -61,9 +82,24 @@
 // caller/callee assumption sets differ. Requires CALLGRAPH; preserves nothing.
 [[nodiscard]] cm_pass_result cm_pass_inline_run(cm_pass_ctx *ctx, cm_module *m);
 
+// §6 — if-conversion / branch-to-select (FUNC). Converts an empty control-flow
+// diamond (if(c) x=a; else x=b;) whose merge is a phi into a branchless
+// `select` (cmov/csel), removing a hard-to-predict branch. Pure control->data
+// conversion; needs NO UB assumption (empty arms => nothing speculated).
+// Invalidates CFG/DOM/LOOP (it deletes edges + phis); a later simplifycfg pass
+// reclaims the now-unreachable arm blocks.
+[[nodiscard]] cm_pass_result cm_pass_ifconvert_run(cm_pass_ctx *ctx, cm_func *f);
+
 // §6.10 — global dead-code / internalize (MODULE). Removes unreferenced internal
 // functions (post-inline cleanup; LTO-critical). Requires CALLGRAPH; preserves
 // nothing at module granularity.
 [[nodiscard]] cm_pass_result cm_pass_globaldce_run(cm_pass_ctx *ctx, cm_module *m);
+
+// Tail-call optimization (FUNC). Turns SELF-recursive tail calls into a loop
+// back to the function entry (the provably-safe subset of TCO; general tail
+// calls are left to a future backend tail-marker). No UB assumptions; bails to
+// a no-op on any doubt. Rewrites the CFG (new pre-header + back edges) so it
+// preserves nothing.
+[[nodiscard]] cm_pass_result cm_pass_tailcall_run(cm_pass_ctx *ctx, cm_func *f);
 
 #endif // CM_OPT_CM_PASSES_H
