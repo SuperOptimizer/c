@@ -56,6 +56,7 @@ static const sema_case CASES[] = {
     { "acc_attr",       "-std=gnu23", SEMA_ACCEPT, nullptr },  // attribute semantics
     { "acc_lineage",    "-std=c23",   SEMA_ACCEPT, nullptr },  // std lineage features
     { "acc_conv",       "-std=c23",   SEMA_ACCEPT, nullptr },  // implicit conversions
+    { "acc_ptr_cmp_qual","-std=c23",  SEMA_ACCEPT, nullptr },  // ptr compare up to quals
     { "acc_constexpr_use","-std=c23", SEMA_ACCEPT, nullptr },  // constexpr in const-expr
 
     // ---------------- must-REJECT: one constraint violation each --------
@@ -87,6 +88,9 @@ static const sema_case CASES[] = {
       "array size is negative" },
     { "rej_struct_arith",  "-std=c23", SEMA_REJECT,
       "not an arithmetic type" },
+    { "rej_ptr_cmp_distinct",
+      "-std=c23 -Werror=compare-distinct-pointer-types", SEMA_REJECT,
+      "comparison of distinct pointer types lacks a cast" },
 
     // ---------------- -std gating ---------------------------------------
     // A C23 feature rejected under an older standard.

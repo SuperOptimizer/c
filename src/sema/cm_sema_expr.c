@@ -51,6 +51,24 @@ static cm_type *desugar(cm_sema *s, cm_type *t) {
     return t ? cm_type_canonical(cm_sema_types(s), t) : nullptr;
 }
 
+// C11 6.5.9p2 / 6.5.8p2: relational and equality pointer comparisons are
+// permitted when "both operands are pointers to qualified or unqualified
+// versions of compatible types". The pointee compatibility test must therefore
+// ignore top-level qualifier differences (e.g. `const int *` == `int *` is
+// well-formed and accepted silently by gcc/clang). Mirrors the
+// pointees_compat_unqual rule used for assignment in cm_sema_stmt.c.
+static bool pointees_comparable_unqual(cm_sema *s, cm_type *a, cm_type *b) {
+    cm_type_ctx *tc = cm_sema_types(s);
+    cm_type *da = cm_type_desugar(tc, a);
+    cm_type *db = cm_type_desugar(tc, b);
+    if (!da || !db) return true;  // permissive on incomplete info
+    if (da->quals == db->quals)
+        return cm_type_compatible(tc, da, db, cm_sema_is_c23(s));
+    uint8_t q = (uint8_t)(da->quals | db->quals);
+    return cm_type_compatible(tc, cm_type_qualify(tc, da, q),
+                              cm_type_qualify(tc, db, q), cm_sema_is_c23(s));
+}
+
 static bool is_pointer(cm_type *t)  { return t && t->kind == CM_TYPE_POINTER; }
 static bool is_void(cm_type *t)     { return t && t->kind == CM_TYPE_VOID; }
 static bool is_function(cm_type *t)  { return t && t->kind == CM_TYPE_FUNCTION; }
@@ -515,16 +533,24 @@ static cm_status type_binary(cm_sema *s, cm_ast_node *n) {
         bool l_ptr = is_pointer(lt);
         bool r_ptr = is_pointer(rt);
         if (l_ptr && r_ptr) {
-            bool ok = cm_type_compatible(cm_sema_types(s),
-                                         lt->u.ptr.pointee, rt->u.ptr.pointee,
-                                         cm_sema_is_c23(s)) ||
+            bool ok = pointees_comparable_unqual(s, lt->u.ptr.pointee,
+                                                 rt->u.ptr.pointee) ||
                       is_void_ptr(s, lt) || is_void_ptr(s, rt);
-            if (!ok && tok_is_relational(op))
-                sema_err(s, n->range,
-                         CM_SV("comparison of distinct pointer types"));
-            if (!ok && tok_is_equality(op))
-                sema_err(s, n->range,
-                         CM_SV("comparison of distinct pointer types lacks a cast"));
+            // C11 6.5.8p2 / 6.5.9p2: comparing pointers to non-compatible
+            // (non-void) types is a constraint violation, but gcc and clang
+            // accept it by default as a -Wcompare-distinct-pointer-types
+            // warning (csmith leans on this). Match that default so the
+            // program still compiles; -Werror=compare-distinct-pointer-types
+            // (or -pedantic-errors) promotes it back to an error.
+            if (!ok) {
+                cm_diag_engine *dg = cm_sema_diag(s);
+                cm_diag_builder b = cm_diag_engine_begin(
+                    dg, CM_SEV_WARNING, CM_DIAG_SEMA_EXPR,
+                    CM_WG_COMPARE_DISTINCT_POINTER_TYPES, false, n->range.begin,
+                    CM_SV("comparison of distinct pointer types lacks a cast"));
+                cm_diag_span_primary(&b, n->range, CM_SV(""));
+                (void)cm_diag_engine_emit(dg, &b);
+            }
             n->type = type_int(s);
             return CM_OK;
         }

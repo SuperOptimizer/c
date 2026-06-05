@@ -220,6 +220,7 @@ static uint32_t wgroup_from_name(const char *n) {
         { "parentheses",                CM_WG_PARENTHESES },
         { "switch",                     CM_WG_SWITCH },
         { "attributes",                 CM_WG_ATTRIBUTES },
+        { "compare-distinct-pointer-types", CM_WG_COMPARE_DISTINCT_POINTER_TYPES },
     };
     for (size_t i = 0; i < sizeof map / sizeof map[0]; i++)
         if (strcmp(n, map[i].name) == 0) return map[i].g;

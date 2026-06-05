@@ -24,6 +24,7 @@ enum {
     CM_WG_SWITCH,               // -Wswitch                   (in -Wall)
     CM_WG_ATTRIBUTES,           // -Wattributes               (default on)
     CM_WG_MISSING_RETURN,       // alias of return-type missing path (in -Wall)
+    CM_WG_COMPARE_DISTINCT_POINTER_TYPES, // -Wcompare-distinct-pointer-types (default on)
 
     CM_WG__COUNT
 };
