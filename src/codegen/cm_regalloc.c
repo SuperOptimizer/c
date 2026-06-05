@@ -63,6 +63,112 @@ static void ra_touch(ra_interval *iv, cm_vreg v, int32_t p, bool def, uint8_t cl
     (void)def;
 }
 
+// ===========================================================================
+// -Omax X1 — OPTIMAL register assignment via branch-and-bound (offline tier).
+// ===========================================================================
+// Gated entirely by CM_RA_OPTIMAL=1 (read once in cm_regalloc_run). With NO env
+// this code is never entered and codegen is byte-identical to the greedy
+// linear-scan (self-host holds). When ON, it REPLACES only the *assignment
+// decision* — it reuses, unchanged, the same CFG-correct liveness, the same
+// `iv[]` intervals, and the SAME COMPLETE fixed-PREG `forbidden` masks the greedy
+// allocator built. That completeness is what makes this sound: a vreg may use a
+// preg P iff (a) P is in its class pool, (b) P is not in iv[v].forbidden (every
+// fixed-PREG def / implicit_def / call-clobber spanning the vreg — the exact
+// soundness invariant the prior graph-coloring attempt missed), and (c) no
+// interfering same-class vreg already holds P. Interference is interval overlap,
+// identical to the greedy expiry test. The search minimises, lexicographically:
+//   (1) total spill weight  (sum of ref-counts of spilled vregs), then
+//   (2) move cost           (move-related vregs not given the same preg),
+// then falls back to the greedy result if it cannot prove optimality within a
+// node budget (so a pathological function never hangs the offline build).
+//
+// The output is written into f->vreg_assign[] / f->vreg_spill[] in EXACTLY the
+// representation the greedy path produces, so the downstream spill rewrite,
+// scratch reservation, and callee-saved bookkeeping are reused verbatim.
+
+typedef struct {
+    uint32_t  v;          // original vreg id
+    int32_t   first, last;
+    uint64_t  forbidden;  // pregs this vreg may NOT use (COMPLETE fixed-PREG set)
+    uint32_t  weight;     // spill cost proxy: number of refs (uses+defs)
+} ra_opt_node;
+
+typedef struct {
+    const uint8_t *members; size_t nmembers;   // allocatable pool for this class
+    ra_opt_node *nodes; uint32_t nnodes;        // vregs of this class
+    uint64_t  *adj;       // nnodes x adjwords interference bitmatrix
+    uint32_t   adjwords;
+    uint32_t (*moves)[2]; uint32_t nmoves;      // move affinities (node-index pairs)
+    uint64_t  callee_saved;  // callee-saved pregs in this class (cost to use one =
+                             // a prologue push/pop pair, so the search avoids them)
+} ra_opt_class;
+
+#define RA_OPT_TST(arr,row,col,w) (((arr)[(size_t)(row)*(w) + (col)/64u] >> ((col)%64u)) & 1ull)
+
+typedef struct {
+    int32_t  *best_color;   // per node: chosen preg, or -1 spilled (best so far)
+    int32_t  *cur_color;
+    uint64_t  best_cost;    // packed (spillweight<<20 | movecost), lower better
+    uint64_t  node_budget;  // remaining B&B node expansions
+    bool      proved;       // search completed within budget (result is optimal)
+} ra_opt_state;
+
+static inline uint64_t ra_opt_cost(uint64_t spillw, uint64_t callee_used, uint64_t movec) {
+    // Lexicographic: minimise spills, then callee-saved registers used (each costs
+    // a prologue push/pop — matching greedy's caller-saved preference, the lack of
+    // which made the first optimal cut emit *larger* code), then residual moves.
+    uint64_t ncallee = (uint64_t)__builtin_popcountll(callee_used);
+    return (spillw << 40) | ((ncallee & 0xFFFFF) << 20) | (movec & 0xFFFFF);
+}
+
+// Exact branch-and-bound over one register class. `callee_used` is the set of
+// callee-saved pregs committed by the partial assignment so far. The bound is the
+// EXACT accumulated cost (admissible: future steps only add cost), so pruning
+// never discards an optimal solution.
+static void ra_opt_search(ra_opt_class *cl, ra_opt_state *st, uint32_t idx,
+                          uint64_t spillw, uint64_t callee_used, uint64_t movec) {
+    if (st->node_budget == 0) { st->proved = false; return; }
+    st->node_budget--;
+    uint64_t cost = ra_opt_cost(spillw, callee_used, movec);
+    if (cost >= st->best_cost) return;          // prune: can't beat best
+    if (idx == cl->nnodes) {                      // complete assignment
+        st->best_cost = cost;
+        for (uint32_t i = 0; i < cl->nnodes; i++) st->best_color[i] = st->cur_color[i];
+        return;
+    }
+    ra_opt_node *nd = &cl->nodes[idx];
+    // Blocked pregs = forbidden ∪ {colors of interfering already-placed nodes}.
+    uint64_t blocked = nd->forbidden;
+    for (uint32_t j = 0; j < idx; j++) {
+        if (st->cur_color[j] < 0) continue;
+        if (RA_OPT_TST(cl->adj, idx, j, cl->adjwords))
+            blocked |= (1ull << (uint32_t)st->cur_color[j]);
+    }
+    // Try each allocatable register in deterministic pool order.
+    for (size_t mi = 0; mi < cl->nmembers; mi++) {
+        uint32_t pr = cl->members[mi];
+        if (blocked & (1ull << pr)) continue;
+        // Move cost delta: a move (idx, partner) with partner already placed at a
+        // DIFFERENT preg costs 1; partners placed later are counted when placed.
+        uint64_t dmove = 0;
+        for (uint32_t m = 0; m < cl->nmoves; m++) {
+            uint32_t a = cl->moves[m][0], b = cl->moves[m][1];
+            uint32_t other;
+            if (a == idx) other = b; else if (b == idx) other = a; else continue;
+            if (other < idx && st->cur_color[other] >= 0 &&
+                (uint32_t)st->cur_color[other] != pr) dmove++;
+        }
+        uint64_t ncu = callee_used | (cl->callee_saved & (1ull << pr));
+        st->cur_color[idx] = (int32_t)pr;
+        ra_opt_search(cl, st, idx + 1, spillw, ncu, movec + dmove);
+        st->cur_color[idx] = -1;
+        if (st->node_budget == 0) { st->proved = false; return; }
+    }
+    // Spill option: this node gets no register.
+    st->cur_color[idx] = -1;
+    ra_opt_search(cl, st, idx + 1, spillw + nd->weight, callee_used, movec);
+}
+
 [[nodiscard]] cm_status cm_regalloc_run(cm_mir_func *f, cm_diag_engine *diag) {
     (void)diag;
     cm_arena *a = f->arena;
@@ -468,6 +574,174 @@ static void ra_touch(ra_interval *iv, cm_vreg v, int32_t p, bool def, uint8_t cl
         if (!any_spill) break;
     }
 
+    // ----- -Omax X1 OPTIMAL assignment (CM_RA_OPTIMAL=1) ---------------------
+    // Replaces the greedy assignment above with an exact branch-and-bound that
+    // minimises spills (then moves), reusing the SAME intervals + COMPLETE
+    // fixed-PREG forbidden masks. Falls back to the greedy result (already in
+    // vreg_assign/vreg_spill) on a too-large function or a budget timeout. With
+    // NO env this whole block is skipped and codegen is byte-identical.
+    {
+        static int ra_opt_env = -1;
+        if (ra_opt_env < 0) { const char *e = getenv("CM_RA_OPTIMAL"); ra_opt_env = (e && *e == '1') ? 1 : 0; }
+        // Size gate: B&B is exponential in the worst case. Cap the per-class node
+        // count; above it, keep the greedy result (the time-box / fallback).
+        const uint32_t RA_OPT_MAX_NODES = 96;   // per class (B&B node budget is the
+                                                // real time-box; cap bounds memory)
+        const uint64_t RA_OPT_BUDGET    = 6000000ull;  // B&B expansions per class
+        if (ra_opt_env && nlive > 0) {
+            // Per-vreg reference count (spill-weight proxy), from the flat scan.
+            uint32_t *refcnt = CM_ARENA_NEW_N(a, uint32_t, f->next_vreg ? f->next_vreg : 1);
+            for (uint32_t v = 0; v < f->next_vreg; v++) refcnt[v] = 0;
+            for (uint32_t p = 0; p < ninst; p++) {
+                cm_mir_inst *in = flat[p].inst;
+                for (uint16_t o = 0; o < in->noperands; o++) {
+                    cm_mop *m = &in->operands[o];
+                    if (m->kind == CM_MOP_VREG) refcnt[m->u.vreg]++;
+                    else if (m->kind == CM_MOP_MEM) {
+                        if (!m->u.mem.base_is_preg && m->u.mem.base != CM_VREG_NONE) refcnt[m->u.mem.base]++;
+                        if (!m->u.mem.index_is_preg && m->u.mem.index != CM_VREG_NONE) refcnt[m->u.mem.index]++;
+                    }
+                }
+            }
+            // Decide reserve the same way greedy did: try reserve 0; if optimal
+            // spills, redo at RA_NSCRATCH so the spill rewrite has its scratch.
+            // We attempt classes independently but apply a result only if EVERY
+            // class proved optimal at a coherent reserve (else keep greedy).
+            // First check the per-class size gate over the WHOLE function.
+            bool too_big = false;
+            uint32_t *cls_count = CM_ARENA_NEW_N(a, uint32_t, ri->n_classes);
+            for (size_t c = 0; c < ri->n_classes; c++) cls_count[c] = 0;
+            for (uint32_t oi = 0; oi < nlive; oi++) cls_count[iv[order[oi]].cls]++;
+            for (size_t c = 0; c < ri->n_classes; c++)
+                if (cls_count[c] > RA_OPT_MAX_NODES) { too_big = true; break; }
+
+            if (!too_big) {
+                // Two reserve passes mirroring greedy. Build a fresh assignment in
+                // scratch buffers; commit only if all classes prove optimal.
+                int32_t *opt_assign = CM_ARENA_NEW_N(a, int32_t, f->next_vreg ? f->next_vreg : 1);
+                int32_t *opt_spill  = CM_ARENA_NEW_N(a, int32_t, f->next_vreg ? f->next_vreg : 1);
+                bool committed = false;
+                for (int rpass = 0; rpass < 2 && !committed; rpass++) {
+                    size_t reserve = (rpass == 0) ? 0 : RA_NSCRATCH;
+                    for (size_t c = 0; c < ri->n_classes; c++) {
+                        pools[c].members = ri->classes[c].members;
+                        size_t total = ri->classes[c].n_members;
+                        size_t res = (total > reserve) ? reserve : 0;
+                        pools[c].n = total - res;
+                        for (uint32_t s = 0; s < RA_NSCRATCH; s++)
+                            scratch[c][s] = ri->classes[c].members[total - 1 - (s % (res ? res : 1))];
+                    }
+                    for (uint32_t v = 0; v < f->next_vreg; v++) { opt_assign[v] = -1; opt_spill[v] = -1; }
+                    bool all_proved = true, opt_any_spill = false;
+
+                    for (size_t c = 0; c < ri->n_classes && all_proved; c++) {
+                        uint32_t nn = cls_count[c];
+                        if (nn == 0) continue;
+                        ra_opt_class cl = {0};
+                        cl.members = pools[c].members; cl.nmembers = pools[c].n;
+                        // callee-saved pregs that are in THIS class's pool (using one
+                        // costs a prologue push/pop — the search prefers caller-saved).
+                        cl.callee_saved = 0;
+                        for (size_t mi2 = 0; mi2 < pools[c].n; mi2++) {
+                            uint32_t pr2 = pools[c].members[mi2];
+                            if (!(caller_saved & (1ull << pr2)) &&
+                                pr2 != ri->sp_reg && pr2 != ri->fp_reg)
+                                cl.callee_saved |= (1ull << pr2);
+                        }
+                        cl.nnodes = nn;
+                        cl.nodes = CM_ARENA_NEW_N(a, ra_opt_node, nn);
+                        cl.adjwords = (nn + 63u) / 64u; if (cl.adjwords == 0) cl.adjwords = 1;
+                        cl.adj = CM_ARENA_NEW_N(a, uint64_t, (size_t)nn * cl.adjwords);
+                        memset(cl.adj, 0, (size_t)nn * cl.adjwords * sizeof(uint64_t));
+                        // Map original vreg -> node index for this class.
+                        // Collect class members in deterministic `order` order.
+                        uint32_t k = 0;
+                        for (uint32_t oi = 0; oi < nlive; oi++) {
+                            uint32_t v = order[oi];
+                            if (iv[v].cls != c) continue;
+                            cl.nodes[k].v = v; cl.nodes[k].first = iv[v].first;
+                            cl.nodes[k].last = iv[v].last; cl.nodes[k].forbidden = iv[v].forbidden;
+                            cl.nodes[k].weight = refcnt[v] ? refcnt[v] : 1;
+                            k++;
+                        }
+                        // Interference = interval overlap (same test as greedy expiry).
+                        for (uint32_t i = 0; i < nn; i++)
+                            for (uint32_t j = i + 1; j < nn; j++) {
+                                if (cl.nodes[i].first <= cl.nodes[j].last &&
+                                    cl.nodes[j].first <= cl.nodes[i].last) {
+                                    cl.adj[(size_t)i*cl.adjwords + j/64u] |= (1ull << (j%64u));
+                                    cl.adj[(size_t)j*cl.adjwords + i/64u] |= (1ull << (i%64u));
+                                }
+                            }
+                        // Move affinities: instructions flagged is_move with a vreg
+                        // def[0] and vreg use[1] of THIS class — map to node indices.
+                        uint32_t mcap = ninst, mn = 0;
+                        uint32_t (*moves)[2] = (uint32_t(*)[2])CM_ARENA_NEW_N(a, uint32_t, (size_t)(mcap?mcap:1)*2);
+                        for (uint32_t p = 0; p < ninst; p++) {
+                            cm_mir_inst *in = flat[p].inst;
+                            if (!in->is_move || in->noperands < 2) continue;
+                            cm_mop *d = &in->operands[0], *s = &in->operands[1];
+                            if (d->kind != CM_MOP_VREG || s->kind != CM_MOP_VREG) continue;
+                            if (iv[d->u.vreg].cls != c || iv[s->u.vreg].cls != c) continue;
+                            // find node indices
+                            int ai = -1, bi = -1;
+                            for (uint32_t t2 = 0; t2 < nn; t2++) {
+                                if (cl.nodes[t2].v == d->u.vreg) ai = (int)t2;
+                                if (cl.nodes[t2].v == s->u.vreg) bi = (int)t2;
+                            }
+                            if (ai < 0 || bi < 0 || ai == bi) continue;
+                            // move-related nodes that interfere can't coalesce; skip.
+                            if (RA_OPT_TST(cl.adj, ai, bi, cl.adjwords)) continue;
+                            if (mn < mcap) { moves[mn][0] = (uint32_t)ai; moves[mn][1] = (uint32_t)bi; mn++; }
+                        }
+                        cl.moves = moves; cl.nmoves = mn;
+
+                        ra_opt_state st = {0};
+                        st.best_color = CM_ARENA_NEW_N(a, int32_t, nn);
+                        st.cur_color  = CM_ARENA_NEW_N(a, int32_t, nn);
+                        for (uint32_t i = 0; i < nn; i++) { st.best_color[i] = -1; st.cur_color[i] = -1; }
+                        st.best_cost = UINT64_MAX;
+                        st.node_budget = RA_OPT_BUDGET;
+                        st.proved = true;
+                        ra_opt_search(&cl, &st, 0, 0, 0, 0);
+                        if (!st.proved || st.best_cost == UINT64_MAX) { all_proved = false; break; }
+                        // Write this class's optimal colors into opt_*.
+                        for (uint32_t i = 0; i < nn; i++) {
+                            uint32_t v = cl.nodes[i].v;
+                            if (st.best_color[i] >= 0) opt_assign[v] = st.best_color[i];
+                            else { opt_spill[v] = 0 /*placeholder; real slot below*/; opt_any_spill = true; }
+                        }
+                    }
+
+                    if (!all_proved) continue;       // try next reserve / fall back
+                    // If this pass spilled but used reserve 0, redo at reserve>0 so
+                    // the spill rewrite has dedicated scratch (mirrors greedy).
+                    if (opt_any_spill && reserve == 0) continue;
+                    // COMMIT: install opt_* into the function, allocating real spill
+                    // slots and rebuilding used_callee_saved from the chosen pregs.
+                    f->nslots = saved_nslots;
+                    f->used_callee_saved = 0;
+                    for (uint32_t v = 0; v < f->next_vreg; v++) {
+                        f->vreg_assign[v] = -1; f->vreg_spill[v] = -1;
+                    }
+                    for (uint32_t v = 0; v < f->next_vreg; v++) {
+                        if (!iv[v].live) continue;
+                        if (opt_assign[v] >= 0) {
+                            uint32_t pr = (uint32_t)opt_assign[v];
+                            f->vreg_assign[v] = (int32_t)pr;
+                            if (!(caller_saved & (1ull << pr)) && pr != ri->sp_reg && pr != ri->fp_reg)
+                                f->used_callee_saved |= (1ull << pr);
+                        } else if (opt_spill[v] == 0) {
+                            f->vreg_spill[v] = (int32_t)cm_mir_new_slot(f, 8, 8);
+                        }
+                    }
+                    committed = true;
+                }
+                // If never committed, the greedy result (untouched) stands.
+            }
+        }
+    }
+
     // Optional spill-accounting (CM_RA_STATS=1): report per-function spill count
     // and vreg count to stderr. Test-only; off by default so it never perturbs a
     // normal compile. Used to measure the allocator's effectiveness on tests/bench.
@@ -584,6 +858,7 @@ static void ra_touch(ra_interval *iv, cm_vreg v, int32_t p, bool def, uint8_t cl
         }
     }
     #undef RA_NSCRATCH
+    #undef RA_OPT_TST
 
     return CM_OK;
 }
