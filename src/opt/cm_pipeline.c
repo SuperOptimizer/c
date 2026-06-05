@@ -215,18 +215,15 @@ cm_status cm_opt_build_pipeline(cm_pass_manager *pm, cm_opt_level lvl, bool debu
             // size-first Os/Oz levels which share this case body.
             if (lvl == CM_OPT_O2) SEQ(pm, "tailcall", "simplifycfg");
             for (int r = 0; r < 2; r++)   // repeat(2){...}
-                // NOTE: "dse" is implemented + registered but intentionally NOT
-                // sequenced here (see cm_dse.c header). It is sound on its own
-                // IR, but it EXPOSES a pre-existing backend miscompile: a
-                // function with a dead INTEGER ARGUMENT (which DSE creates by
-                // deleting the store that was the arg's only use) is mis-lowered
-                // — the backend's argument register assignment reads the wrong
-                // arg. That bug reproduces on the PRISTINE compiler at -O0 with
-                // hand-written dead-arg source (f(p,q,v1,v2,w){(void)v1; *q=w;
-                // *p=v2; return *p;} returns v1), so it is NOT DSE's fault, but
-                // enabling DSE would turn it into visible miscompiles. Re-add
-                // "dse" right after "gvn" once the backend arg-lowering is fixed.
-                SEQ(pm, "sccp", "instcombine", "reassociate", "gvn", "licm",
+                // "dse" runs after "gvn". It was previously withheld because it
+                // EXPOSED a backend dead-INTEGER-ARGUMENT lowering miscompile
+                // (DSE deletes the store that was a param's only use, producing a
+                // dead arg; the backend then mis-assigned the following arg
+                // registers). That backend defect is now fixed in cm_x86_isel.c
+                // (dead scalar param copies are elided so they cannot clobber a
+                // live sibling's incoming argument register), so DSE is sound to
+                // enable.
+                SEQ(pm, "sccp", "instcombine", "reassociate", "gvn", "dse", "licm",
                     "memidiom", "dce", "simplifycfg", "jumpthread");
             // Branch-to-select (cmov/csel); simplifycfg then reclaims dead arms.
             SEQ(pm, "ifconvert", "simplifycfg");
@@ -241,10 +238,10 @@ cm_status cm_opt_build_pipeline(cm_pass_manager *pm, cm_opt_level lvl, bool debu
             SEQ(pm, "mem2reg", "sccp", "instcombine", "simplifycfg", "inline");
             SEQ(pm, "tailcall", "simplifycfg");   // self-recursion -> loop
             for (int r = 0; r < 3; r++)   // extra repeat round vs O2
-                // "dse" intentionally NOT sequenced (see the O2 note above and
-                // cm_dse.c): it exposes a pre-existing backend dead-argument
-                // lowering miscompile. Re-add after "gvn" once that is fixed.
-                SEQ(pm, "sccp", "instcombine", "reassociate", "gvn", "licm",
+                // "dse" runs after "gvn" (see the O2 note above): the backend
+                // dead-argument lowering miscompile it used to expose is now
+                // fixed in cm_x86_isel.c, so it is sound to enable.
+                SEQ(pm, "sccp", "instcombine", "reassociate", "gvn", "dse", "licm",
                     "memidiom", "unroll", "dce", "simplifycfg", "jumpthread");
             // Branch-to-select (cmov/csel); simplifycfg then reclaims dead arms.
             SEQ(pm, "ifconvert", "simplifycfg");

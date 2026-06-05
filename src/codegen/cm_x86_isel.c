@@ -1578,6 +1578,39 @@ static void isel_inst(isel_ctx *c, cm_mir_block *b, const cm_inst *in) {
         }
     }
 
+    // A DEAD scalar parameter (one referenced by no instruction operand or phi
+    // edge) must NOT get an entry copy emitted: its dest vreg does not span the
+    // arg-clobber barrier below, so the allocator may place that copy into an
+    // argument register a LATER param still needs to read — clobbering the live
+    // sibling's incoming value before its own copy runs (a confirmed -O0
+    // backend miscompile: a dead int arg shifted the next int arg's source reg).
+    // Eliding the dead copy removes the clobber entirely; the dead param's value
+    // is by definition never used, so dropping the copy is semantics-preserving.
+    // Reference model mirrors cm_dce: a value is used iff it appears in some
+    // instruction `operands[]` or some phi edge value.
+    bool *parm_used = nullptr;
+    if (fn->nparams > 0) {
+        bool *val_used = CM_ARENA_NEW_N(a, bool, c.nvals);
+        memset(val_used, 0, c.nvals * sizeof *val_used);
+        for (uint32_t bi = 0; bi < fn->nblocks; bi++) {
+            for (cm_inst *in = fn->blocks[bi]->first; in; in = in->next) {
+                for (uint32_t o = 0; o < in->num_operands; o++) {
+                    const cm_value *ov = in->operands[o];
+                    if (ov && ov->id < c.nvals) val_used[ov->id] = true;
+                }
+                if (in->op == CM_OP_PHI)
+                    for (uint32_t e = 0; e < in->x.phi.nedges; e++) {
+                        const cm_value *ev = in->x.phi.edges[e].value;
+                        if (ev && ev->id < c.nvals) val_used[ev->id] = true;
+                    }
+            }
+        }
+        parm_used = CM_ARENA_NEW_N(a, bool, fn->nparams);
+        for (uint32_t i = 0; i < fn->nparams; i++)
+            parm_used[i] = fn->params[i]->id >= c.nvals ||
+                           val_used[fn->params[i]->id];
+    }
+
     // Entry: copy incoming SCALAR argument registers into their vregs. Aggregate
     // params are reconstructed by the param-prologue STORE handler from regs.
     if (entry) {
@@ -1585,6 +1618,11 @@ static void isel_inst(isel_ctx *c, cm_mir_block *b, const cm_inst *in) {
         for (uint32_t i = 0; i < fn->nparams; i++) {
             const cm_value *p = fn->params[i];
             if (c.parm_isagg[i]) continue;
+            // Skip the copy for a dead scalar param (see note above). Aggregates
+            // are handled by the spill loop below; on-stack params arrive in
+            // memory and never clobber an arg register, but eliding their dead
+            // copies too is harmless and keeps the rule uniform.
+            if (parm_used && !parm_used[i]) continue;
             uint8_t sz = ty_size(t, p->type);
             cm_vreg dst = vreg_of(&c, p);
             if (c.parm_onstk[i]) {
@@ -1676,10 +1714,19 @@ static void isel_inst(isel_ctx *c, cm_mir_block *b, const cm_inst *in) {
         // shift up by one, and `p` arriving in %rcx is destroyed by the move that
         // copies the previous param into a vreg the allocator put in %rcx. Mirror
         // the call-site fix: a barrier whose implicit_defs cover every argument
-        // preg. Each param-dest vreg is defined above (before the barrier) and
-        // used later in the body (after it), so its live range spans the barrier
-        // and the allocator keeps it off all argument registers — making the
-        // sequential reads above safe regardless of parameter count or sret.
+        // preg, placed AFTER all the param-copy moves. Each LIVE param-dest vreg
+        // is defined by the copy above and used later in the body, so its live
+        // range spans the barrier and the allocator keeps it off all argument
+        // registers — making the sequential reads above safe regardless of
+        // parameter count or sret.
+        //
+        // A DEAD parameter (e.g. `int v1` with `(void)v1;`) does NOT span the
+        // barrier (its vreg is defined by the copy and never used), so the
+        // barrier's forbidden mask does not protect it and the allocator may hand
+        // its copy an argument register that a LATER parameter's copy still needs
+        // to read — clobbering the sibling's incoming value (a confirmed -O0
+        // miscompile). Dead-param copies are elided at the emission site above, so
+        // they cannot clobber; the barrier here protects the remaining live ones.
         if (fn->nparams > 0) {
             uint64_t argmask = 0;
             for (size_t r = 0; r < t->cc.n_int_arg; r++)
