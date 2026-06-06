@@ -105,6 +105,11 @@ static int enc(EncCtx *c, Expr *e){
     case E_DEREF: {    /* [14, ptroff] */
         int o=ib_put(b,T_DEREF); int sp=ib_put(b,0); enc_child_slot(c,sp,e->a); return o;
     }
+    case E_SETP: {     /* [15, ptroff, valoff] */
+        int o=ib_put(b,T_SETP);
+        int sp=ib_put(b,0), sv=ib_put(b,0);
+        enc_child_slot(c,sp,e->a); enc_child_slot(c,sv,e->b); return o;
+    }
     case E_CALL: {
         int o=ib_put(b,T_CALL); ib_put(b,func_id(c,e->name)); ib_put(b,e->nkids);
         int *slots=xe(sizeof(int)*(size_t)(e->nkids?e->nkids:1));

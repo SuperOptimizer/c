@@ -21,3 +21,5 @@ cmpe_cmir_gate
 cmpe_cogen_aparam
 cmpe_ptr_oracle
 cmpe_cogen_p
+cmpe_ptr_store_oracle
+cmpe_cogen_ps

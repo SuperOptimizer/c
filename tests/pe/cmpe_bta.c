@@ -231,6 +231,14 @@ static BT bt_expr(BTA *b, int fi, Expr *e){
         BT p=bt_expr(b,fi,e->a);
         return raise_node(b,e, join(p, BT_D));
     }
+    case E_SETP: {
+        /* (setp p e): a store through a pointer. Conservatively dynamic (the
+         * pointee contents become a runtime value). Walk both children. Never
+         * exercised on the self-application path (mix_p uses no setp). */
+        BT p=bt_expr(b,fi,e->a);
+        BT v=bt_expr(b,fi,e->b);
+        return raise_node(b,e, join(join(p,v), BT_D));
+    }
     case E_CALL: {
         int ci=func_index(b->p,e->name);
         if(ci<0) bta_die("call of unknown function");
@@ -419,6 +427,8 @@ static void ann_expr(const BTA *b, Ab *s, Expr *e){
     case E_PRINT: ab_puts(s,"(print "); ann_expr(b,s,e->a); ab_putc(s,')'); break;
     case E_ADDR: ab_puts(s,"(addr "); ab_puts(s,e->name); ab_putc(s,')'); break;
     case E_DEREF: ab_puts(s,"(deref "); ann_expr(b,s,e->a); ab_putc(s,')'); break;
+    case E_SETP: ab_puts(s,"(setp "); ann_expr(b,s,e->a); ab_putc(s,' ');
+                 ann_expr(b,s,e->b); ab_putc(s,')'); break;
     case E_CALL: ab_puts(s,"(call "); ab_puts(s,e->name); for(int i=0;i<e->nkids;i++){ ab_putc(s,' '); ann_expr(b,s,e->kids[i]); } ab_putc(s,')'); break;
     }
 }

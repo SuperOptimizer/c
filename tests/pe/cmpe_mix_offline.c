@@ -162,6 +162,31 @@ static SVal spec_off(ST *st, Env *env, Expr *e, int depth){
             return env->c[i].sv; }
         { Expr *d=mk(E_DEREF); d->a=to_exp(p); return dyn(d); }
     }
+    case E_SETP: {
+        /* (setp p e) == *p = e. p static loc-id (singleton points-to) -> strong
+         * update of the pointee cell at that absolute env index (the cell IS the
+         * pointee variable, so a later read of the variable sees it). Static value
+         * -> fold; dynamic value -> residualize (set <pointee> v) + mark the cell
+         * (== the variable) dynamic. Mirrors E_SET keyed by loc-id, not by name.
+         * Never exercised on the self-application path (mix_p uses no setp). */
+        SVal p=spec_off(st,env,e->a,depth);
+        SVal v=spec_off(st,env,e->b,depth);
+        if(p.is_static){ int i=(int)p.sval;
+            if(i<0||i>=env->n) return v;                /* OOB store -> no-op */
+            if(env->c[i].is_array) of_die("offline: setp through array");
+            if(!env->c[i].is_dyn && v.is_static){
+                env->c[i].sv=v; return v;               /* strong update -> static */
+            }
+            /* strong update -> dynamic: residualize (set pointee v); mark dyn. */
+            Expr *se=mk(E_SET); se->name=odup(env->c[i].name); se->a=to_exp(v);
+            blk_add(st->blk,se);
+            env->c[i].is_dyn=true;
+            env->c[i].sv=dyn(mk_var(env->c[i].name));
+            return v;
+        }
+        /* dynamic pointer (out of subset): residualize (setp <p> <v>). */
+        { Expr *d=mk(E_SETP); d->a=to_exp(p); d->b=to_exp(v); return dyn(d); }
+    }
 
     case E_BINOP: {
         SVal a=spec_off(st,env,e->a,depth), b=spec_off(st,env,e->b,depth);
@@ -383,6 +408,10 @@ static SVal spec_off(ST *st, Env *env, Expr *e, int depth){
 static bool assigns_var(Expr *e,const char *name){
     if(!e) return false;
     if((e->kind==E_SET||e->kind==E_ASET)&&strcmp(e->name,name)==0) return true;
+    if(e->kind==E_SETP){               /* (setp p v): precise if p==(addr n), else conservative */
+        if(e->a&&e->a->kind==E_ADDR) return (strcmp(e->a->name,name)==0)||assigns_var(e->b,name);
+        return true;
+    }
     if(e->kind==E_LET&&strcmp(e->name,name)==0){ return assigns_var(e->a,name); }
     if(assigns_var(e->a,name)||assigns_var(e->b,name)||assigns_var(e->c,name)) return true;
     for(int i=0;i<e->nkids;i++) if(assigns_var(e->kids[i],name)) return true;
@@ -463,7 +492,7 @@ static bool uses_var(Expr *e,const char *name){
 }
 static bool pure(Expr *e){
     if(!e) return true;
-    switch(e->kind){ case E_PRINT: case E_SET: case E_ASET: case E_ANEW: case E_CALL: return false; default: break; }
+    switch(e->kind){ case E_PRINT: case E_SET: case E_ASET: case E_ANEW: case E_CALL: case E_SETP: return false; default: break; }
     if(!pure(e->a)||!pure(e->b)||!pure(e->c)) return false;
     for(int i=0;i<e->nkids;i++) if(!pure(e->kids[i])) return false;
     return true;

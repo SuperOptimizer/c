@@ -158,6 +158,7 @@ static BT pbt_expr(BTAP *b, int ci, Expr *e){
     case E_PRINT: { BT v=pbt_expr(b,ci,e->a); (void)v; return raise_node(b,ci,e,BT_D); }
     case E_ADDR: return raise_node(b,ci,e,BT_S);                         /* loc-id static */
     case E_DEREF: { BT p=pbt_expr(b,ci,e->a); return raise_node(b,ci,e,pjoin(p,BT_D)); }
+    case E_SETP: { BT p=pbt_expr(b,ci,e->a), v=pbt_expr(b,ci,e->b); return raise_node(b,ci,e,pjoin(pjoin(p,v),BT_D)); }
     case E_CALL: {
         int cf=pfunc_index(b->p,e->name);
         if(cf<0) pdie("call of unknown function");

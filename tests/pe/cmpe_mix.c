@@ -68,25 +68,57 @@ static void free_expr_local(Expr *e) {
  * not shadowed by an inner let/anew of the same name? Used to force a param
  * dynamic when it is mutable (sound: a mutable param can receive a dynamic
  * value, and params cannot be re-declared by the residual otherwise). */
-static bool assigns_var(Expr *e, const char *name) {
+/* alias map: a let-bound pointer variable -> the name it (statically) points to,
+ * built only from initializers that are literally (addr n) or a copy of another
+ * such alias. Lets us resolve (setp p e) when p is a let-bound &n (singleton). */
+typedef struct { const char *var; const char *tgt; } PAlias;
+typedef struct { PAlias a[64]; int n; } PAMap;
+/* the static points-to target NAME of pointer-expr p under alias map m, or NULL
+ * if not a statically-known singleton (addr n) / alias-copy. */
+static const char *ptr_target(Expr *p, PAMap *m){
+    if(!p) return NULL;
+    if(p->kind==E_ADDR) return p->name;
+    if(p->kind==E_VAR){ for(int i=m->n-1;i>=0;i--) if(!strcmp(m->a[i].var,p->name)) return m->a[i].tgt; }
+    return NULL;
+}
+static bool assigns_var_m(Expr *e, const char *name, PAMap *m);
+static bool assigns_var(Expr *e, const char *name){ PAMap m={.n=0}; return assigns_var_m(e,name,&m); }
+static bool assigns_var_m(Expr *e, const char *name, PAMap *m) {
     if (!e) return false;
     switch (e->kind) {
     case E_SET:
         if (strcmp(e->name, name)==0) return true;
-        return assigns_var(e->a, name);
-    case E_LET:
-        if (assigns_var(e->a, name)) return true;
+        return assigns_var_m(e->a, name, m);
+    case E_LET: {
+        if (assigns_var_m(e->a, name, m)) return true;
         if (strcmp(e->name, name)==0) return false;   /* inner let shadows */
-        return assigns_var(e->b, name);
+        /* track a pointer-alias binding so a later (setp p e) resolves precisely */
+        const char *tgt = ptr_target(e->a, m);
+        int saved=m->n;
+        if (tgt && m->n < (int)(sizeof m->a/sizeof m->a[0])){ m->a[m->n].var=e->name; m->a[m->n].tgt=tgt; m->n++; }
+        bool r = assigns_var_m(e->b, name, m);
+        m->n=saved;
+        return r;
+    }
     case E_ANEW:
-        if (assigns_var(e->a, name) || assigns_var(e->b, name)) return true;
+        if (assigns_var_m(e->a, name, m) || assigns_var_m(e->b, name, m)) return true;
         if (strcmp(e->name, name)==0) return false;   /* shadowed */
         return false;
+    case E_SETP: {
+        /* (setp p e) assigns whatever p points to. Resolve p's singleton target
+         * (a syntactic (addr n) or a let-bound alias of one) — precise. If the
+         * target is not statically known, conservatively report it as assigning
+         * `name` (aliasing soundness). The value subtree may also assign. */
+        const char *tgt = ptr_target(e->a, m);
+        if (tgt)
+            return (strcmp(tgt,name)==0) || assigns_var_m(e->b, name, m);
+        return true;
+    }
     default: break;
     }
-    if (assigns_var(e->a, name) || assigns_var(e->b, name) || assigns_var(e->c, name))
+    if (assigns_var_m(e->a, name, m) || assigns_var_m(e->b, name, m) || assigns_var_m(e->c, name, m))
         return true;
-    for (int i=0;i<e->nkids;i++) if (assigns_var(e->kids[i], name)) return true;
+    for (int i=0;i<e->nkids;i++) if (assigns_var_m(e->kids[i], name, m)) return true;
     return false;
 }
 
@@ -107,8 +139,23 @@ static void ns_free(NameSet *s){ for(int i=0;i<s->n;i++) free(s->v[i]); free(s->
 static void collect_assigned(Expr *e, NameSet *out) {
     if (!e) return;
     if (e->kind == E_SET || e->kind == E_ASET) ns_add(out, e->name);
+    /* a literal (setp (addr n) v) assigns exactly n — record it precisely. */
+    if (e->kind == E_SETP && e->a && e->a->kind == E_ADDR) ns_add(out, e->a->name);
     collect_assigned(e->a, out); collect_assigned(e->b, out); collect_assigned(e->c, out);
     for (int i=0;i<e->nkids;i++) collect_assigned(e->kids[i], out);
+}
+
+/* does the subtree contain a store through a NON-literal pointer? Such a store
+ * may mutate any live local (the points-to target is value-resolved), so when one
+ * appears in a loop body EVERY live scalar must be forced dynamic (aliasing
+ * soundness). A literal (setp (addr n) ...) is handled precisely by
+ * collect_assigned above, so it does NOT trip this conservative path. */
+static bool has_setp(Expr *e) {
+    if (!e) return false;
+    if (e->kind == E_SETP && !(e->a && e->a->kind == E_ADDR)) return true;
+    if (has_setp(e->a) || has_setp(e->b) || has_setp(e->c)) return true;
+    for (int i=0;i<e->nkids;i++) if (has_setp(e->kids[i])) return true;
+    return false;
 }
 
 /* ---- specialization value: STATIC int, or DYNAMIC residual expr --------- */
@@ -277,6 +324,17 @@ static bool force_loop_vars_dynamic(MixCtx *cx, SEnv *env, Expr *body) {
     NameSet asg; memset(&asg,0,sizeof asg);
     collect_assigned(body, &asg);
     bool any=false;
+    /* a store-through-pointer in the body may hit any live scalar -> force them
+     * all dynamic (conservative aliasing soundness; pointer target is dynamic). */
+    if (has_setp(body)) {
+        for (int i=0;i<env->n;i++) {
+            SCell *c=&env->cells[i];
+            if (c->is_array || c->went_dynamic || !c->sv.is_static) continue;
+            c->went_dynamic = true;
+            c->sv = dyn(mk_var(c->name));
+            if (cx->flipped && ns_add(cx->flipped, c->name)) any=true;
+        }
+    }
     for (int k=0;k<asg.n;k++) {
         int i = senv_find(env, asg.v[k]);
         if (i < 0) continue;
@@ -335,6 +393,39 @@ static SVal spec_st(ST *st, SEnv *env, Expr *e, int depth) {
         }
         { Expr *d = mk(E_DEREF); d->a = to_exp(p);   /* dynamic ptr: residualize */
           return dyn(d); }
+    }
+    case E_SETP: {
+        /* (setp p e) == *p = e. p a static loc-id (singleton points-to) -> strong
+         * update of the pointee cell (which IS the pointee variable's cell, so a
+         * later read of the VARIABLE sees the change). Static value -> fold;
+         * dynamic value -> residualize (set <pointee> v) + flip the variable to
+         * dynamic (its went_dynamic flag, so a later (var x) read residualizes —
+         * aliasing-to-the-variable soundness). Mirrors E_SET keyed by loc-id. */
+        SVal p = spec_st(st, env, e->a, depth);
+        if (p.is_static) {
+            int i = (int)p.sval;
+            if (i < 0 || i >= env->n) {
+                SVal v = spec_st(st, env, e->b, depth);  /* OOB store -> no-op */
+                return v;
+            }
+            if (env->cells[i].is_array) mx_die("mix: setp through array cell");
+            bool was_static = env->cells[i].sv.is_static;
+            SVal v = spec_st(st, env, e->b, depth);
+            if (v.is_static && !env->cells[i].went_dynamic) {
+                env->cells[i].sv = v;                 /* strong update -> static */
+                return v;
+            }
+            if (was_static && !env->cells[i].went_dynamic) {
+                env->cells[i].went_dynamic = true;
+                if (st->cx->flipped) ns_add(st->cx->flipped, env->cells[i].name);
+            }
+            Expr *se = mk(E_SET); se->name = sdup(env->cells[i].name); se->a = to_exp(v);
+            blk_add(st->blk, se);
+            env->cells[i].sv = dyn(mk_var(env->cells[i].name));
+            return v;
+        }
+        { SVal v = spec_st(st, env, e->b, depth);    /* dynamic ptr: residualize */
+          Expr *d = mk(E_SETP); d->a = to_exp(p); d->b = to_exp(v); return dyn(d); }
     }
     case E_BINOP: {
         SVal a = spec_st(st, env, e->a, depth);
@@ -727,8 +818,8 @@ static bool expr_uses_var(Expr *e, const char *name) {
 static bool expr_pure(Expr *e) {   /* no observable side effects */
     if (!e) return true;
     switch (e->kind) {
-    case E_PRINT: case E_SET: case E_ASET: case E_ANEW: case E_CALL:
-        return false;   /* call/anew/aset/set/print may have effects */
+    case E_PRINT: case E_SET: case E_ASET: case E_ANEW: case E_CALL: case E_SETP:
+        return false;   /* call/anew/aset/set/print/setp may have effects */
     default: break;
     }
     if (!expr_pure(e->a)||!expr_pure(e->b)||!expr_pure(e->c)) return false;

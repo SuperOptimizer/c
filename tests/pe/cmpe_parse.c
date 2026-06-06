@@ -211,6 +211,13 @@ static Expr *parse_list(Lex *l) {
         expect_close(l);
         return e;
     }
+    if (strcmp(head, "setp") == 0) {       /* (setp p e) == *p = e : store thru ptr */
+        Expr *e = new_expr(E_SETP);
+        e->a = parse_expr(l);          /* ptr */
+        e->b = parse_expr(l);          /* val */
+        expect_close(l);
+        return e;
+    }
     if (strcmp(head, "call") == 0) {
         Expr *e = new_expr(E_CALL);
         e->name = parse_name(l);
@@ -374,6 +381,10 @@ static void print_expr(Sb *s, Expr *e) {
         break;
     case E_DEREF:
         sb_puts(s, "(deref "); print_expr(s, e->a); sb_putc(s, ')');
+        break;
+    case E_SETP:
+        sb_puts(s, "(setp "); print_expr(s, e->a); sb_putc(s, ' ');
+        print_expr(s, e->b); sb_putc(s, ')');
         break;
     case E_CALL:
         sb_puts(s, "(call "); sb_puts(s, e->name);

@@ -248,6 +248,21 @@ static int64_t eval(Ctx *cx, Env *env, Expr *e) {
         if (env->cells[(int)p].is_array) rt_die("deref of array cell");
         return env->cells[(int)p].scalar;
     }
+    case E_SETP: {
+        /* (setp p e) == *p = e. p evaluates to a loc-id (an absolute env index);
+         * write e into that cell's scalar. OOB loc-id -> no-op (totality, mirrors
+         * the array OOB-write rule). Returns the stored value. Because the loc-id
+         * IS the pointee variable's own cell, a later read of that VARIABLE (not
+         * just via *p) sees the new value — pointer-aliasing-to-the-variable. */
+        int64_t p = eval(cx, env, e->a);
+        int64_t v = eval(cx, env, e->b);
+        if (cx->timed_out) return 0;
+        if (p >= 0 && p < env->n) {
+            if (env->cells[(int)p].is_array) rt_die("setp through array cell");
+            env->cells[(int)p].scalar = v;             /* mutate the cell (==var) */
+        }
+        return v;
+    }
     case E_CALL: {
         Func *f = find_func(cx->prog, e->name);
         if (!f) rt_die("call of unknown function");
