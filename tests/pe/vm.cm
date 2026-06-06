@@ -1,0 +1,68 @@
+; vm.cm — a tiny STACK-MACHINE bytecode interpreter, written in CMsub.
+;
+; This is the first-projection TARGET interpreter. It reads a bytecode program
+; (built statically below into array `code`) plus a dynamic `input`, and runs
+; a classic fetch / decode / dispatch / execute loop over a data stack.
+;
+; Instruction format: 2 cells per instruction — (opcode, operand).
+;   op 0 PUSH imm : push operand
+;   op 1 LOAD     : push the dynamic `input`
+;   op 2 ADD      : b=pop a=pop push a+b
+;   op 3 MUL      : push a*b
+;   op 4 SUB      : push a-b
+;   op 5 HALT     : stop; result = top of stack
+;
+; The program built here computes:  ((input + 3) * (input + input)) - 5
+; i.e. push 3, load, add        -> (input+3)
+;      load, load, add          -> (input+input)
+;      mul                      -> (input+3)*(input+input)
+;      push 5, sub              -> ... - 5
+;
+; mix(vm, {}) with `input` DYNAMIC specializes away the dispatch loop: `code`
+; and `pc` are static, so the while-loop unrolls and every opcode test folds,
+; leaving only the stack operations on `input` — a "compiled" residual.
+
+(def main (input)
+  (do
+    ; --- build the (static) bytecode program ---
+    (anew code 22 0)
+    (aset code 0  0)  (aset code 1  3)   ; PUSH 3
+    (aset code 2  1)  (aset code 3  0)   ; LOAD
+    (aset code 4  2)  (aset code 5  0)   ; ADD      -> input+3
+    (aset code 6  1)  (aset code 7  0)   ; LOAD
+    (aset code 8  1)  (aset code 9  0)   ; LOAD
+    (aset code 10 2)  (aset code 11 0)   ; ADD      -> input+input
+    (aset code 12 3)  (aset code 13 0)   ; MUL      -> (input+3)*(input+input)
+    (aset code 14 0)  (aset code 15 5)   ; PUSH 5
+    (aset code 16 4)  (aset code 17 0)   ; SUB      -> ... - 5
+    (aset code 18 5)  (aset code 19 0)   ; HALT
+    ; --- the data stack (dynamic: holds input-derived values) ---
+    (anew stk 32 0)
+    (let (sp 0)
+      (let (pc 0)
+        (let (running 1)
+          (do
+            (while running
+              (let (op (aref code pc))
+                (let (arg (aref code (+ pc 1)))
+                  (do
+                    (if (== op 0)            ; PUSH
+                        (do (aset stk sp arg) (set sp (+ sp 1))) 0)
+                    (if (== op 1)            ; LOAD
+                        (do (aset stk sp input) (set sp (+ sp 1))) 0)
+                    (if (== op 2)            ; ADD
+                        (let (b (aref stk (- sp 1)))
+                          (let (a (aref stk (- sp 2)))
+                            (do (set sp (- sp 1)) (aset stk (- sp 1) (+ a b))))) 0)
+                    (if (== op 3)            ; MUL
+                        (let (b (aref stk (- sp 1)))
+                          (let (a (aref stk (- sp 2)))
+                            (do (set sp (- sp 1)) (aset stk (- sp 1) (* a b))))) 0)
+                    (if (== op 4)            ; SUB
+                        (let (b (aref stk (- sp 1)))
+                          (let (a (aref stk (- sp 2)))
+                            (do (set sp (- sp 1)) (aset stk (- sp 1) (- a b))))) 0)
+                    (if (== op 5)            ; HALT
+                        (set running 0) 0)
+                    (set pc (+ pc 2))))))
+            (aref stk (- sp 1))))))))

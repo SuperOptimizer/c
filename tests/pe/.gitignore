@@ -1,0 +1,5 @@
+cmpe
+cmpe_harness
+cmpe_proj
+*.dSYM
+*.o
