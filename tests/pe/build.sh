@@ -64,6 +64,10 @@ echo "building cmpe_hp_oracle (HEAP oracle: concrete cons/car/cdr/setcar/setcdr 
 $CC $FLAGS $CORE cmpe_hp_oracle.c -o cmpe_hp_oracle
 echo "building cmpe_cogen_hp (THE HEAP RUNG / THE WALL: mix_hp.cm cons/car/cdr/setcar/setcdr k=0 allocation-site SUMMARY nodes -> LITERAL 3rd projection WITH A HEAP + mirage check)..."
 $CC $FLAGS $CORE $SELF $OFF cmpe_cogen_hp.c -o cmpe_cogen_hp
+echo "building cmpe_hp2_oracle (UNBOUNDED-HEAP oracle: cons-in-a-loop build + dynamic-length cdr-walk + n=0 edge, concrete)..."
+$CC $FLAGS $CORE cmpe_hp2_oracle.c -o cmpe_hp2_oracle
+echo "building cmpe_cogen_hp2 (RUNG 2 UNBOUNDED HEAP: mix_hp2.cm cons-INSIDE-a-loop = runtime-many cells at one summary SITE -> LITERAL 3rd projection + mirage check)..."
+$CC $FLAGS $CORE $SELF $OFF cmpe_cogen_hp2.c -o cmpe_cogen_hp2
 echo "building cmpe_probe (diagnostic: the monovariant array-BTA wall + the fix)..."
 $CC $FLAGS $CORE $SELF $OFF cmpe_probe.c -o cmpe_probe
 echo "building cmpe_bta_poly_gate (POLYVARIANT BTA route 2: param-pattern polyvariance + M-3P)..."
@@ -95,4 +99,4 @@ else
   PATHC=""
 fi
 
-echo "OK. run: ./cmpe_harness   ./cmpe_proj   ./cmpe_selfcheck   ./cmpe_bta_gate   ./cmpe_proj_offline   ./cmpe_selfapp   ./cmpe_cogen   ./cmpe_cogen_ts   ./cmpe_cogen_dc   ./cmpe_cogen_w   ./cmpe_cogen_c   ./cmpe_cogen_m   ./cmpe_cogen_m2   ./cmpe_cogen_a   ./cmpe_cogen_aparam   ./cmpe_ptr_oracle   ./cmpe_cogen_p   ./cmpe_ptr_store_oracle   ./cmpe_cogen_ps   ./cmpe_struct_oracle   ./cmpe_cogen_st   ./cmpe_cogen_ll   ./cmpe_mt_oracle   ./cmpe_cogen_mt   ./cmpe_hp_oracle   ./cmpe_cogen_hp   ./cmpe_bta_poly_gate$PATHC"
+echo "OK. run: ./cmpe_harness   ./cmpe_proj   ./cmpe_selfcheck   ./cmpe_bta_gate   ./cmpe_proj_offline   ./cmpe_selfapp   ./cmpe_cogen   ./cmpe_cogen_ts   ./cmpe_cogen_dc   ./cmpe_cogen_w   ./cmpe_cogen_c   ./cmpe_cogen_m   ./cmpe_cogen_m2   ./cmpe_cogen_a   ./cmpe_cogen_aparam   ./cmpe_ptr_oracle   ./cmpe_cogen_p   ./cmpe_ptr_store_oracle   ./cmpe_cogen_ps   ./cmpe_struct_oracle   ./cmpe_cogen_st   ./cmpe_cogen_ll   ./cmpe_mt_oracle   ./cmpe_cogen_mt   ./cmpe_hp_oracle   ./cmpe_cogen_hp   ./cmpe_hp2_oracle   ./cmpe_cogen_hp2   ./cmpe_bta_poly_gate$PATHC"
