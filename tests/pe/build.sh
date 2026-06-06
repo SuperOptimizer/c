@@ -40,6 +40,8 @@ echo "building cmpe_cogen_m2 (FULL SELF-APPLICABLE MEMOIZED MIX: mix_m2.cm patte
 $CC $FLAGS $CORE $SELF $OFF cmpe_cogen_m2.c -o cmpe_cogen_m2
 echo "building cmpe_cogen_a (SUBJECT ARRAYS: mix_a.cm anew/aref/aset + dynamic-index lift -> LITERAL 3rd projection WITH ARRAYS + mirage check)..."
 $CC $FLAGS $CORE $SELF $OFF cmpe_cogen_a.c -o cmpe_cogen_a
+echo "building cmpe_cogen_aparam (ARRAY-VALUED per-leaf-INDEPENDENT cogen inputs: item b -> M-AP + M-IND)..."
+$CC $FLAGS $CORE $SELF $OFF cmpe_cogen_aparam.c -o cmpe_cogen_aparam
 echo "building cmpe_probe (diagnostic: the monovariant array-BTA wall + the fix)..."
 $CC $FLAGS $CORE $SELF $OFF cmpe_probe.c -o cmpe_probe
 echo "building cmpe_bta_poly_gate (POLYVARIANT BTA route 2: param-pattern polyvariance + M-3P)..."
@@ -71,4 +73,4 @@ else
   PATHC=""
 fi
 
-echo "OK. run: ./cmpe_harness   ./cmpe_proj   ./cmpe_selfcheck   ./cmpe_bta_gate   ./cmpe_proj_offline   ./cmpe_selfapp   ./cmpe_cogen   ./cmpe_cogen_ts   ./cmpe_cogen_dc   ./cmpe_cogen_w   ./cmpe_cogen_c   ./cmpe_cogen_m   ./cmpe_cogen_m2   ./cmpe_cogen_a   ./cmpe_bta_poly_gate$PATHC"
+echo "OK. run: ./cmpe_harness   ./cmpe_proj   ./cmpe_selfcheck   ./cmpe_bta_gate   ./cmpe_proj_offline   ./cmpe_selfapp   ./cmpe_cogen   ./cmpe_cogen_ts   ./cmpe_cogen_dc   ./cmpe_cogen_w   ./cmpe_cogen_c   ./cmpe_cogen_m   ./cmpe_cogen_m2   ./cmpe_cogen_a   ./cmpe_cogen_aparam   ./cmpe_bta_poly_gate$PATHC"
