@@ -31,6 +31,8 @@ echo "building cmpe_cogen_dc (DATA-DEPENDENT CONTROL: mix_dc.cm subject IF/dyn-S
 $CC $FLAGS $CORE $SELF $OFF cmpe_cogen_dc.c -o cmpe_cogen_dc
 echo "building cmpe_cogen_w (SUBJECT WHILE: mix_w.cm residual-while + force-dyn pre-walk -> cogen)..."
 $CC $FLAGS $CORE $SELF $OFF cmpe_cogen_w.c -o cmpe_cogen_w
+echo "building cmpe_cogen_c (SUBJECT CALL: mix_c.cm inlining/unfolding multi-function -> cogen)..."
+$CC $FLAGS $CORE $SELF $OFF cmpe_cogen_c.c -o cmpe_cogen_c
 echo "building cmpe_probe (diagnostic: the monovariant array-BTA wall + the fix)..."
 $CC $FLAGS $CORE $SELF $OFF cmpe_probe.c -o cmpe_probe
-echo "OK. run: ./cmpe_harness   ./cmpe_proj   ./cmpe_selfcheck   ./cmpe_bta_gate   ./cmpe_proj_offline   ./cmpe_selfapp   ./cmpe_cogen   ./cmpe_cogen_ts   ./cmpe_cogen_dc   ./cmpe_cogen_w"
+echo "OK. run: ./cmpe_harness   ./cmpe_proj   ./cmpe_selfcheck   ./cmpe_bta_gate   ./cmpe_proj_offline   ./cmpe_selfapp   ./cmpe_cogen   ./cmpe_cogen_ts   ./cmpe_cogen_dc   ./cmpe_cogen_w   ./cmpe_cogen_c"
