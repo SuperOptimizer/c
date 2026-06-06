@@ -1,0 +1,229 @@
+; mix_sl.cm — the STRAIGHT-LINE-subset specializer, written in CMsub, engineered
+; to SELF-APPLY cleanly (mix(mix_sl, subject) lands as a compiler).
+;
+; ────────────────────────────────────────────────────────────────────────────
+; WHY THIS FILE EXISTS (the env-split / static-control trick, applied to mix)
+; ────────────────────────────────────────────────────────────────────────────
+; mix.cm specializes a FULL subject grammar (INT VAR BINOP IF LET DO PRINT SET
+; WHILE). When you self-apply it — mix_offline(mix.cm, {prog=S, sstat=S, sv=DYN})
+; — the subject's static-input VALUE (sv[id]) is DYNAMIC to the outer mix. That
+; dynamic value flows into the value stack `vval` (the cell that, for a STATIC
+; subject variable, holds its static integer). So `vval` is binding-time DYNAMIC.
+;
+; The kill: mix.cm's IF handler writes the control stack from a vval-derived value
+;     (aset cnode sp (if cv (aref prog (+ off 2)) (aref prog (+ off 3))))   ; cv from vval
+; Because the BTA is monovariant over the single array `vval`, and that array is
+; DYNAMIC, the `(if cv ...)` node is DYNAMIC, so this `(aset cnode ...)` writes a
+; DYNAMIC value into `cnode`. Congruence then forces var_bt(cnode)=D, hence every
+; `(aref cnode fp)` is D, hence `off`/`tag`/`state` are D, hence the WHOLE dispatch
+; `while` is D — and the entire 1391-node specializer RESIDUALIZES instead of
+; reducing to a compiler (the universal-encoding blowup).
+;
+; THE FIX — exactly the sint -> sint_sl move, applied to mix:
+;   Drop DATA-DEPENDENT-CONTROL subject constructs (IF over a possibly-dynamic
+;   cond, and dynamic WHILE). In the resulting straight-line subset, the control
+;   stack (cnode/cst/sp) is NEVER written with a value that depends on `vval`/`vis`
+;   contents — it is written ONLY from static `prog` offsets and constants. So the
+;   binding-time of cnode/cst/sp is a STATIC PROGRAM-POINT PROPERTY, independent of
+;   the subject's (now-dynamic) input value. `vval` carries the dynamic value, but
+;   it never reaches the dispatch. The congruent BTA keeps cnode/cst/sp/sp STATIC,
+;   the offline mix UNROLLS the AST-walk, and mix_sl REDUCES to a compiler.
+;
+; This is the same static-structure / dynamic-values split sint_sl.cm uses for its
+; control stack; here it is applied to mix's control stack so MIX self-applies.
+;
+; ────────────────────────────────────────────────────────────────────────────
+; SUPPORTED SUBSET (documented)
+;   Subject node kinds: INT, VAR, BINOP, LET, DO, PRINT, and STATIC-control SET.
+;   NOT supported (out of scope, mirror sint_sl): subject IF, subject WHILE,
+;   dynamic SET. The C reference mix.c + the full mix.cm cover those; mix_sl.cm is
+;   the self-application core. (`vis` static/dynamic is a value's binding-time as
+;   determined by the subject STRUCTURE, which is statically known — so the split
+;   is sound: a subject var bound static stays in vval, a dynamic one as an offset.)
+;
+; The on-line specialization RULES are byte-identical to mix.cm for these tags:
+;   all-static subexpr -> FOLD ; any-dynamic -> RESIDUALIZE ;
+;   static SET folds ; PRINT always residualizes (sequenced as a top-level stmt).
+;
+; SVal = parallel value stacks vis[k] (1=static), vval[k] (static int, OR residual
+; node OFFSET into `out`). Residual nodes use prog's encoding.
+; Output protocol: print op ; print rootIsStatic ; print rootValOrOff ; print out[0..op-1]
+
+(def main (a0 a1 a2 a3)
+  (do
+    @PROG@
+    @SENV@                 ; builds (anew sstat NIDS 0)(anew sv NIDS 0)
+    (anew out OUTSZ 0)
+    (let (op 0)
+    (do
+    (anew eis    NIDS 0)   ; 1 if name-id currently static
+    (anew evl    NIDS 0)   ; static value of id (may be a DYNAMIC value when self-applied)
+    (anew eoff   NIDS 0)   ; residual node offset standing for a dynamic id
+    (anew seq    STK 0)
+    (anew cst   STK 0)
+    (anew cnode STK 0)
+    (anew cv0   STK 0)
+    (anew cv1   STK 0)
+    (anew cv3   STK 0)
+    (anew vis   STK 0)
+    (anew vval  STK 0)
+    (anew sid   STK 0)     ; let-scope save: id
+    (anew se0   STK 0)     ; old eis
+    (anew se1   STK 0)     ; old evl
+    (anew se2   STK 0)     ; old eoff
+    (let (ns 0)
+    (let (sp 0)
+    (let (vp 0)
+    (let (svp 0)
+    (do
+      ; ---- bind main's params ----
+      (let (eb (+ 2 (* (aref prog 1) FW)))
+       (let (np (aref prog (+ eb 0)))
+        (let (pi 0)
+         (do (while (< pi np)
+           (let (pid (aref prog (+ (+ eb 2) pi)))
+            (do
+              (if (aref sstat pid)
+                (do (aset eis pid 1) (aset evl pid (aref sv pid)))
+                (do (aset eis pid 0)
+                    (aset out op 1) (aset out (+ op 1) pid)     ; (VAR pid)
+                    (aset eoff pid op) (set op (+ op 2))))
+              (set pi (+ pi 1)))))))))
+      ; ---- specialize main's body ----
+      (let (mb (aref prog (+ (+ 2 (* (aref prog 1) FW)) 1)))
+       (do (aset cnode sp mb) (aset cst sp 0) (set sp (+ sp 1))))
+      (while (> sp 0)
+       (let (fp (- sp 1))
+        (let (off (aref cnode fp))
+         (let (state (aref cst fp))
+          (let (tag (aref prog off))
+           (do
+            ; ===== INT =====
+            (if (== tag 0)
+              (do (aset vis vp 1) (aset vval vp (aref prog (+ off 1)))
+                  (set vp (+ vp 1)) (set sp (- sp 1))) 0)
+            ; ===== VAR =====
+            (if (== tag 1)
+              (let (id (aref prog (+ off 1)))
+               (do (if (aref eis id)
+                     (do (aset vis vp 1) (aset vval vp (aref evl id)))
+                     (do (aset vis vp 0) (aset vval vp (aref eoff id))))  ; share offset
+                   (set vp (+ vp 1)) (set sp (- sp 1)))) 0)
+            ; ===== BINOP =====
+            (if (== tag 2)
+              (if (== state 0)
+                (do (aset cst fp 1)
+                    (aset cnode sp (aref prog (+ off 2))) (aset cst sp 0) (set sp (+ sp 1)))
+                (if (== state 1)
+                  (do (aset cv0 fp (aref vis (- vp 1))) (aset cv1 fp (aref vval (- vp 1)))
+                      (set vp (- vp 1)) (aset cst fp 2)
+                      (aset cnode sp (aref prog (+ off 3))) (aset cst sp 0) (set sp (+ sp 1)))
+                  (let (opc (aref prog (+ off 1)))
+                   (if (& (aref cv0 fp) (aref vis (- vp 1)))
+                     (do (aset vval (- vp 1)
+                            (call binop opc (aref cv1 fp) (aref vval (- vp 1))))
+                         (aset vis (- vp 1) 1) (set sp (- sp 1)))
+                     (let (aoff (if (aref cv0 fp)
+                                    (do (aset out op 0) (aset out (+ op 1) (aref cv1 fp))
+                                        (let (r op) (do (set op (+ op 2)) r)))
+                                    (aref cv1 fp)))
+                      (let (boff (if (aref vis (- vp 1))
+                                     (do (aset out op 0) (aset out (+ op 1) (aref vval (- vp 1)))
+                                         (let (r op) (do (set op (+ op 2)) r)))
+                                     (aref vval (- vp 1))))
+                       (do (aset out op 2) (aset out (+ op 1) opc)
+                           (aset out (+ op 2) aoff) (aset out (+ op 3) boff)
+                           (aset vis (- vp 1) 0) (aset vval (- vp 1) op)
+                           (set op (+ op 4)) (set sp (- sp 1)))))))) ) 0)
+            ; ===== LET =====
+            (if (== tag 4)
+              (if (== state 0)
+                (do (aset cst fp 1)
+                    (aset cnode sp (aref prog (+ off 2))) (aset cst sp 0) (set sp (+ sp 1)))
+                (if (== state 1)
+                  (let (id (aref prog (+ off 1)))
+                   (do
+                     (aset sid svp id) (aset se0 svp (aref eis id))
+                     (aset se1 svp (aref evl id)) (aset se2 svp (aref eoff id)) (set svp (+ svp 1))
+                     (if (aref vis (- vp 1))
+                       (do (aset eis id 1) (aset evl id (aref vval (- vp 1))))
+                       (do (aset eis id 0) (aset eoff id (aref vval (- vp 1)))))
+                     (aset cv0 fp id) (set vp (- vp 1)) (aset cst fp 2)
+                     (aset cnode sp (aref prog (+ off 3))) (aset cst sp 0) (set sp (+ sp 1))))
+                  (let (id (aref cv0 fp))
+                   (do (set svp (- svp 1))
+                       (aset eis id (aref se0 svp)) (aset evl id (aref se1 svp))
+                       (aset eoff id (aref se2 svp))
+                       (set sp (- sp 1)))))) 0)
+            ; ===== DO =====
+            (if (== tag 5)
+              (let (nk (aref prog (+ off 1)))
+               (if (== state 0)
+                 (if (== nk 0)
+                   (do (aset vis vp 1) (aset vval vp 0) (set vp (+ vp 1)) (set sp (- sp 1)))
+                   (do (aset cv3 fp 0) (aset cst fp 1)
+                       (aset cnode sp (aref prog (+ off 2))) (aset cst sp 0) (set sp (+ sp 1))))
+                 (let (idx (aref cv3 fp))
+                  (if (== (+ idx 1) nk)
+                    (set sp (- sp 1))
+                    (do (set vp (- vp 1)) (set idx (+ idx 1)) (aset cv3 fp idx)
+                        (aset cnode sp (aref prog (+ (+ off 2) idx))) (aset cst sp 0)
+                        (set sp (+ sp 1))))))) 0)
+            ; ===== PRINT (always residualize) =====
+            (if (== tag 11)
+              (if (== state 0)
+                (do (aset cst fp 1)
+                    (aset cnode sp (aref prog (+ off 1))) (aset cst sp 0) (set sp (+ sp 1)))
+                (let (voff (if (aref vis (- vp 1))
+                               (do (aset out op 0) (aset out (+ op 1) (aref vval (- vp 1)))
+                                   (let (r op) (do (set op (+ op 2)) r)))
+                               (aref vval (- vp 1))))
+                 (do (aset out op 11) (aset out (+ op 1) voff)
+                     (aset seq ns op) (set ns (+ ns 1))
+                     (aset vis (- vp 1) 0) (aset vval (- vp 1) op)
+                     (set op (+ op 2)) (set sp (- sp 1))))) 0)
+            ; ===== SET (static-only) =====
+            (if (== tag 7)
+              (if (== state 0)
+                (do (aset cst fp 1)
+                    (aset cnode sp (aref prog (+ off 2))) (aset cst sp 0) (set sp (+ sp 1)))
+                (let (id (aref prog (+ off 1)))
+                 (if (aref vis (- vp 1))
+                   (do (aset eis id 1) (aset evl id (aref vval (- vp 1))) (set sp (- sp 1)))
+                   (call halt_oos 0)))) 0)   ; dynamic set: out of scope
+            ; NOTE: subject IF (tag 3) and subject WHILE (tag 6) are DELIBERATELY
+            ; ABSENT — they are the constructs whose handlers write a vval-derived
+            ; value into the control stack, which is exactly what blocks self-app.
+            ; Straight-line subjects never reach them.
+            0)))))) ; end while body
+      ; ---- assemble root ----
+      (let (rootstatic (aref vis 0))
+       (let (rootval (aref vval 0))
+        (do
+          (if (> ns 0)
+            (let (rvoff (if rootstatic
+                            (do (aset out op 0) (aset out (+ op 1) rootval)
+                                (let (r op) (do (set op (+ op 2)) r)))
+                            rootval))
+             (do
+               (aset out op 5) (aset out (+ op 1) (+ ns 1))   ; (DO nkids ...)
+               (let (k 0) (do (while (< k ns)
+                  (do (aset out (+ (+ op 2) k) (aref seq k)) (set k (+ k 1)))) 0))
+               (aset out (+ (+ op 2) ns) rvoff)
+               (set rootstatic 0) (set rootval op)
+               (set op (+ op (+ 3 ns)))))
+            0)
+          ; ---- stream ----
+          (print op) (print rootstatic) (print rootval)
+          (let (oi 0) (do (while (< oi op) (do (print (aref out oi)) (set oi (+ oi 1)))) 0))
+          0)))
+    )))))))))
+
+(def binop (op a b)
+  (if (== op 0) (+ a b) (if (== op 1) (- a b) (if (== op 2) (* a b)
+  (if (== op 3) (/ a b) (if (== op 4) (% a b) (if (== op 5) (< a b)
+  (if (== op 6) (<= a b) (if (== op 7) (> a b) (if (== op 8) (>= a b)
+  (if (== op 9) (== a b) (if (== op 10) (!= a b) (if (== op 11) (& a b)
+  (| a b))))))))))))))
+
+(def halt_oos (x) (call halt_oos x))

@@ -23,4 +23,6 @@ echo "building cmpe_proj_offline (1st projection through offline pipeline)..."
 $CC $FLAGS $CORE $OFF cmpe_proj_offline.c -o cmpe_proj_offline
 echo "building cmpe_selfapp (PE3 self-application: mix(sint,p), the trick, mix(mix,*))..."
 $CC $FLAGS $CORE $SELF $OFF cmpe_selfapp.c -o cmpe_selfapp
-echo "OK. run: ./cmpe_harness   ./cmpe_proj   ./cmpe_selfcheck   ./cmpe_bta_gate   ./cmpe_proj_offline   ./cmpe_selfapp"
+echo "building cmpe_cogen (FUTAMURA SUMMIT: mix_sl.cm self-applies -> 2nd-projection compiler)..."
+$CC $FLAGS $CORE $SELF $OFF cmpe_cogen.c -o cmpe_cogen
+echo "OK. run: ./cmpe_harness   ./cmpe_proj   ./cmpe_selfcheck   ./cmpe_bta_gate   ./cmpe_proj_offline   ./cmpe_selfapp   ./cmpe_cogen"
