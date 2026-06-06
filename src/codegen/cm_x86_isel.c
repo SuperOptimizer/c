@@ -114,6 +114,26 @@ static cm_vreg vreg_of(isel_ctx *c, const cm_value *v) {
     return c->val2vreg[id];
 }
 
+// Try to evaluate an ALLOCA element-count operand to a compile-time constant.
+// The count is a CM_VAL_CONST_INT directly, OR (common at -O0, before SCCP runs)
+// a width-cast of a constant: `alloca(64)` lowers the i32 literal `64` through a
+// `sext i32 64 to i64`. Fold through SEXT/ZEXT/TRUNC of a constant so a constant
+// alloca stays a static frame slot instead of being misclassified as dynamic.
+// Returns true and writes *out on success; false for a genuinely runtime count.
+static bool alloca_count_const(const cm_value *v, uint64_t *out) {
+    for (int hops = 0; v && hops < 8; hops++) {
+        if (v->kind == CM_VAL_CONST_INT) { *out = cm_apint_to_u64(v->u.cint); return true; }
+        if (v->kind != CM_VAL_INST || !v->u.inst) return false;
+        const cm_inst *in = v->u.inst;
+        if ((in->op == CM_OP_SEXT || in->op == CM_OP_ZEXT || in->op == CM_OP_TRUNC)
+            && in->num_operands == 1)
+            v = in->operands[0];
+        else
+            return false;
+    }
+    return false;
+}
+
 // Resolve the frame slot of a CM_OP_ALLOCA pointer value. The pre-scan keys
 // val2slot by the alloca instruction's RESULT value id; a use of that alloca may
 // arrive through a distinct cm_value object with a different dense id (e.g. an
@@ -1462,9 +1482,39 @@ static void isel_inst(isel_ctx *c, cm_mir_block *b, const cm_inst *in) {
                 // Aggregates need their full padded size; ty_size caps at 8.
                 uint64_t osz; uint32_t oal;
                 cm_target_type_size_align(t, elt, &osz, &oal);
-                if (osz < 8) osz = 8;
                 uint32_t al = in->x.alloca_.align ? in->x.alloca_.align
                                                   : (oal ? oal : 8);
+                // Honor alloca_.count: the slot holds `count` elements, not one.
+                // A CONSTANT count (e.g. alloca(64) -> i8 x 64) becomes a larger
+                // static frame slot of `padded_elt_size * count` bytes. A DYNAMIC
+                // (runtime) count would need a true variable stack allocation
+                // (sub rsp at runtime + realignment); that is not yet implemented,
+                // so hard-error rather than silently under-allocate (a stack smash).
+                const cm_value *cnt = in->x.alloca_.count;
+                if (cnt) {
+                    uint64_t k;
+                    if (!alloca_count_const(cnt, &k)) {
+                        isel_errf(&c, "dynamic alloca/VLA (runtime element count)");
+                        c.val2slot[in->result->id] =
+                            (int32_t)cm_mir_new_slot(mf, 8, al);
+                        continue;
+                    }
+                    if (k == 0) k = 1;            // never reserve a zero-size slot
+                    // Per-element stride padded up to the element alignment so
+                    // element[i] lands at the correct boundary.
+                    uint64_t am = al ? (uint64_t)al - 1u : 0u;
+                    uint64_t pad = (osz + am) & ~am;
+                    if (pad == 0) pad = osz ? osz : 1;
+                    // Overflow-guarded total; cap at a sane static frame size.
+                    if (k > (0x7fffffffull / pad)) {
+                        isel_errf(&c, "alloca too large for static frame");
+                        c.val2slot[in->result->id] =
+                            (int32_t)cm_mir_new_slot(mf, 8, al);
+                        continue;
+                    }
+                    osz = pad * k;
+                }
+                if (osz < 8) osz = 8;
                 c.val2slot[in->result->id] = (int32_t)cm_mir_new_slot(mf, (uint32_t)osz, al);
             }
         }

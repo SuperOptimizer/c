@@ -53,6 +53,7 @@ typedef struct {
     cm_mir_block **blk_map; // [nblocks] CMIR block -> MIR block, by CMIR block id
     uint32_t       max_bid; // highest CMIR block id (blk_map is sized max_bid+1)
     bool      failed;
+    bool      hard_unsupported;  // a form we MUST NOT emit wrong code for (dyn alloca)
 
     // AAPCS incoming-aggregate-param register assignment, computed once.
     // For each function parameter index: the first integer arg reg it occupies
@@ -204,6 +205,23 @@ static void load_value(a64_ctx *c, cm_mir_block *b, uint32_t dst, const cm_value
             emit_mov_imm(c, b, dst, 0);
             return;
     }
+}
+
+// Try to evaluate an ALLOCA element-count operand to a compile-time constant.
+// Folds through SEXT/ZEXT/TRUNC of a constant (alloca(64) lowers via `sext i32
+// 64 to i64` at -O0). Returns true and writes *out for a constant count.
+static bool a64_alloca_count_const(const cm_value *v, uint64_t *out) {
+    for (int hops = 0; v && hops < 8; hops++) {
+        if (v->kind == CM_VAL_CONST_INT) { *out = cm_apint_to_u64(v->u.cint); return true; }
+        if (v->kind != CM_VAL_INST || !v->u.inst) return false;
+        const cm_inst *in = v->u.inst;
+        if ((in->op == CM_OP_SEXT || in->op == CM_OP_ZEXT || in->op == CM_OP_TRUNC)
+            && in->num_operands == 1)
+            v = in->operands[0];
+        else
+            return false;
+    }
+    return false;
 }
 
 // Store preg `src` into value `v`'s slot.
@@ -518,9 +536,26 @@ static void lower_inst(a64_ctx *c, cm_mir_block *b, cm_inst *ins) {
             const cm_type *elt = ins->x.alloca_.elt;
             uint64_t osz; uint32_t oal;
             cm_target_type_size_align(t, elt, &osz, &oal);
+            uint32_t al = ins->x.alloca_.align ? ins->x.alloca_.align
+                                               : (oal ? oal : 8);
+            // Honor alloca_.count: the slot holds `count` elements. A CONSTANT
+            // count widens the static frame slot to padded_elt_size*count. A
+            // DYNAMIC (runtime) count needs a true variable stack allocation,
+            // not yet implemented here: fail the function rather than silently
+            // under-allocate (a stack smash).
+            const cm_value *cnt = ins->x.alloca_.count;
+            if (cnt) {
+                uint64_t k;
+                if (!a64_alloca_count_const(cnt, &k)) { c->hard_unsupported = true; return; }
+                if (k == 0) k = 1;
+                uint64_t am = al ? (uint64_t)al - 1u : 0u;
+                uint64_t pad = (osz + am) & ~am;
+                if (pad == 0) pad = osz ? osz : 1;
+                if (k > (0x7fffffffull / pad)) { c->hard_unsupported = true; return; }
+                osz = pad * k;
+            }
             if (osz < 8) osz = 8;            // min frame slot
-            uint32_t obj = cm_mir_new_slot(c->mf, (uint32_t)osz,
-                ins->x.alloca_.align ? ins->x.alloca_.align : (oal ? oal : 8));
+            uint32_t obj = cm_mir_new_slot(c->mf, (uint32_t)osz, al);
             if (ins->result && ins->result->id < c->nvals)
                 c->val_objslot[ins->result->id] = (int32_t)obj;  // -g
             // result = address of frame slot. A64_ADD with a FRAME operand is the
@@ -950,7 +985,7 @@ static void lower_inst(a64_ctx *c, cm_mir_block *b, cm_inst *ins) {
 
     a64_ctx c = {
         .arena = a, .t = t, .fn = fn, .mf = mf, .diag = diag,
-        .nvals = fn->next_value_id, .failed = false,
+        .nvals = fn->next_value_id, .failed = false, .hard_unsupported = false,
     };
     c.val_slot = CM_ARENA_NEW_N(a, int32_t, c.nvals ? c.nvals : 1);
     c.val_objslot = CM_ARENA_NEW_N(a, int32_t, c.nvals ? c.nvals : 1);
@@ -1157,6 +1192,8 @@ static void lower_inst(a64_ctx *c, cm_mir_block *b, cm_inst *ins) {
                 .slot = c.val_objslot[vid], .is_param = dl->is_param };
         }
     }
+
+    if (c.hard_unsupported) return nullptr;  // e.g. dynamic alloca: no silent miscompile
 
     cm_arm64_run_pei(mf);
     return mf;
