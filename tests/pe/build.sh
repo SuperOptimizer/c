@@ -44,4 +44,31 @@ echo "building cmpe_probe (diagnostic: the monovariant array-BTA wall + the fix)
 $CC $FLAGS $CORE $SELF $OFF cmpe_probe.c -o cmpe_probe
 echo "building cmpe_bta_poly_gate (POLYVARIANT BTA route 2: param-pattern polyvariance + M-3P)..."
 $CC $FLAGS $CORE $SELF $OFF $POLY cmpe_bta_poly_gate.c -o cmpe_bta_poly_gate
-echo "OK. run: ./cmpe_harness   ./cmpe_proj   ./cmpe_selfcheck   ./cmpe_bta_gate   ./cmpe_proj_offline   ./cmpe_selfapp   ./cmpe_cogen   ./cmpe_cogen_ts   ./cmpe_cogen_dc   ./cmpe_cogen_w   ./cmpe_cogen_c   ./cmpe_cogen_m   ./cmpe_cogen_m2   ./cmpe_cogen_a   ./cmpe_bta_poly_gate"
+
+# ---------------------------------------------------------------------------
+# PATH C — THE TRUFFLE MOVE: lower a PE residual to CMIR (cm's own SSA IR) and
+# run it through cm's REAL backend (-O0 .. -Omax), emitting native machine code
+# instead of interpreting the residual.  This gate (cmpe_cmir_gate) CALLS the
+# public cm IR/codegen API, so it must LINK against the compiled cm objects in
+# the toolchain's out dir (built by `clang build.c && ./build`).  It is ADDITIVE
+# (only references those objects; never rebuilds/edits src/).  Skipped with a
+# notice if the objects are not present, so this build.sh stays self-contained
+# for every other gate.
+CM_OUT="${CM_OUT:-../../out}"
+if [ -d "$CM_OUT" ] && ls "$CM_OUT"/cm_objemit.o >/dev/null 2>&1; then
+  echo "building cmpe_cmir_gate (PATH C: residual -> CMIR -> cm backend -> native ELF)..."
+  CM_OBJS="$(ls "$CM_OUT"/*.o | grep -v '_main\.o$')"
+  CM_INC="-I$CM_OUT/../src/support -I$CM_OUT/../src/diag -I$CM_OUT/../src/ir \
+          -I$CM_OUT/../src/opt -I$CM_OUT/../src/codegen -I$CM_OUT/../src/object"
+  # -Wconversion is dropped for this TU: the cm public headers' fixed-width API
+  # legitimately mixes widths at call boundaries; the rest of the flags hold.
+  $CC -std=c23 -pedantic-errors -Wall -Wextra -Wshadow -O2 -g $CM_INC \
+      cmpe_cmir_gate.c cmpe_cmir.c $CORE $CM_OBJS -o cmpe_cmir_gate
+  PATHC="   ./cmpe_cmir_gate"
+else
+  echo "skipping cmpe_cmir_gate (Path C): cm objects not found in $CM_OUT"
+  echo "  (build the toolchain first: clang -std=c23 build.c -o build && ./build)"
+  PATHC=""
+fi
+
+echo "OK. run: ./cmpe_harness   ./cmpe_proj   ./cmpe_selfcheck   ./cmpe_bta_gate   ./cmpe_proj_offline   ./cmpe_selfapp   ./cmpe_cogen   ./cmpe_cogen_ts   ./cmpe_cogen_dc   ./cmpe_cogen_w   ./cmpe_cogen_c   ./cmpe_cogen_m   ./cmpe_cogen_m2   ./cmpe_cogen_a   ./cmpe_bta_poly_gate$PATHC"
