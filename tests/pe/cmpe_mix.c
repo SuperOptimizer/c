@@ -314,6 +314,28 @@ static SVal spec_st(ST *st, SEnv *env, Expr *e, int depth) {
         if (env->cells[i].is_array) mx_die("mix: array used as scalar");
         return env->cells[i].sv;
     }
+    /* ---- POINTERS (rung 1): the loc-id of x is a STATIC name; *p folds to
+     * the pointee's SVal (static -> constant; dynamic -> a (var x) read). The
+     * loc-id is carried as a static int == the absolute SEnv index of x's cell
+     * (a stable static handle, exactly like an array id), so (deref (addr x))
+     * resolves to x's binding. Singleton points-to: addr names one local. */
+    case E_ADDR: {
+        int i = senv_find(env, e->name);
+        if (i < 0) mx_die("mix: addr of unbound variable");
+        if (env->cells[i].is_array) mx_die("mix: addr of array name");
+        return stat((int64_t)i);                  /* static loc-id */
+    }
+    case E_DEREF: {
+        SVal p = spec_st(st, env, e->a, depth);
+        if (p.is_static) {
+            int i = (int)p.sval;
+            if (i < 0 || i >= env->n) return stat(0);     /* OOB -> 0 */
+            if (env->cells[i].is_array) mx_die("mix: deref of array cell");
+            return env->cells[i].sv;                       /* fold OR (var x) */
+        }
+        { Expr *d = mk(E_DEREF); d->a = to_exp(p);   /* dynamic ptr: residualize */
+          return dyn(d); }
+    }
     case E_BINOP: {
         SVal a = spec_st(st, env, e->a, depth);
         SVal b = spec_st(st, env, e->b, depth);

@@ -220,6 +220,17 @@ static BT bt_expr(BTA *b, int fi, Expr *e){
         (void)v;
         return raise_node(b,e,BT_D);                /* observable: always residual */
     }
+    /* ---- POINTERS (rung 1) ---- (addr x): the loc-id is a STATIC compile-time
+     * name -> S. (deref p): conservatively join the pointer BT with D (the
+     * pointee may be dynamic; this monovariant name-only BTA does not track the
+     * points-to target). NOTE: mix_p.cm itself uses NO addr/deref (the subject's
+     * pointers live in the encoded `prog`), so these arms are never exercised on
+     * the self-application path — kept sound + total for completeness. */
+    case E_ADDR: return raise_node(b,e,BT_S);
+    case E_DEREF: {
+        BT p=bt_expr(b,fi,e->a);
+        return raise_node(b,e, join(p, BT_D));
+    }
     case E_CALL: {
         int ci=func_index(b->p,e->name);
         if(ci<0) bta_die("call of unknown function");
@@ -406,6 +417,8 @@ static void ann_expr(const BTA *b, Ab *s, Expr *e){
     case E_AREF: ab_puts(s,"(aref "); ab_puts(s,e->name); ab_putc(s,' '); ann_expr(b,s,e->a); ab_putc(s,')'); break;
     case E_ASET: ab_puts(s,"(aset "); ab_puts(s,e->name); ab_putc(s,' '); ann_expr(b,s,e->a); ab_putc(s,' '); ann_expr(b,s,e->b); ab_putc(s,')'); break;
     case E_PRINT: ab_puts(s,"(print "); ann_expr(b,s,e->a); ab_putc(s,')'); break;
+    case E_ADDR: ab_puts(s,"(addr "); ab_puts(s,e->name); ab_putc(s,')'); break;
+    case E_DEREF: ab_puts(s,"(deref "); ann_expr(b,s,e->a); ab_putc(s,')'); break;
     case E_CALL: ab_puts(s,"(call "); ab_puts(s,e->name); for(int i=0;i<e->nkids;i++){ ab_putc(s,' '); ann_expr(b,s,e->kids[i]); } ab_putc(s,')'); break;
     }
 }

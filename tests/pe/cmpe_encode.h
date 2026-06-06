@@ -19,7 +19,8 @@
 /* Tags — must match T_* in sint.cm / mix.cm and ENCODING.md. */
 enum {
     T_INT=0, T_VAR=1, T_BINOP=2, T_IF=3, T_LET=4, T_DO=5, T_WHILE=6,
-    T_SET=7, T_ANEW=8, T_AREF=9, T_ASET=10, T_PRINT=11, T_CALL=12
+    T_SET=7, T_ANEW=8, T_AREF=9, T_ASET=10, T_PRINT=11, T_CALL=12,
+    T_ADDR=13, T_DEREF=14    /* pointers (rung 1): &local-scalar / *p read */
 };
 
 typedef struct {

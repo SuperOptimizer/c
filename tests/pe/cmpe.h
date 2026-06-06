@@ -31,7 +31,9 @@ typedef enum {
     E_AREF,       /* name, a=idx                          */
     E_ASET,       /* name, a=idx, b=value                 */
     E_PRINT,      /* a=value                              */
-    E_CALL        /* name=fn, kids[0..nkids) args         */
+    E_CALL,       /* name=fn, kids[0..nkids) args         */
+    E_ADDR,       /* name=x : (addr x) -> &x (loc-id)     */
+    E_DEREF       /* a=ptr  : (deref p) -> *p             */
 } ExprKind;
 
 typedef enum {

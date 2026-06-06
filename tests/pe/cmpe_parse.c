@@ -199,6 +199,18 @@ static Expr *parse_list(Lex *l) {
         expect_close(l);
         return e;
     }
+    if (strcmp(head, "addr") == 0) {       /* (addr x) == &x : loc-id of x's cell */
+        Expr *e = new_expr(E_ADDR);
+        e->name = parse_name(l);
+        expect_close(l);
+        return e;
+    }
+    if (strcmp(head, "deref") == 0) {      /* (deref p) == *p : read scalar at p   */
+        Expr *e = new_expr(E_DEREF);
+        e->a = parse_expr(l);
+        expect_close(l);
+        return e;
+    }
     if (strcmp(head, "call") == 0) {
         Expr *e = new_expr(E_CALL);
         e->name = parse_name(l);
@@ -356,6 +368,12 @@ static void print_expr(Sb *s, Expr *e) {
         break;
     case E_PRINT:
         sb_puts(s, "(print "); print_expr(s, e->a); sb_putc(s, ')');
+        break;
+    case E_ADDR:
+        sb_puts(s, "(addr "); sb_puts(s, e->name); sb_putc(s, ')');
+        break;
+    case E_DEREF:
+        sb_puts(s, "(deref "); print_expr(s, e->a); sb_putc(s, ')');
         break;
     case E_CALL:
         sb_puts(s, "(call "); sb_puts(s, e->name);

@@ -145,6 +145,24 @@ static SVal spec_off(ST *st, Env *env, Expr *e, int depth){
         return env->c[i].sv;          /* static int OR residual var ref       */
     }
 
+    /* ---- POINTERS (rung 1): loc-id = static absolute env index; *p folds to
+     * the pointee SVal (static -> const, dynamic -> (var x)). Never exercised on
+     * the self-application path (mix_p.cm uses no addr/deref), kept for totality. */
+    case E_ADDR: {
+        int i=env_find(env,e->name);
+        if(i<0) of_die("offline: addr of unbound var");
+        if(env->c[i].is_array) of_die("offline: addr of array");
+        return stat((int64_t)i);
+    }
+    case E_DEREF: {
+        SVal p=spec_off(st,env,e->a,depth);
+        if(p.is_static){ int i=(int)p.sval;
+            if(i<0||i>=env->n) return stat(0);
+            if(env->c[i].is_array) of_die("offline: deref of array");
+            return env->c[i].sv; }
+        { Expr *d=mk(E_DEREF); d->a=to_exp(p); return dyn(d); }
+    }
+
     case E_BINOP: {
         SVal a=spec_off(st,env,e->a,depth), b=spec_off(st,env,e->b,depth);
         if(bt==BT_S){

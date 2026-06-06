@@ -229,6 +229,25 @@ static int64_t eval(Ctx *cx, Env *env, Expr *e) {
         trace_push(cx->trace, v);
         return v;
     }
+    /* ---- POINTERS (rung 1: &local-scalar + single-level *p read) -------- */
+    /* A pointer VALUE is a loc-id: the absolute index of the pointee's cell in
+     * the env stack. (addr x) yields that index (a stable name for x's cell);
+     * (deref p) reads the scalar living at that cell. Singleton points-to: a
+     * pointer names exactly one known local. Totality: an out-of-range loc-id
+     * dereferences to 0 (mirrors the array OOB-read->0 rule). */
+    case E_ADDR: {
+        int i = env_find(env, e->name);
+        if (i < 0) rt_die("addr of unbound variable");
+        if (env->cells[i].is_array) rt_die("addr of array name");
+        return (int64_t)i;                 /* loc-id == absolute env index */
+    }
+    case E_DEREF: {
+        int64_t p = eval(cx, env, e->a);
+        if (cx->timed_out) return 0;
+        if (p < 0 || p >= env->n) return 0;            /* OOB deref -> 0 */
+        if (env->cells[(int)p].is_array) rt_die("deref of array cell");
+        return env->cells[(int)p].scalar;
+    }
     case E_CALL: {
         Func *f = find_func(cx->prog, e->name);
         if (!f) rt_die("call of unknown function");
