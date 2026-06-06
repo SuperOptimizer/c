@@ -202,9 +202,12 @@ static const cm_value *arr_elt_ptr(LC *lc, const cm_value *base,
     return cm_build_gep(lc->b, lc->i64, base, idxs, 1, 0);
 }
 
-/* malloc(nbytes) -> i64* (the cm backend does not support multi-element/dynamic
- * allocas — the isel pre-scan reserves only one element per alloca — so array
- * and scratch-buffer storage goes through cmlibc malloc instead). */
+/* malloc(nbytes) -> i64* for array/scratch-buffer storage. (Constant-count
+ * allocas are now correct in the backend — fixed in 2f5e388 — but residual
+ * array lengths here are RUNTIME cm_values (a select-clamped len), not
+ * isel-foldable constants, and dynamic-count alloca is deliberately a hard
+ * error; so malloc remains the correct general choice for runtime-length
+ * buffers. A deliberate design choice, not the old under-allocation workaround. */
 static const cm_value *call_malloc(LC *lc, const cm_value *nbytes) {
     const cm_value *a[1] = { nbytes };
     lc->ninsts++;
