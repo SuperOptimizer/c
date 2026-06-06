@@ -1,8 +1,30 @@
 # Pointers in the self-applicable PE — the concrete plan (the wall)
 
-Status: DESIGN. The pointer rung of the CMsub→C staircase. Grounded by deep-research
+Status: CLIMBING. The pointer rung of the CMsub→C staircase. Grounded by deep-research
 pass wqaiwz642 (Andersen/C-Mix JGS Ch.11, Tempo/Hornof-Consel-Noyé, Glück-Jørgensen
-multi-cogen, logen). This is the UNCLIMBED rung: see the honest verdict below.
+multi-cogen, logen). See the honest verdict below — this was the UNCLIMBED rung; rungs
+1–2 are now landed (genuinely-unpublished result), the harder rungs remain.
+
+## PROGRESS (what has actually landed)
+
+- ✅ **Rung 1 (ee917ee): `&local` + single-level `*p` read.** Literal `mix(mix,mix)`
+  WITH pointers. Pointer value = static loc-id (pointee name-id) in its own STATIC lane
+  (vptr/vlid value-stack, eptr/elid env); pointee contents flow dynamic. `(addr x)`
+  static; `(deref p)` static-p folds (pointee static) or residualizes (pointee dynamic).
+  M-A 11/11, M-3 11/11 mirage-verified, all pointer lanes STATIC, cnode not poisoned.
+- ✅ **Rung 2 (c56539c): `*p = e` store** (strong update, singleton points-to). The
+  write path. `(setp p e)`: static value strong-updates spec-time contents (fold);
+  dynamic value residualizes `(set <pointee> v)` + marks the cell dynamic. ALIASING TO
+  THE VARIABLE is automatic+sound (loc-id == the variable's own env cell, so a dynamic
+  store thru `&x` propagates dynamic to `x`). M-A 20/20, M-3 20/20 mirage-verified.
+  Bug found+fixed en route: saving vlid into shared vval-scratch poisoned cnode → use a
+  dedicated STATIC save lane (spvp/spvl). HONEST: dynamic store to a let-LOCAL was out
+  of subset (the mix didn't residualize a dynamic `(let)` decl) — being closed now by
+  the let-local-dynamic generalization (mix_ll).
+- ⏳ **Next rungs (in difficulty order):** multi-target pointer / weak update (first real
+  aliasing ambiguity — O1-driven per-cell BTA) → structs / `p->f` (named-offset arrays)
+  → malloc/heap/recursive data (THE C-Mix wall: unbounded static shape, summary nodes) →
+  `**p` / function pointers → pointer arithmetic / casts / unions / `void*`.
 
 ## The honest verdict (primary-source-backed)
 
