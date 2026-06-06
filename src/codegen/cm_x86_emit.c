@@ -566,6 +566,7 @@ void cm_x86_emit_func(const cm_mir_func *cf, cm_bytes *out) {
         if (!mf) return CM_ERR_INTERNAL;
         CM_TRY(cm_regalloc_run(mf, diag));
         (void)cm_peephole_run(mf);   // late peephole: drop post-regalloc no-ops
+        (void)cm_sched_run(mf);      // local list scheduler (DEFAULT OFF: CM_SCHED)
         cm_x86_emit_func(mf, out);
         cm_text_putc(out, '\n');
     }

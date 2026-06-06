@@ -228,6 +228,16 @@ void cm_mir_add_succ(cm_mir_func *f, cm_mir_block *b, uint32_t succ_index);
 // Returns the number of instructions removed. Safe on both x86-64 and arm64.
 uint32_t cm_peephole_run(cm_mir_func *f);
 
+// --- target-level local instruction scheduler (src/codegen/cm_sched.c) ------
+// Post-isel, POST-REGALLOC within-basic-block list scheduler (x86-64). DEFAULT
+// OFF: only reorders when the environment variable CM_SCHED is set to a non-zero
+// value; otherwise a no-op (codegen byte-identical => self-host holds). Reorders
+// independent machine instructions to hide latency, gated by a conservative
+// dependency DAG (true/anti/output register deps incl. EFLAGS, memory deps, and
+// hard barriers for calls/asm/frame traffic/spills). Returns the number of blocks
+// whose order changed (for measurement); callers may ignore it.
+uint32_t cm_sched_run(cm_mir_func *f);
+
 // --- operand builders (value semantics) ------------------------------------
 [[nodiscard]] static inline cm_mop cm_mop_vreg(cm_vreg v, bool def, bool use, uint8_t size) {
     return (cm_mop){ .kind = CM_MOP_VREG, .is_def = def, .is_use = use, .size = size, .u.vreg = v };

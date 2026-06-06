@@ -300,6 +300,9 @@ cm_status cm_emit_lower_module(cm_arena *arena, const cm_target_desc *t,
         // Late target-level peephole: drop post-regalloc no-ops (self-moves).
         // Sound on both ISAs; only fires on physreg<-same-physreg copies.
         (void)cm_peephole_run(mf);
+        // Local list scheduler (x86-64). DEFAULT OFF (CM_SCHED env); a no-op
+        // unless explicitly enabled, so it cannot perturb the default codegen.
+        (void)cm_sched_run(mf);
 
         cm_mc_encode_env env = { .ctx = &ctx, .resolve_block = resolve_block,
                                  .resolve_sym = resolve_sym, .sec_base = start,

@@ -314,6 +314,8 @@ static const char *const CG_ehframe_in[]       = { "src/codegen/cm_ehframe.c", n
 static const char *const CG_ehframe_out[]      = { "out/cm_ehframe.o", nullptr };
 static const char *const CG_objemit_build_in[] = { "src/codegen/cm_objemit_build.c", nullptr };
 static const char *const CG_objemit_build_out[]= { "out/cm_objemit_build.o", nullptr };
+static const char *const CG_sched_in[]         = { "src/codegen/cm_sched.c", nullptr };
+static const char *const CG_sched_out[]        = { "out/cm_sched.o", nullptr };
 
 // M6: libcm_object model + backends (seam).
 static const char *const OBJ_object_in[]  = { "src/object/cm_object.c", nullptr };
@@ -498,7 +500,7 @@ static const char *const CMCC_in[] = {
     "out/cm_arm64_isel.o", "out/cm_arm64_emit.o",
     // M6: shared MC encoders + integrated object emitter + libcm_object backends.
     "out/cm_x86_encode.o", "out/cm_arm64_encode.o",
-    "out/cm_objemit.o", "out/cm_objemit_build.o", "out/cm_dwarf.o", "out/cm_ehframe.o",
+    "out/cm_objemit.o", "out/cm_objemit_build.o", "out/cm_sched.o", "out/cm_dwarf.o", "out/cm_ehframe.o",
     "out/cm_object.o", "out/cm_reloc.o", "out/cm_elf.o", "out/cm_macho.o", "out/cm_coff.o", "out/cm_cmo.o", "out/cm_mc.o",
     // Integrated assembler: the -c object path assembles inline-asm fragments.
     "out/cm_asm_parse.o",
@@ -534,7 +536,7 @@ static const char *const CMCC_argv[] = {
     "out/cm_x86_isel.o", "out/cm_x86_emit.o",
     "out/cm_arm64_isel.o", "out/cm_arm64_emit.o",
     "out/cm_x86_encode.o", "out/cm_arm64_encode.o",
-    "out/cm_objemit.o", "out/cm_objemit_build.o", "out/cm_dwarf.o", "out/cm_ehframe.o",
+    "out/cm_objemit.o", "out/cm_objemit_build.o", "out/cm_sched.o", "out/cm_dwarf.o", "out/cm_ehframe.o",
     "out/cm_object.o", "out/cm_reloc.o", "out/cm_elf.o", "out/cm_macho.o", "out/cm_coff.o", "out/cm_cmo.o", "out/cm_mc.o",
     "out/cm_asm_parse.o",
     "out/cm_pass.o", "out/cm_analysis.o", "out/cm_pipeline.o",
@@ -584,7 +586,7 @@ static const char *const CMAS_argv[] = {
     "out/cm_arm64_isel.o", "out/cm_arm64_emit.o", \
     "out/cm_x86_encode.o", "out/cm_arm64_encode.o", \
     "out/cm_asm_parse.o", \
-    "out/cm_objemit.o", "out/cm_objemit_build.o", "out/cm_dwarf.o", "out/cm_ehframe.o", \
+    "out/cm_objemit.o", "out/cm_objemit_build.o", "out/cm_sched.o", "out/cm_dwarf.o", "out/cm_ehframe.o", \
     "out/cm_pass.o", "out/cm_analysis.o", "out/cm_pipeline.o", \
     "out/cm_opt_util.o", "out/cm_valuenum.o", "out/cm_opt_cfg.o", \
     "out/cm_mem2reg.o", "out/cm_sccp.o", "out/cm_instcombine.o", \
@@ -1042,6 +1044,7 @@ CM_COMPILE_CGOBJ_ARGV(AV_cg_objemit,      "src/codegen/cm_objemit.c",      "out/
 CM_COMPILE_CGOBJ_ARGV(AV_cg_dwarf,        "src/codegen/cm_dwarf.c",        "out/cm_dwarf.o");
 CM_COMPILE_CGOBJ_ARGV(AV_cg_ehframe,      "src/codegen/cm_ehframe.c",      "out/cm_ehframe.o");
 CM_COMPILE_CGOBJ_ARGV(AV_cg_objemit_build,"src/codegen/cm_objemit_build.c","out/cm_objemit_build.o");
+CM_COMPILE_CGOBJ_ARGV(AV_cg_sched,        "src/codegen/cm_sched.c",        "out/cm_sched.o");
 
 // The libcm_object model + backends (seam, src/object). Pure model/format code.
 #define CM_COMPILE_OBJ_ARGV(name, src, obj)                                   \
@@ -1266,6 +1269,7 @@ static const cm_step cm_graph[] = {
     { "codegen/cm_dwarf",        CG_dwarf_in,        CG_dwarf_out,        AV_cg_dwarf,        0 },
     { "codegen/cm_ehframe",      CG_ehframe_in,      CG_ehframe_out,      AV_cg_ehframe,      0 },
     { "codegen/cm_objemit_build",CG_objemit_build_in,CG_objemit_build_out,AV_cg_objemit_build,0 },
+    { "codegen/cm_sched",        CG_sched_in,        CG_sched_out,        AV_cg_sched,        0 },
     // --- M6: libcm_object model + backends (seam) ---
     { "object/cm_object",    OBJ_object_in,   OBJ_object_out,   AV_obj_object, 0 },
     { "object/cm_reloc",     OBJ_reloc_in,    OBJ_reloc_out,    AV_obj_reloc,  0 },
