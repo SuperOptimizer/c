@@ -8,6 +8,7 @@ FLAGS="-std=c23 -pedantic-errors -Wall -Wextra -Wconversion -Wshadow -O2 -g"
 CORE="cmpe_parse.c cmpe_interp.c cmpe_mix.c"
 SELF="cmpe_encode.c"
 OFF="cmpe_bta.c cmpe_mix_offline.c"
+POLY="cmpe_bta_poly.c"
 
 echo "building cmpe (driver)..."
 $CC $FLAGS $CORE cmpe_main.c    -o cmpe
@@ -37,4 +38,6 @@ echo "building cmpe_cogen_m (MEMOIZED POLYVARIANCE: mix_m.cm residual variants +
 $CC $FLAGS $CORE $SELF $OFF cmpe_cogen_m.c -o cmpe_cogen_m
 echo "building cmpe_probe (diagnostic: the monovariant array-BTA wall + the fix)..."
 $CC $FLAGS $CORE $SELF $OFF cmpe_probe.c -o cmpe_probe
-echo "OK. run: ./cmpe_harness   ./cmpe_proj   ./cmpe_selfcheck   ./cmpe_bta_gate   ./cmpe_proj_offline   ./cmpe_selfapp   ./cmpe_cogen   ./cmpe_cogen_ts   ./cmpe_cogen_dc   ./cmpe_cogen_w   ./cmpe_cogen_c   ./cmpe_cogen_m"
+echo "building cmpe_bta_poly_gate (POLYVARIANT BTA route 2: param-pattern polyvariance + M-3P)..."
+$CC $FLAGS $CORE $SELF $OFF $POLY cmpe_bta_poly_gate.c -o cmpe_bta_poly_gate
+echo "OK. run: ./cmpe_harness   ./cmpe_proj   ./cmpe_selfcheck   ./cmpe_bta_gate   ./cmpe_proj_offline   ./cmpe_selfapp   ./cmpe_cogen   ./cmpe_cogen_ts   ./cmpe_cogen_dc   ./cmpe_cogen_w   ./cmpe_cogen_c   ./cmpe_cogen_m   ./cmpe_bta_poly_gate"
