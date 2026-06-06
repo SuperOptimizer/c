@@ -263,6 +263,34 @@ static int64_t eval(Ctx *cx, Env *env, Expr *e) {
         }
         return v;
     }
+    /* ---- STRUCTS (fixed-shape, static field index) ---------------------- */
+    /* A struct is a contiguous group of NF scalar cells — exactly an array of
+     * length NF, but accessed by a STATIC field literal (e->ival), never a
+     * computed index. Reuse the array cell machinery. OOB field -> 0 read /
+     * no-op write (totality, mirrors the array rules). */
+    case E_SNEW: {
+        int64_t init = eval(cx, env, e->a);
+        if (cx->timed_out) return 0;
+        env_push_array(env, e->name, e->ival, init);  /* NF fixed-length cells */
+        return 0;
+    }
+    case E_SGET: {
+        int i = env_find(env, e->name);
+        if (i < 0 || !env->cells[i].is_array) rt_die("sget of non-struct");
+        int64_t f = e->ival;                            /* STATIC field index */
+        if (f < 0 || f >= env->cells[i].alen) return 0; /* OOB field -> 0 */
+        return env->cells[i].arr[f];
+    }
+    case E_SSET: {
+        int i = env_find(env, e->name);
+        if (i < 0 || !env->cells[i].is_array) rt_die("sset of non-struct");
+        int64_t f = e->ival;                            /* STATIC field index */
+        int64_t val = eval(cx, env, e->a);
+        if (cx->timed_out) return 0;
+        if (f >= 0 && f < env->cells[i].alen)           /* OOB field -> no-op */
+            env->cells[i].arr[f] = val;
+        return val;
+    }
     case E_CALL: {
         Func *f = find_func(cx->prog, e->name);
         if (!f) rt_die("call of unknown function");

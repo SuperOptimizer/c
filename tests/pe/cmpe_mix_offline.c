@@ -78,12 +78,16 @@ typedef struct {
     int64_t *acontent; int64_t alen;
     /* dynamic array: residual var name (static handle) holding dynamic values */
     char    *rname;
+    /* STRUCTS: per-field binding times (partially-static). */
+    bool     is_struct;
+    bool    *fld_static;
+    bool     sdeclared;
 } Cell;
 typedef struct { Cell *c; int n,cap; } Env;
 static void env_init(Env *e){ e->c=NULL; e->n=0; e->cap=0; }
 static int env_find(Env *e,const char *n){ for(int i=e->n-1;i>=0;i--) if(strcmp(e->c[i].name,n)==0) return i; return -1; }
 static int env_push(Env *e){ if(e->n==e->cap){ e->cap=e->cap?e->cap*2:8; e->c=realloc(e->c,sizeof(Cell)*(size_t)e->cap); if(!e->c) of_die("oom"); } Cell *c=&e->c[e->n]; memset(c,0,sizeof *c); return e->n++; }
-static void cell_free(Cell *c){ free(c->name); free(c->acontent); free(c->rname); }
+static void cell_free(Cell *c){ free(c->name); free(c->acontent); free(c->rname); free(c->fld_static); }
 static void env_pop(Env *e,int mark){ while(e->n>mark) cell_free(&e->c[--e->n]); }
 
 /* ---- residual statement block ------------------------------------------- */
@@ -122,6 +126,16 @@ static void lift_array(ST *st, Env *env, int ci){
     Expr *an=mk(E_ANEW); an->name=odup(rn); an->a=mk_int(c->alen); an->b=mk_int(0); blk_add(pre,an);
     for(int64_t i=0;i<c->alen;i++){ if(c->acontent[i]==0) continue; Expr *as=mk(E_ASET); as->name=odup(rn); as->a=mk_int(i); as->b=mk_int(c->acontent[i]); blk_add(pre,as); }
     c->arr_static=false; free(c->acontent); c->acontent=NULL; c->alen=0; c->rname=rn;
+}
+
+/* STRUCTS: lazily emit the residual struct decl (snew rname NF 0) once. */
+static void ensure_struct_decl_off(ST *st, Cell *c){
+    if(c->sdeclared) return;
+    if(!c->rname) c->rname=gensym("st");
+    Block *pre=st->cx->preamble?st->cx->preamble:st->blk;
+    Expr *sn=mk(E_SNEW); sn->name=odup(c->rname); sn->ival=c->alen; sn->a=mk_int(0);
+    blk_add(pre,sn);
+    c->sdeclared=true;
 }
 
 static Memo *get_variant(ST *st,const char *fname,const SVal *av,int n,int depth);
@@ -353,6 +367,47 @@ static SVal spec_off(ST *st, Env *env, Expr *e, int depth){
         return dyn(copy_expr(as->b));
     }
 
+    /* ---- STRUCTS (per-field binding times) ---- never exercised on the self-
+     * application path (mix_st.cm walks struct tags via arrays); kept total. */
+    case E_SNEW: {
+        SVal ini=spec_off(st,env,e->a,depth);
+        BT vbt=bta_of_var(cx->bta, st->fname, e->name);
+        int64_t nf=e->ival<0?0:e->ival;
+        int ci=env_push(env);
+        Cell *c=&env->c[ci];
+        c->name=odup(e->name); c->is_array=true; c->is_struct=true; c->alen=nf;
+        c->acontent=xo(sizeof(int64_t)*(size_t)(nf?nf:1));
+        c->fld_static=xo(sizeof(bool)*(size_t)(nf?nf:1));
+        bool keep_static = vbt==BT_S && ini.is_static;
+        for(int64_t k=0;k<nf;k++){ c->acontent[k]=ini.is_static?ini.sval:0; c->fld_static[k]=keep_static; }
+        if(!keep_static){
+            ensure_struct_decl_off(st,c);
+            for(int64_t k=0;k<nf;k++){ Expr *ss=mk(E_SSET); ss->name=odup(c->rname); ss->ival=k; ss->a=to_exp(ini); blk_add(st->blk,ss); }
+        }
+        return stat(0);
+    }
+    case E_SGET: {
+        int i=env_find(env,e->name);
+        if(i<0||!env->c[i].is_struct) of_die("offline: sget non-struct");
+        int64_t f=e->ival; Cell *c=&env->c[i];
+        if(f<0||f>=c->alen) return stat(0);
+        if(c->fld_static[f]) return stat(c->acontent[f]);
+        ensure_struct_decl_off(st,c);
+        Expr *sg=mk(E_SGET); sg->name=odup(c->rname); sg->ival=f; return dyn(sg);
+    }
+    case E_SSET: {
+        int i=env_find(env,e->name);
+        if(i<0||!env->c[i].is_struct) of_die("offline: sset non-struct");
+        int64_t f=e->ival; SVal val=spec_off(st,env,e->a,depth); Cell *c=&env->c[i];
+        if(f<0||f>=c->alen) return val;
+        if(val.is_static){ c->acontent[f]=val.sval; c->fld_static[f]=true; return val; }
+        c->fld_static[f]=false;
+        ensure_struct_decl_off(st,c);
+        Expr *ss=mk(E_SSET); ss->name=odup(c->rname); ss->ival=f; ss->a=to_exp(val);
+        blk_add(st->blk,ss);
+        return dyn(copy_expr(ss->a));
+    }
+
     case E_PRINT: {
         SVal v=spec_off(st,env,e->a,depth);
         Expr *pr=mk(E_PRINT); pr->a=to_exp(v); blk_add(st->blk,pr);
@@ -485,14 +540,15 @@ static Memo *get_variant(ST *st,const char *fname,const SVal *av,int n,int depth
 static bool uses_var(Expr *e,const char *name){
     if(!e) return false;
     if(e->kind==E_VAR&&strcmp(e->name,name)==0) return true;
-    if((e->kind==E_SET||e->kind==E_ASET||e->kind==E_AREF||e->kind==E_ANEW)&&e->name&&strcmp(e->name,name)==0) return true;
+    if((e->kind==E_SET||e->kind==E_ASET||e->kind==E_AREF||e->kind==E_ANEW
+        ||e->kind==E_SNEW||e->kind==E_SGET||e->kind==E_SSET)&&e->name&&strcmp(e->name,name)==0) return true;
     if(uses_var(e->a,name)||uses_var(e->b,name)||uses_var(e->c,name)) return true;
     for(int i=0;i<e->nkids;i++) if(uses_var(e->kids[i],name)) return true;
     return false;
 }
 static bool pure(Expr *e){
     if(!e) return true;
-    switch(e->kind){ case E_PRINT: case E_SET: case E_ASET: case E_ANEW: case E_CALL: case E_SETP: return false; default: break; }
+    switch(e->kind){ case E_PRINT: case E_SET: case E_ASET: case E_ANEW: case E_CALL: case E_SETP: case E_SNEW: case E_SSET: return false; default: break; }
     if(!pure(e->a)||!pure(e->b)||!pure(e->c)) return false;
     for(int i=0;i<e->nkids;i++) if(!pure(e->kids[i])) return false;
     return true;

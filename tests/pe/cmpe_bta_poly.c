@@ -122,7 +122,7 @@ static void raise_var(BTAP *b, int ci, const char *name, BT bt){
 /* collect assigned vars (same over-approx scan as monovariant). */
 static void pcollect_assigned(Expr *e, void (*cb)(void*,const char*), void *ctx){
     if(!e) return;
-    if(e->kind==E_SET||e->kind==E_ASET) cb(ctx,e->name);
+    if(e->kind==E_SET||e->kind==E_ASET||e->kind==E_SSET) cb(ctx,e->name);
     pcollect_assigned(e->a,cb,ctx); pcollect_assigned(e->b,cb,ctx); pcollect_assigned(e->c,cb,ctx);
     for(int i=0;i<e->nkids;i++) pcollect_assigned(e->kids[i],cb,ctx);
 }
@@ -159,6 +159,10 @@ static BT pbt_expr(BTAP *b, int ci, Expr *e){
     case E_ADDR: return raise_node(b,ci,e,BT_S);                         /* loc-id static */
     case E_DEREF: { BT p=pbt_expr(b,ci,e->a); return raise_node(b,ci,e,pjoin(p,BT_D)); }
     case E_SETP: { BT p=pbt_expr(b,ci,e->a), v=pbt_expr(b,ci,e->b); return raise_node(b,ci,e,pjoin(pjoin(p,v),BT_D)); }
+    /* STRUCTS: static field literal (no index child). Sound + total; never on the self-app path. */
+    case E_SNEW: { BT v=pbt_expr(b,ci,e->a); raise_var(b,ci,e->name,v); return raise_node(b,ci,e,BT_S); }
+    case E_SGET: return raise_node(b,ci,e,pvm_get(&c->vars,e->name));
+    case E_SSET: { BT v=pbt_expr(b,ci,e->a); raise_var(b,ci,e->name,v); return raise_node(b,ci,e,pjoin(v,pvm_get(&c->vars,e->name))); }
     case E_CALL: {
         int cf=pfunc_index(b->p,e->name);
         if(cf<0) pdie("call of unknown function");

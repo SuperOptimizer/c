@@ -24,3 +24,5 @@ cmpe_cogen_p
 cmpe_ptr_store_oracle
 cmpe_cogen_ps
 cmpe_cogen_ll
+cmpe_struct_oracle
+cmpe_cogen_st

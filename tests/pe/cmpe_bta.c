@@ -133,7 +133,7 @@ static void raise_param(BTA *b, int fi, int pi, BT bt){
  * stop at shadows — making more vars D is always sound). */
 static void collect_assigned(Expr *e, void (*cb)(void*,const char*), void *ctx){
     if(!e) return;
-    if(e->kind==E_SET||e->kind==E_ASET) cb(ctx,e->name);
+    if(e->kind==E_SET||e->kind==E_ASET||e->kind==E_SSET) cb(ctx,e->name);
     collect_assigned(e->a,cb,ctx); collect_assigned(e->b,cb,ctx); collect_assigned(e->c,cb,ctx);
     for(int i=0;i<e->nkids;i++) collect_assigned(e->kids[i],cb,ctx);
 }
@@ -238,6 +238,22 @@ static BT bt_expr(BTA *b, int fi, Expr *e){
         BT p=bt_expr(b,fi,e->a);
         BT v=bt_expr(b,fi,e->b);
         return raise_node(b,e, join(join(p,v), BT_D));
+    }
+    /* ---- STRUCTS ---- a struct field uses an ALWAYS-STATIC field literal, so
+     * there is no index child to analyze (unlike arrays). Sound + total; never
+     * exercised on the self-application path (mix_st.cm walks struct tags via
+     * arrays — its OWN source has no snew/sget/sset). */
+    case E_SNEW: {
+        BT v=bt_expr(b,fi,e->a);
+        raise_var(b,fi,e->name, v);                 /* fields static iff init S */
+        return raise_node(b,e,BT_S);                /* snew itself is a (static) decl */
+    }
+    case E_SGET:
+        return raise_node(b,e, vm_get(&b->vars[fi],e->name));
+    case E_SSET: {
+        BT v=bt_expr(b,fi,e->a);
+        raise_var(b,fi,e->name, v);                 /* a D value makes that field D */
+        return raise_node(b,e, join(v, vm_get(&b->vars[fi],e->name)));
     }
     case E_CALL: {
         int ci=func_index(b->p,e->name);
@@ -429,6 +445,9 @@ static void ann_expr(const BTA *b, Ab *s, Expr *e){
     case E_DEREF: ab_puts(s,"(deref "); ann_expr(b,s,e->a); ab_putc(s,')'); break;
     case E_SETP: ab_puts(s,"(setp "); ann_expr(b,s,e->a); ab_putc(s,' ');
                  ann_expr(b,s,e->b); ab_putc(s,')'); break;
+    case E_SNEW: ab_puts(s,"(snew "); ab_puts(s,e->name); ab_putc(s,' '); ab_putl(s,e->ival); ab_putc(s,' '); ann_expr(b,s,e->a); ab_putc(s,')'); break;
+    case E_SGET: ab_puts(s,"(sget "); ab_puts(s,e->name); ab_putc(s,' '); ab_putl(s,e->ival); ab_putc(s,')'); break;
+    case E_SSET: ab_puts(s,"(sset "); ab_puts(s,e->name); ab_putc(s,' '); ab_putl(s,e->ival); ab_putc(s,' '); ann_expr(b,s,e->a); ab_putc(s,')'); break;
     case E_CALL: ab_puts(s,"(call "); ab_puts(s,e->name); for(int i=0;i<e->nkids;i++){ ab_putc(s,' '); ann_expr(b,s,e->kids[i]); } ab_putc(s,')'); break;
     }
 }

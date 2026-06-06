@@ -34,7 +34,12 @@ typedef enum {
     E_CALL,       /* name=fn, kids[0..nkids) args         */
     E_ADDR,       /* name=x : (addr x) -> &x (loc-id)     */
     E_DEREF,      /* a=ptr  : (deref p) -> *p             */
-    E_SETP        /* a=ptr, b=val : (setp p e) -> *p = e  */
+    E_SETP,       /* a=ptr, b=val : (setp p e) -> *p = e  */
+    /* STRUCTS (fixed-shape, per-field binding times). A struct is an array
+     * accessed by an ALWAYS-STATIC field literal — no dynamic-index hazard. */
+    E_SNEW,       /* name=s, ival=NF (static field count), a=init  */
+    E_SGET,       /* name=s, ival=f (STATIC field literal index)   */
+    E_SSET        /* name=s, ival=f (STATIC field literal), a=val  */
 } ExprKind;
 
 typedef enum {

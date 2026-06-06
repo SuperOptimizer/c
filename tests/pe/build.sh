@@ -50,6 +50,10 @@ echo "building cmpe_ptr_store_oracle (POINTER rung-2 oracle: interp setp/*p=e + 
 $CC $FLAGS $CORE cmpe_ptr_store_oracle.c -o cmpe_ptr_store_oracle
 echo "building cmpe_cogen_ps (SUBJECT POINTER STORE: mix_ps.cm *p=e rung 2 -> LITERAL 3rd projection WITH STORES + mirage check)..."
 $CC $FLAGS $CORE $SELF $OFF cmpe_cogen_ps.c -o cmpe_cogen_ps
+echo "building cmpe_struct_oracle (STRUCT oracle: interp snew/sget/sset round-trips incl partially-static + field-in-loop)..."
+$CC $FLAGS $CORE cmpe_struct_oracle.c -o cmpe_struct_oracle
+echo "building cmpe_cogen_st (SUBJECT STRUCTS: mix_st.cm snew/sget/sset PARTIALLY-STATIC per-field BTs -> LITERAL 3rd projection WITH STRUCTS + mirage check)..."
+$CC $FLAGS $CORE $SELF $OFF cmpe_cogen_st.c -o cmpe_cogen_st
 echo "building cmpe_probe (diagnostic: the monovariant array-BTA wall + the fix)..."
 $CC $FLAGS $CORE $SELF $OFF cmpe_probe.c -o cmpe_probe
 echo "building cmpe_bta_poly_gate (POLYVARIANT BTA route 2: param-pattern polyvariance + M-3P)..."
@@ -81,4 +85,4 @@ else
   PATHC=""
 fi
 
-echo "OK. run: ./cmpe_harness   ./cmpe_proj   ./cmpe_selfcheck   ./cmpe_bta_gate   ./cmpe_proj_offline   ./cmpe_selfapp   ./cmpe_cogen   ./cmpe_cogen_ts   ./cmpe_cogen_dc   ./cmpe_cogen_w   ./cmpe_cogen_c   ./cmpe_cogen_m   ./cmpe_cogen_m2   ./cmpe_cogen_a   ./cmpe_cogen_aparam   ./cmpe_ptr_oracle   ./cmpe_cogen_p   ./cmpe_ptr_store_oracle   ./cmpe_cogen_ps   ./cmpe_bta_poly_gate$PATHC"
+echo "OK. run: ./cmpe_harness   ./cmpe_proj   ./cmpe_selfcheck   ./cmpe_bta_gate   ./cmpe_proj_offline   ./cmpe_selfapp   ./cmpe_cogen   ./cmpe_cogen_ts   ./cmpe_cogen_dc   ./cmpe_cogen_w   ./cmpe_cogen_c   ./cmpe_cogen_m   ./cmpe_cogen_m2   ./cmpe_cogen_a   ./cmpe_cogen_aparam   ./cmpe_ptr_oracle   ./cmpe_cogen_p   ./cmpe_ptr_store_oracle   ./cmpe_cogen_ps   ./cmpe_struct_oracle   ./cmpe_cogen_st   ./cmpe_bta_poly_gate$PATHC"

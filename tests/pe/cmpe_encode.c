@@ -110,6 +110,17 @@ static int enc(EncCtx *c, Expr *e){
         int sp=ib_put(b,0), sv=ib_put(b,0);
         enc_child_slot(c,sp,e->a); enc_child_slot(c,sv,e->b); return o;
     }
+    case E_SNEW: {     /* [16, nameid, NF, initoff] : NF is STATIC structure */
+        int o=ib_put(b,T_SNEW); ib_put(b,intern(c->names,e->name)); ib_put(b,e->ival);
+        int si=ib_put(b,0); enc_child_slot(c,si,e->a); return o;
+    }
+    case E_SGET: {     /* [17, nameid, f] : f is a STATIC field literal */
+        int o=ib_put(b,T_SGET); ib_put(b,intern(c->names,e->name)); ib_put(b,e->ival); return o;
+    }
+    case E_SSET: {     /* [18, nameid, f, valoff] : f STATIC, val child */
+        int o=ib_put(b,T_SSET); ib_put(b,intern(c->names,e->name)); ib_put(b,e->ival);
+        int sv=ib_put(b,0); enc_child_slot(c,sv,e->a); return o;
+    }
     case E_CALL: {
         int o=ib_put(b,T_CALL); ib_put(b,func_id(c,e->name)); ib_put(b,e->nkids);
         int *slots=xe(sizeof(int)*(size_t)(e->nkids?e->nkids:1));

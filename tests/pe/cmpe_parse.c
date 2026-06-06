@@ -105,6 +105,16 @@ static char *parse_name(Lex *l) {
     return xstrdup(buf);
 }
 
+/* parse a STATIC integer literal (a struct field count / field index — always a
+ * compile-time constant, never a computed value: that is what makes structs
+ * easier than arrays — there is no dynamic-index case). */
+static int64_t parse_static_lit(Lex *l) {
+    char buf[256];
+    read_atom(l, buf, sizeof buf);
+    if (!is_int_atom(buf)) die("expected a static integer literal (struct field)");
+    return (int64_t)strtoll(buf, NULL, 10);
+}
+
 static Expr *parse_list(Lex *l) {
     /* at '(' ; dispatch on head atom. */
     expect_open(l);
@@ -215,6 +225,29 @@ static Expr *parse_list(Lex *l) {
         Expr *e = new_expr(E_SETP);
         e->a = parse_expr(l);          /* ptr */
         e->b = parse_expr(l);          /* val */
+        expect_close(l);
+        return e;
+    }
+    if (strcmp(head, "snew") == 0) {       /* (snew s NF init) : NF static field count */
+        Expr *e = new_expr(E_SNEW);
+        e->name = parse_name(l);
+        e->ival = parse_static_lit(l);     /* NF (static) */
+        e->a = parse_expr(l);              /* init */
+        expect_close(l);
+        return e;
+    }
+    if (strcmp(head, "sget") == 0) {       /* (sget s f) : f STATIC field literal */
+        Expr *e = new_expr(E_SGET);
+        e->name = parse_name(l);
+        e->ival = parse_static_lit(l);     /* field index (static) */
+        expect_close(l);
+        return e;
+    }
+    if (strcmp(head, "sset") == 0) {       /* (sset s f e) : f STATIC field literal */
+        Expr *e = new_expr(E_SSET);
+        e->name = parse_name(l);
+        e->ival = parse_static_lit(l);     /* field index (static) */
+        e->a = parse_expr(l);              /* val */
         expect_close(l);
         return e;
     }
@@ -385,6 +418,20 @@ static void print_expr(Sb *s, Expr *e) {
     case E_SETP:
         sb_puts(s, "(setp "); print_expr(s, e->a); sb_putc(s, ' ');
         print_expr(s, e->b); sb_putc(s, ')');
+        break;
+    case E_SNEW:
+        sb_puts(s, "(snew "); sb_puts(s, e->name); sb_putc(s, ' ');
+        sb_putl(s, e->ival); sb_putc(s, ' '); print_expr(s, e->a);
+        sb_putc(s, ')');
+        break;
+    case E_SGET:
+        sb_puts(s, "(sget "); sb_puts(s, e->name); sb_putc(s, ' ');
+        sb_putl(s, e->ival); sb_putc(s, ')');
+        break;
+    case E_SSET:
+        sb_puts(s, "(sset "); sb_puts(s, e->name); sb_putc(s, ' ');
+        sb_putl(s, e->ival); sb_putc(s, ' '); print_expr(s, e->a);
+        sb_putc(s, ')');
         break;
     case E_CALL:
         sb_puts(s, "(call "); sb_puts(s, e->name);

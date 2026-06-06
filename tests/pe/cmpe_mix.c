@@ -138,7 +138,7 @@ static void ns_free(NameSet *s){ for(int i=0;i<s->n;i++) free(s->v[i]); free(s->
  * makes more things dynamic, which is always sound). */
 static void collect_assigned(Expr *e, NameSet *out) {
     if (!e) return;
-    if (e->kind == E_SET || e->kind == E_ASET) ns_add(out, e->name);
+    if (e->kind == E_SET || e->kind == E_ASET || e->kind == E_SSET) ns_add(out, e->name);
     /* a literal (setp (addr n) v) assigns exactly n — record it precisely. */
     if (e->kind == E_SETP && e->a && e->a->kind == E_ADDR) ns_add(out, e->a->name);
     collect_assigned(e->a, out); collect_assigned(e->b, out); collect_assigned(e->c, out);
@@ -193,6 +193,16 @@ typedef struct {
     int64_t  alen;
     /* dynamic array */
     char    *rname;      /* residual variable name for a lifted array */
+    /* ---- STRUCTS (per-field binding times) ----------------------------
+     * A struct is NF cells with INDEPENDENT static/dynamic status (the
+     * partially-static property: one field going dynamic must NOT force the
+     * others). is_struct distinguishes from a plain array. A field that is
+     * static folds (value in acontent); a field that goes dynamic flows
+     * through a residual struct declared lazily under `rname` (snew/sget/sset
+     * in the residual), per-field. */
+    bool     is_struct;  /* true: this cell is a fixed-shape struct      */
+    bool    *fld_static; /* per-field: 1 if field value is static (foldable) */
+    bool     sdeclared;  /* true once the residual (snew rname NF 0) is emitted */
 } SCell;
 
 typedef struct {
@@ -209,7 +219,7 @@ static int senv_push(SEnv *e) {
     if (e->n==e->cap){ e->cap=e->cap?e->cap*2:8; e->cells=realloc(e->cells,sizeof(SCell)*(size_t)e->cap); if(!e->cells) mx_die("oom"); }
     SCell *c=&e->cells[e->n]; memset(c,0,sizeof *c); return e->n++;
 }
-static void scell_free_payload(SCell *c){ free(c->name); free(c->acontent); free(c->rname); }
+static void scell_free_payload(SCell *c){ free(c->name); free(c->acontent); free(c->rname); free(c->fld_static); }
 static void senv_pop_to(SEnv *e,int mark){ while(e->n>mark){ scell_free_payload(&e->cells[--e->n]); } }
 
 /* ---- fresh residual names ----------------------------------------------- */
@@ -315,6 +325,20 @@ static void lift_array(ST *st, SEnv *env, int ci) {
     c->rname = rn;
 }
 
+/* ---- STRUCTS: ensure the residual struct (snew rname NF 0) exists --------- */
+/* Lazily emits the residual struct declaration the FIRST time any field needs to
+ * be dynamic. Static fields never reference it; only dynamic-field sset/sget do.
+ * Hoisted to the preamble so the struct is in scope for the whole function body. */
+static void ensure_struct_decl(ST *st, SCell *c) {
+    if (c->sdeclared) return;
+    if (!c->rname) c->rname = gensym("st");
+    Block *pre = st->cx->preamble ? st->cx->preamble : st->blk;
+    Expr *sn = mk(E_SNEW); sn->name = sdup(c->rname); sn->ival = c->alen;
+    sn->a = mk_int(0);
+    blk_add(pre, sn);
+    c->sdeclared = true;
+}
+
 /* Before residualizing a loop with an unknown trip count, every variable the
  * body assigns must be DYNAMIC for the whole loop. Mark each such var: a static
  * scalar is recorded as a flip (the per-body fixpoint then re-binds it dynamic
@@ -339,6 +363,16 @@ static bool force_loop_vars_dynamic(MixCtx *cx, SEnv *env, Expr *body) {
         int i = senv_find(env, asg.v[k]);
         if (i < 0) continue;
         SCell *c = &env->cells[i];
+        if (c->is_struct) {
+            /* a struct field mutated under a dynamic-trip loop must be dynamic for
+             * the whole loop: if ANY field is still static, record a flip so the
+             * fixpoint re-specializes with this name forced -> E_SNEW makes every
+             * field dynamic from the start (consults `forced`). */
+            bool any_static=false;
+            for (int64_t f=0; f<c->alen; f++) if (c->fld_static[f]) { any_static=true; break; }
+            if (any_static && cx->flipped && ns_add(cx->flipped, asg.v[k])) any=true;
+            continue;
+        }
         if (c->is_array) {
             if (c->arr_static) {
                 /* must be dynamic from its `anew`: record flip so the fixpoint
@@ -629,6 +663,73 @@ static SVal spec_st(ST *st, SEnv *env, Expr *e, int depth) {
         blk_add(st->blk, as);
         return dyn(as->b ? copy_expr(as->b) : mk_int(0));
     }
+    /* ---- STRUCTS (per-field binding times — the partially-static prize) ----
+     * A struct is NF cells with INDEPENDENT binding times. A static field folds
+     * to a constant; a dynamic field flows through a residual struct (snew/sget/
+     * sset), declared lazily. Marking one field dynamic NEVER touches the others. */
+    case E_SNEW: {
+        SVal ini = spec_st(st, env, e->a, depth);
+        int64_t nf = e->ival;                       /* STATIC field count */
+        int ci = senv_push(env);
+        SCell *c = &env->cells[ci];
+        c->name = sdup(e->name);
+        c->is_array = true; c->is_struct = true;
+        c->alen = nf < 0 ? 0 : nf;
+        c->acontent = xm(sizeof(int64_t)*(size_t)(c->alen?c->alen:1));
+        c->fld_static = xm(sizeof(bool)*(size_t)(c->alen?c->alen:1));
+        bool force_dyn = st->cx->forced && ns_has(st->cx->forced, e->name);
+        for (int64_t k=0;k<c->alen;k++) {
+            c->acontent[k] = ini.is_static ? ini.sval : 0;
+            c->fld_static[k] = ini.is_static && !force_dyn;
+        }
+        c->arr_static = false;   /* structs use per-field fld_static, not arr_static */
+        if (force_dyn || !ini.is_static) {
+            /* a dynamic init makes every field dynamic from the start: declare the
+             * residual struct and store the dynamic init into each field. */
+            ensure_struct_decl(st, c);
+            for (int64_t k=0;k<c->alen;k++) {
+                Expr *ss = mk(E_SSET); ss->name = sdup(c->rname); ss->ival = k;
+                ss->a = to_exp(ini);
+                blk_add(st->blk, ss);
+            }
+        }
+        return stat(0);
+    }
+    case E_SGET: {
+        int i = senv_find(env, e->name);
+        if (i<0 || !env->cells[i].is_struct) mx_die("mix: sget non-struct");
+        int64_t f = e->ival;                        /* STATIC field literal */
+        SCell *c = &env->cells[i];
+        if (f<0 || f>=c->alen) return stat(0);      /* OOB field -> 0 */
+        if (c->fld_static[f]) return stat(c->acontent[f]);   /* static field FOLDS */
+        /* dynamic field -> residualize a (sget rname f) read. */
+        ensure_struct_decl(st, c);
+        Expr *sg = mk(E_SGET); sg->name = sdup(c->rname); sg->ival = f;
+        return dyn(sg);
+    }
+    case E_SSET: {
+        int i = senv_find(env, e->name);
+        if (i<0 || !env->cells[i].is_struct) mx_die("mix: sset non-struct");
+        int64_t f = e->ival;                        /* STATIC field literal */
+        SVal val = spec_st(st, env, e->a, depth);
+        SCell *c = &env->cells[i];
+        if (f<0 || f>=c->alen) return val;          /* OOB field -> no-op */
+        if (val.is_static) {
+            /* STRONG UPDATE: this field becomes static with the new value. The
+             * field can flip back to static even if it was dynamic — singleton. */
+            c->acontent[f] = val.sval;
+            c->fld_static[f] = true;
+            return val;
+        }
+        /* dynamic value -> mark ONLY THIS FIELD dynamic; residualize (sset s f rv).
+         * The other fields keep their binding times (per-field precision). */
+        c->fld_static[f] = false;
+        ensure_struct_decl(st, c);
+        Expr *ss = mk(E_SSET); ss->name = sdup(c->rname); ss->ival = f;
+        ss->a = to_exp(val);
+        blk_add(st->blk, ss);
+        return dyn(ss->a ? copy_expr(ss->a) : mk_int(0));
+    }
     case E_PRINT: {
         SVal v = spec_st(st, env, e->a, depth);
         /* print is an observable effect: ALWAYS residualize so the trace is
@@ -807,7 +908,8 @@ static bool expr_uses_var(Expr *e, const char *name) {
     if (!e) return false;
     if (e->kind==E_VAR && strcmp(e->name,name)==0) return true;
     /* set/aset/aref/anew use their NAME operand as a variable reference too */
-    if ((e->kind==E_SET||e->kind==E_ASET||e->kind==E_AREF||e->kind==E_ANEW)
+    if ((e->kind==E_SET||e->kind==E_ASET||e->kind==E_AREF||e->kind==E_ANEW
+         ||e->kind==E_SNEW||e->kind==E_SGET||e->kind==E_SSET)
         && e->name && strcmp(e->name,name)==0) return true;
     if (e->kind==E_CALL) { /* call name is a function, not a var */ }
     if (expr_uses_var(e->a,name)||expr_uses_var(e->b,name)||expr_uses_var(e->c,name))
@@ -819,7 +921,8 @@ static bool expr_pure(Expr *e) {   /* no observable side effects */
     if (!e) return true;
     switch (e->kind) {
     case E_PRINT: case E_SET: case E_ASET: case E_ANEW: case E_CALL: case E_SETP:
-        return false;   /* call/anew/aset/set/print/setp may have effects */
+    case E_SNEW: case E_SSET:
+        return false;   /* call/anew/aset/set/print/setp/snew/sset may have effects */
     default: break;
     }
     if (!expr_pure(e->a)||!expr_pure(e->b)||!expr_pure(e->c)) return false;
