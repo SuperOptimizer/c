@@ -27,6 +27,8 @@ echo "building cmpe_cogen (FUTAMURA SUMMIT: mix_sl.cm self-applies -> 2nd-projec
 $CC $FLAGS $CORE $SELF $OFF cmpe_cogen.c -o cmpe_cogen
 echo "building cmpe_cogen_ts (LITERAL 3RD PROJECTION: mix_ts.cm + The Trick -> cogen)..."
 $CC $FLAGS $CORE $SELF $OFF cmpe_cogen_ts.c -o cmpe_cogen_ts
+echo "building cmpe_cogen_dc (DATA-DEPENDENT CONTROL: mix_dc.cm subject IF/dyn-SET -> cogen)..."
+$CC $FLAGS $CORE $SELF $OFF cmpe_cogen_dc.c -o cmpe_cogen_dc
 echo "building cmpe_probe (diagnostic: the monovariant array-BTA wall + the fix)..."
 $CC $FLAGS $CORE $SELF $OFF cmpe_probe.c -o cmpe_probe
-echo "OK. run: ./cmpe_harness   ./cmpe_proj   ./cmpe_selfcheck   ./cmpe_bta_gate   ./cmpe_proj_offline   ./cmpe_selfapp   ./cmpe_cogen   ./cmpe_cogen_ts"
+echo "OK. run: ./cmpe_harness   ./cmpe_proj   ./cmpe_selfcheck   ./cmpe_bta_gate   ./cmpe_proj_offline   ./cmpe_selfapp   ./cmpe_cogen   ./cmpe_cogen_ts   ./cmpe_cogen_dc"
