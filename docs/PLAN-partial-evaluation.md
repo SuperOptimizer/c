@@ -1,11 +1,21 @@
 # cm — Self-Applicable C Partial Evaluator (the Futamura capstone)
 
-**Goal (user-committed, 2026-06-05):** build a **self-applicable partial evaluator for a subset of C**, inside cm, enabling all three Futamura projections:
-- **1st projection** — specialize an interpreter to a source program → a *compiled program*.
-- **2nd projection** — specialize `mix` to an interpreter → a *generated compiler*.
-- **3rd projection** — specialize `mix` to itself → a *compiler generator (cogen)*.
+**★ END GOAL (user-committed, 2026-06-05): a TRUE FULL-C self-applicable partial evaluator.** Not a toy-language PE — a `mix` for real C, self-applicable (`mix(mix,mix)` on full C), so any C interpreter can be self-applied into a real compiler. This is BEYOND the published state of the art: C-Mix and Tempo are offline PEs for ~full ANSI C but DELIBERATELY DID NOT self-apply — they retreated to hand-written cogen, defeated by the universal-encoding blowup + the partially-static heap (pointers). So the last rungs of this ladder are UNCLIMBED, not merely laborious. The user accepts "research career" scope.
 
-The user explicitly accepts this is "a research career" in scope. This is the cm toolchain's intellectual capstone — and cm is unusually suited: it is **self-hosting** (so "self-applicable" is native), and it already has the specialization substrate (e-graph X3, superoptimizer X2, SCCP, inliner, autotuning).
+CMsub (the tiny s-expr subset) is RUNG ONE, not the destination — the existence proof that the machinery self-applies, to be grown toward full C.
+
+The three Futamura projections (the per-rung milestone): 1st = `mix(interp,source)` = compiled program; 2nd = `mix(mix,interp)` = a compiler; 3rd = `mix(mix,mix)` = cogen. There is NO 4th — three is structurally the whole ladder (mix applied to mix on both sides is the fixpoint).
+
+**Why cm is the toolchain that could actually summit this** — each wall maps to something cm BUILT this session (the `-Omax` optimization campaign was not a detour; it was building the backend the full-C PE needs):
+| Wall (the order they hit) | Why hard | cm's weapon |
+|---|---|---|
+| Pointers / partially-static heap | a pointer mixes static+dynamic targets; BTA must track it. THE wall that stopped C-Mix from self-applying. | **O1 alias analysis** (real points-to driving the BTA) — exactly what C-Mix lacked. cm starts where they got stuck. |
+| Self-applying a full-C `mix` w/o blowup | mix-for-C is huge; binding-time-improvement craft at scale | self-hosting discipline + **superoptimizer(X2)/e-graph(X3)** keep residual code from degenerating |
+| Generated code being GOOD | a correct compiler-from-interpreter that emits bad code is useless | **the whole `-Omax` backend** — residual → CMIR → cm's optimizer (the Truffle move) |
+
+THE STAIRCASE (multi-year, honest): (1) CMsub `mix(mix,mix)` — bank the existence proof [RUNNING]. (2) Residual → CMIR so generated compilers inherit cm codegen (Path C, the Truffle move). (3) Grow CMsub→C one feature at a time, each RE-PASSING self-application: structs/partially-static data → **POINTERS (the wall, O1-alias-driven — a never-done result on its own)** → function pointers → floats → corners. (4) `mix` written in the growing real-C subset until the subset IS full C and `mix ∈ C` ⇒ `mix(mix,mix)` on full C = the goal. NOT doing: a full-C→CMsub front-end (buys syntax not semantics — C's hard features are exactly what CMsub can't represent).
+
+This is the cm toolchain's intellectual capstone — and cm is uniquely suited: it is **self-hosting** (so "self-applicable" is native) and it has the specialization substrate (e-graph X3, superoptimizer X2, SCCP, inliner) PLUS the alias analysis (O1) + full optimizer (`-Omax`) the historical C PE systems lacked.
 
 ## The core equation (`mix`)
 A specializer `mix` satisfies: `[[mix]](p, s) = p_s` where `[[p_s]](d) = [[p]](s, d)`.
