@@ -42,12 +42,26 @@ The 2nd/3rd projections require `mix` to be applied to (a program containing) `m
 - Add a **BTA**: annotate CMsub programs static/dynamic (a 2-point domain to start; monovariant BTA first, polyvariant later). Re-cast `mix` as offline: it consumes BT-annotated programs.
 - This is the pivotal stage — offline+BTA is what made historical `mix` self-applicable.
 
-### PE3 — Self-application / cogen → 2nd & 3rd projections
-TWO ROUTES (verified by construction research wqx0e8o2z, 25/25 claims 3-0):
-- **Route A — literal self-application** (`mix(mix,interp)`=compiler, `mix(mix,mix)`=cogen). The textbook ideal. PROVEN to work for the FCL flowchart language (JGS Ch.4 — the genuinely self-applicable pedagogical mix) and for a Scheme subset (Unmix). KEY REQUIREMENT (verified): the BTA division must be **CONGRUENT** — any variable depending on a dynamic variable is itself dynamic — and `mix` must be written in (a BT-analyzable subset of) CMsub. Do this for the SMALL CMsub core where it's tractable; it's the intellectually complete result the user wants.
-- **Route B — hand-written cogen / generating extensions (THE path C actually took).** ★ DECISIVE FINDING: **C-Mix (Andersen 1994) and Tempo do NOT self-apply a symbolic mix — they use the cogen / generating-extension (gegen) route**, chosen explicitly "for easier correctness and to avoid the **universal-encoding generator-size problem**" (literal self-application of `mix` over a universal program encoding yields a HUGE, SLOW compiler). For C specifically, NOBODY made literal self-application practical at scale — cogen is the proven route. A `cogen` takes a BT-annotated program and directly EMITS its generating extension (a specialized specializer / "compiler") without going through `mix(mix,·)`. This still delivers full 2nd/3rd-projection CAPABILITY (generated compilers from interpreters).
-- **cm's strategy:** demonstrate Route A on the small CMsub core (the complete result), AND build Route B cogen as the scalable path as the subset grows toward real C (where literal self-app stops being practical). Both verified by the differential gate.
-- **Termination/code-explosion** (the central hazard, C/imperative-specific): generalization (widen a static value to dynamic when polyvariance would diverge), bounded unfolding, bounding polyvariance, the memo-table seen-set. BTA precision craft: **eta-expansion** as a binding-time coercion, **"The Trick"** (a dynamic value known to be one of finitely many static values → switch over them so each arm is static). cm's superoptimizer/e-graph clean residual code (the historical weak point).
+### PE3 — LITERAL, PRACTICAL SELF-APPLICATION (the non-negotiable goal)
+**User directive (2026-06-05): achieve literal practical self-application — NOT the cogen shortcut.** The deliverable is genuine `comp = [[mix]](mix, int)` and `cogen = [[mix]](mix, mix)`, where `mix` is written in CMsub and specializes a CMsub-encoded `mix`. The 1990s C systems (C-Mix, Tempo) *fled* to hand-written cogen because their specializers weren't Jones-optimal; cm does NOT take that exit.
+
+WHY IT'S HARD (the precise obstacle, verified): the **universal-encoding generator-size problem** — when `mix` self-applies it must interpret an *encoding* of the subject program, and if that self-interpretive layer survives into the residual, the generated compiler is HUGE and SLOW. This is the wall C-Mix/Tempo hit.
+
+WHY cm CAN BREAK THROUGH IT (where C-Mix could not): literal self-application *was* achieved practically — for the **FCL flowchart language** (JGS Ch.4) and **Unmix** (Scheme). The enablers, all of which cm targets:
+1. A **small, clean, BT-analyzable language** — CMsub already is this (the s-expr design was chosen precisely so `mix`'s output language ⊆ its input language and `mix ∈ CMsub`).
+2. A **congruent offline BTA** — the predictability that lets `mix` specialize itself (PE2). Any var depending on a dynamic var is dynamic.
+3. **★ JONES-OPTIMALITY is the linchpin** — `mix` must be strong enough to BURN AWAY its own self-interpretive layer. This is EXACTLY the universal-encoding overhead. C-Mix's residual code was bloated → they couldn't self-apply → cogen. **cm's SUPEROPTIMIZER (X2) + E-GRAPH (X3) make residual code minimal — the Jones-optimality lever C-Mix lacked.** This is the bet: cm's optimization substrate is what makes literal practical self-application achievable for C where it wasn't before.
+
+PLAN:
+- Write `mix` itself in CMsub (it must be — self-application requires `mix ∈ CMsub`). Keep CMsub's core just expressive enough to write `mix`.
+- BTA-annotate `mix`: when specializing `mix(mix, p)`, the *subject program* p is static (known), its static-input VALUES are dynamic. A congruent, well-engineered division here is the whole game.
+- `comp = mix(mix, int)` (2nd projection): verify the generated compiler compiles CMsub-object-programs CORRECTLY (vs the interpreter) AND is a real compiler (no residual interpreter dispatch).
+- `cogen = mix(mix, mix)` (3rd projection): verify `cogen(int) == comp` and `cogen(p)` is the generating extension of p, for several p. THE capstone result.
+- **Jones-optimality gate (PE4) is a PREREQUISITE, not a follow-on:** without it the self-applied compiler is too bloated to be "practical." Run the superoptimizer + e-graph on residual code AS PART of mix so self-application produces clean output. Measure the generated compiler's size/speed — "practical" means it's a reasonable compiler, not an exponential blowup.
+
+COGEN AS DIAGNOSTIC BASELINE ONLY: a hand-written cogen may be built ALONGSIDE purely as an oracle — `cogen_handwritten(p)` should be extensionally equal to `mix(mix,p)`; any divergence localizes a self-application bug. It is NOT the deliverable.
+
+- **Termination/code-explosion** (the central hazard): generalization (widen static→dynamic when polyvariance diverges), bounded unfolding, bounding polyvariance, the memo seen-set. BTA precision craft: **eta-expansion** (binding-time coercion), **"The Trick"** (a dynamic value known to be one of finitely many statics → switch so each arm is static). These are what keep self-application from blowing up.
 
 ### PE4 — Jones-optimality
 - The bar: specializing a **self-interpreter** for CMsub should yield a target program **as good as the original** — i.e. `mix` removes the *entire* interpretive layer, not just some of it. Use the e-graph + superoptimizer on residual code to hit this. Measure: residual self-interp(p) vs p (instruction count / runtime; Jones-optimal ⇒ ~parity).
