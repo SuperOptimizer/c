@@ -7,6 +7,7 @@ CC="${CC:-clang}"
 FLAGS="-std=c23 -pedantic-errors -Wall -Wextra -Wconversion -Wshadow -O2 -g"
 CORE="cmpe_parse.c cmpe_interp.c cmpe_mix.c"
 SELF="cmpe_encode.c"
+OFF="cmpe_bta.c cmpe_mix_offline.c"
 
 echo "building cmpe (driver)..."
 $CC $FLAGS $CORE cmpe_main.c    -o cmpe
@@ -16,4 +17,8 @@ echo "building cmpe_proj (1st-projection demo)..."
 $CC $FLAGS $CORE cmpe_proj.c    -o cmpe_proj
 echo "building cmpe_selfcheck (sint.cm + mix.cm correctness gates)..."
 $CC $FLAGS $CORE $SELF cmpe_selfcheck.c -o cmpe_selfcheck
-echo "OK. run: ./cmpe_harness   ./cmpe_proj   ./cmpe_selfcheck"
+echo "building cmpe_bta_gate (PE2 offline BTA + differential gate)..."
+$CC $FLAGS $CORE $OFF cmpe_bta_gate.c -o cmpe_bta_gate
+echo "building cmpe_proj_offline (1st projection through offline pipeline)..."
+$CC $FLAGS $CORE $OFF cmpe_proj_offline.c -o cmpe_proj_offline
+echo "OK. run: ./cmpe_harness   ./cmpe_proj   ./cmpe_selfcheck   ./cmpe_bta_gate   ./cmpe_proj_offline"

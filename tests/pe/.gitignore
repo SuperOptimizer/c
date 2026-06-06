@@ -4,3 +4,5 @@ cmpe_proj
 cmpe_selfcheck
 *.dSYM
 *.o
+cmpe_bta_gate
+cmpe_proj_offline
