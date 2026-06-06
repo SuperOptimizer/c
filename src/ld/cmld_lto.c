@@ -16,6 +16,13 @@
 #include "cm_objemit.h"
 #include "cm_target.h"
 
+// From cm_opt_util.c (declared in cm_opt_internal.h, which we do NOT include
+// here to avoid dragging opt-internal headers into the LTO seam TU). Rewrites
+// every use of `old_v` to `new_v` across one function body. Used by the IPCP
+// pass below to splice a proven constant in for a parameter SSA value.
+void cm_opt_replace_all_uses(cm_func *f, const cm_value *old_v,
+                             const cm_value *new_v);
+
 // ---------------------------------------------------------------------------
 // Symbol resolution on the merged module (deterministic, single pass in the
 // stable merge order established by the caller).
@@ -172,6 +179,131 @@ static void internalize(cm_module *m, const char *const *keep, size_t n_keep) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Interprocedural constant propagation (IPCP / IPSCCP-lite), run ONLY on the
+// LTO-merged whole-program module — where, and only where, the call graph is
+// complete enough for the soundness condition below to be checkable.
+//
+// IDEA: if a function parameter receives the SAME integer constant at EVERY
+// call site in the whole program, that parameter is that constant inside the
+// body. We replace every use of the parameter SSA value (CM_VAL_ARG) with the
+// IR constant; the merged-module opt pipeline (sccp/instcombine/...) that runs
+// right after then folds on it across the whole program. Call sites are left
+// untouched (the now-redundant argument is harmless; cheap and avoids any
+// signature/ABI rewrite — soundness over capability).
+//
+// SOUNDNESS — the call graph must be COMPLETE for the specialized function:
+//   (1) ALL CALLERS KNOWN. We only specialize a function whose every caller is
+//       a direct call we can see in the merged module. That requires:
+//         * linkage CM_LINK_INTERNAL  — after internalize() an internal def has
+//           no callers outside this module (an external/weak def could be called
+//           by a native non-LTO input or another TU we did not merge), and
+//         * NOT address-taken anywhere — if a GLOBAL ref to the function appears
+//           as anything OTHER than operand[0] of a CALL (an indirect-call cell,
+//           a stored function pointer, a global initializer entry), an unknown
+//           indirect caller may pass arbitrary arguments, so we must not assume
+//           the visible direct calls are all of them, and
+//         * NOT __attribute__((used)) and is a definition with a body.
+//   (2) EVERY visible call passes the SAME integer constant for the parameter.
+//       The per-parameter lattice is meet over all call sites: a non-constant
+//       arg, a differing constant, a type mismatch, or a missing arg (variadic /
+//       arity skew) forces BOTTOM (don't specialize). Only a parameter that is
+//       CONST after meeting EVERY call site is propagated.
+// If either condition is in doubt for a function/parameter, we leave it alone —
+// declining never miscompiles. The merged module is re-verified after this pass
+// by the existing cm_ir_verify call below.
+// ---------------------------------------------------------------------------
+
+// Does CALL operand[0] name `f` (a direct call to f)? (mirrors the inliner.)
+static bool call_targets(const cm_inst *call, const cm_func *f) {
+    if (call->op != CM_OP_CALL || call->num_operands == 0) return false;
+    const cm_value *callee = call->operands[0];
+    return callee && callee->kind == CM_VAL_GLOBAL && callee->name &&
+           f->name && strcmp(callee->name, f->name) == 0;
+}
+
+// Is `f`'s address taken anywhere in the module (any GLOBAL ref to f that is NOT
+// the callee slot of a direct CALL, or any reference from a global initializer)?
+// If so, an unknown indirect caller may exist => callers are NOT all known.
+static bool func_address_taken(const cm_module *m, const cm_func *f) {
+    if (!f->name) return true;     // unnamed: cannot reason; treat as escaped
+    for (cm_global *g = m->globals; g; g = g->next) {
+        const cm_value *iv = g->init;
+        if (iv && iv->kind == CM_VAL_GLOBAL && iv->name &&
+            strcmp(iv->name, f->name) == 0) return true;
+        // aggregate initializers naming the function as a pointer member
+        for (uint32_t k = 0; k < g->n_init_relocs; k++)
+            if (g->init_relocs[k].target_name &&
+                strcmp(g->init_relocs[k].target_name, f->name) == 0) return true;
+    }
+    for (cm_func *cf = m->funcs; cf; cf = cf->next) {
+        if (!cf->is_definition) continue;
+        for (uint32_t bi = 0; bi < cf->nblocks; bi++)
+            for (cm_inst *in = cf->blocks[bi]->first; in; in = in->next)
+                for (uint32_t o = 0; o < in->num_operands; o++) {
+                    const cm_value *v = in->operands[o];
+                    if (!v || v->kind != CM_VAL_GLOBAL || !v->name) continue;
+                    if (strcmp(v->name, f->name) != 0) continue;
+                    // A GLOBAL ref to f is fine ONLY as the callee slot of a CALL.
+                    if (in->op == CM_OP_CALL && o == 0) continue;
+                    return true;    // address escaped
+                }
+    }
+    return false;
+}
+
+// Whole-program IPCP on the merged module. Returns true if it changed any body.
+static bool run_ipcp(cm_module *m) {
+    bool changed = false;
+    for (cm_func *f = m->funcs; f; f = f->next) {
+        // (1) all-callers-known gate.
+        if (!f->is_definition || f->nparams == 0) continue;
+        if (f->linkage != CM_LINK_INTERNAL) continue;   // post-internalize only
+        if (f->used) continue;
+        if (f->type && f->type->kind == CM_TY_FUNC && f->type->u.fn.variadic) continue;
+        if (func_address_taken(m, f)) continue;
+
+        // (2) per-parameter constant-meet over EVERY visible call site.
+        // state[p]: 0=TOP(unseen) 1=CONST(cst[p]) 2=BOTTOM. Start TOP.
+        uint32_t np = f->nparams;
+        const cm_value **cst = CM_ARENA_NEW_N(m->arena, const cm_value *, np);
+        uint8_t *state = CM_ARENA_NEW_N(m->arena, uint8_t, np);
+        for (uint32_t p = 0; p < np; p++) { cst[p] = nullptr; state[p] = 0; }
+        bool any_call = false;
+
+        for (cm_func *cf = m->funcs; cf; cf = cf->next) {
+            if (!cf->is_definition) continue;
+            for (uint32_t bi = 0; bi < cf->nblocks; bi++)
+                for (cm_inst *in = cf->blocks[bi]->first; in; in = in->next) {
+                    if (!call_targets(in, f)) continue;
+                    any_call = true;
+                    for (uint32_t p = 0; p < np; p++) {
+                        if (state[p] == 2) continue;   // already bottom
+                        // operand[1+p] is the p-th actual argument.
+                        const cm_value *a = (1u + p < in->num_operands)
+                                                ? in->operands[1u + p] : nullptr;
+                        bool isc = a && a->kind == CM_VAL_CONST_INT &&
+                                   a->type == f->params[p]->type;
+                        if (!isc) { state[p] = 2; continue; }
+                        if (state[p] == 0) { state[p] = 1; cst[p] = a; }
+                        else if (!(cst[p]->type == a->type &&
+                                   cm_apint_eq(cst[p]->u.cint, a->u.cint)))
+                            state[p] = 2;
+                    }
+                }
+        }
+        if (!any_call) continue;   // no visible call: nothing to learn (leave it)
+
+        // Propagate every CONST parameter into the body.
+        for (uint32_t p = 0; p < np; p++) {
+            if (state[p] != 1 || !cst[p]) continue;
+            cm_opt_replace_all_uses(f, f->params[p], cst[p]);
+            changed = true;
+        }
+    }
+    return changed;
+}
+
 cm_status cm_lto_codegen(cm_arena *arena, uint8_t arch, uint8_t optlevel,
                          const cm_lto_input *inputs, size_t n,
                          const char *const *keep, size_t n_keep,
@@ -206,6 +338,21 @@ cm_status cm_lto_codegen(cm_arena *arena, uint8_t arch, uint8_t optlevel,
 
     // --- whole-program internalization (unlocks cross-module inlining) -----
     internalize(m, keep, n_keep);
+
+    // --- whole-program interprocedural constant propagation (IPCP) ---------
+    // Runs on the merged module AFTER internalize (so the all-callers-known gate
+    // can use CM_LINK_INTERNAL) and BEFORE the opt pipeline (so sccp/instcombine
+    // fold on the propagated constants across the whole program). Gated to -O2+
+    // (>=2): at -O0/-O1 there is no follow-up folding to exploit it and we keep
+    // those LTO levels byte-for-byte as before. Sound regardless (it only ever
+    // narrows a parameter that is provably a single constant at every caller).
+    // (Diagnostic escape hatch: CM_LTO_NO_IPCP=1 disables IPCP for A/B checks;
+    // absent on every normal path, so default behavior is unaffected.)
+    {
+        const char *no_ipcp = getenv("CM_LTO_NO_IPCP");
+        if (optlevel >= 2 && !(no_ipcp && no_ipcp[0] == '1'))
+            (void)run_ipcp(m);
+    }
 
     // --- verify the merged module before optimizing ------------------------
     cm_verify_result vr = cm_ir_verify(m, CM_VERIFY_FULL, nullptr);
