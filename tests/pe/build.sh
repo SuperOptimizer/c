@@ -21,4 +21,6 @@ echo "building cmpe_bta_gate (PE2 offline BTA + differential gate)..."
 $CC $FLAGS $CORE $OFF cmpe_bta_gate.c -o cmpe_bta_gate
 echo "building cmpe_proj_offline (1st projection through offline pipeline)..."
 $CC $FLAGS $CORE $OFF cmpe_proj_offline.c -o cmpe_proj_offline
-echo "OK. run: ./cmpe_harness   ./cmpe_proj   ./cmpe_selfcheck   ./cmpe_bta_gate   ./cmpe_proj_offline"
+echo "building cmpe_selfapp (PE3 self-application: mix(sint,p), the trick, mix(mix,*))..."
+$CC $FLAGS $CORE $SELF $OFF cmpe_selfapp.c -o cmpe_selfapp
+echo "OK. run: ./cmpe_harness   ./cmpe_proj   ./cmpe_selfcheck   ./cmpe_bta_gate   ./cmpe_proj_offline   ./cmpe_selfapp"

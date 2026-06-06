@@ -1,0 +1,106 @@
+; sint_sl.cm — a TRICK-IMPROVED self-interpreter for the STRAIGHT-LINE subset of
+; CMsub (no data-dependent control: tags INT, VAR, BINOP, LET, DO, PRINT).
+;
+; THE TRICK, made concrete: the control stack (cnode/cst/sp) holds ONLY static
+; `prog` offsets and static phase numbers — it is NEVER written with a value that
+; depends on a dynamic subject input. (The full sint.cm violates this at the IF
+; handler: `(aset cnode sp (if cv then else))` threads a dynamic branch selector
+; through the control stack, which forces the whole dispatch dynamic.) By dropping
+; data-dependent control we keep the AST WALK purely static: dispatch is over the
+; bounded static node-tag set, only the VALUE stack `vstk` carries dynamic subject
+; values. The congruent BTA therefore keeps cnode/cst/sp STATIC, the offline mix
+; fully UNROLLS the dispatch loop, and the interpreter is BURNED AWAY — the
+; residual is the subject's straight-line computation with NO dispatch (Jones-
+; optimal for this subset). This is the "static program structure / dynamic
+; values" split working end-to-end.
+;
+; Used only by cmpe_selfapp.c (the Jones-optimality demonstration). The full
+; sint.cm is unchanged and still gates [[sint_P]]==[[p]] over the whole grammar.
+
+(def main (a0 a1 a2 a3)
+  (do
+    @PROG@
+    (anew sval  NIDS 0)
+    (anew cst   STK 0)
+    (anew cnode STK 0)
+    (anew cv0   STK 0)
+    (anew cv3   STK 0)
+    (anew vstk  STK 0)
+    (anew sid   STK 0)
+    (anew sscal STK 0)
+    (let (sp 0)
+    (let (vp 0)
+    (let (svp 0)
+    (do
+      ; bind entry params a0..a3
+      (let (eb (+ 2 (* (aref prog 1) FW)))
+       (do
+        (if (> (aref prog (+ eb 0)) 0) (aset sval (aref prog (+ eb 2)) a0) 0)
+        (if (> (aref prog (+ eb 0)) 1) (aset sval (aref prog (+ eb 3)) a1) 0)
+        (if (> (aref prog (+ eb 0)) 2) (aset sval (aref prog (+ eb 4)) a2) 0)
+        (if (> (aref prog (+ eb 0)) 3) (aset sval (aref prog (+ eb 5)) a3) 0)
+        (aset cnode sp (aref prog (+ eb 1))) (aset cst sp 0) (set sp (+ sp 1))))
+      (while (> sp 0)
+       (let (fp (- sp 1))
+        (let (off (aref cnode fp))
+         (let (state (aref cst fp))
+          (let (tag (aref prog off))
+           (do
+            ; INT
+            (if (== tag 0)
+              (do (aset vstk vp (aref prog (+ off 1))) (set vp (+ vp 1)) (set sp (- sp 1))) 0)
+            ; VAR
+            (if (== tag 1)
+              (do (aset vstk vp (aref sval (aref prog (+ off 1)))) (set vp (+ vp 1)) (set sp (- sp 1))) 0)
+            ; BINOP
+            (if (== tag 2)
+              (if (== state 0)
+                (do (aset cst fp 1) (aset cnode sp (aref prog (+ off 2))) (aset cst sp 0) (set sp (+ sp 1)))
+                (if (== state 1)
+                  (do (aset cv0 fp (aref vstk (- vp 1))) (set vp (- vp 1)) (aset cst fp 2)
+                      (aset cnode sp (aref prog (+ off 3))) (aset cst sp 0) (set sp (+ sp 1)))
+                  (let (bv (aref vstk (- vp 1)))
+                   (let (av (aref cv0 fp))
+                    (let (opc (aref prog (+ off 1)))
+                     (do (aset vstk (- vp 1) (call binop opc av bv)) (set sp (- sp 1)))))))) 0)
+            ; LET
+            (if (== tag 4)
+              (if (== state 0)
+                (do (aset cst fp 1) (aset cnode sp (aref prog (+ off 2))) (aset cst sp 0) (set sp (+ sp 1)))
+                (if (== state 1)
+                  (let (id (aref prog (+ off 1)))
+                   (let (iv (aref vstk (- vp 1)))
+                    (do (set vp (- vp 1))
+                        (aset sid svp id) (aset sscal svp (aref sval id)) (set svp (+ svp 1))
+                        (aset sval id iv) (aset cst fp 2) (aset cv0 fp id)
+                        (aset cnode sp (aref prog (+ off 3))) (aset cst sp 0) (set sp (+ sp 1)))))
+                  (let (id (aref cv0 fp))
+                   (do (set svp (- svp 1)) (aset sval id (aref sscal svp)) (set sp (- sp 1)))))) 0)
+            ; DO
+            (if (== tag 5)
+              (let (nk (aref prog (+ off 1)))
+               (if (== state 0)
+                 (if (== nk 0)
+                   (do (aset vstk vp 0) (set vp (+ vp 1)) (set sp (- sp 1)))
+                   (do (aset cv3 fp 0) (aset cst fp 1)
+                       (aset cnode sp (aref prog (+ off 2))) (aset cst sp 0) (set sp (+ sp 1))))
+                 (let (idx (aref cv3 fp))
+                  (if (== (+ idx 1) nk)
+                    (set sp (- sp 1))
+                    (do (set vp (- vp 1)) (set idx (+ idx 1)) (aset cv3 fp idx)
+                        (aset cnode sp (aref prog (+ (+ off 2) idx))) (aset cst sp 0) (set sp (+ sp 1))))))) 0)
+            ; PRINT
+            (if (== tag 11)
+              (if (== state 0)
+                (do (aset cst fp 1) (aset cnode sp (aref prog (+ off 1))) (aset cst sp 0) (set sp (+ sp 1)))
+                (do (print (aref vstk (- vp 1))) (set sp (- sp 1)))) 0)
+            0))))))
+      (aref vstk (- vp 1))
+    ))))))
+
+(def binop (op a b)
+  (if (== op 0) (+ a b) (if (== op 1) (- a b) (if (== op 2) (* a b)
+  (if (== op 3) (/ a b) (if (== op 4) (% a b) (if (== op 5) (< a b)
+  (if (== op 6) (<= a b) (if (== op 7) (> a b) (if (== op 8) (>= a b)
+  (if (== op 9) (== a b) (if (== op 10) (!= a b) (if (== op 11) (& a b)
+  (| a b))))))))))))))

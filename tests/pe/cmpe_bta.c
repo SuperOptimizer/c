@@ -159,6 +159,18 @@ static BT bt_expr(BTA *b, int fi, Expr *e){
         BT tb=bt_expr(b,fi,e->b), eb=bt_expr(b,fi,e->c);
         /* D cond => the whole if is residualized => D. Else join of branches. */
         BT r = (cc==BT_D)? BT_D : join(tb,eb);
+        if(cc==BT_D){
+            /* SOUNDNESS (congruence): with a dynamic cond, the residual executes
+             * exactly ONE branch at run time but the specializer cannot know
+             * which. So any var ASSIGNED in either branch is not statically known
+             * after the if and must be D — exactly as for a dynamic-trip WHILE.
+             * Without this, mix_offline keeps the pre-if static value of a var the
+             * residual mutates conditionally and miscompiles (verified). Only
+             * raises S->D => still monotone/sound. */
+            AsgCtx ac={b,fi};
+            collect_assigned(e->b, force_dyn_cb, &ac);
+            collect_assigned(e->c, force_dyn_cb, &ac);
+        }
         return raise_node(b,e,r);
     }
     case E_LET: {
