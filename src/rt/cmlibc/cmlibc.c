@@ -39,3 +39,4 @@
 #include "ubsan.c"
 #include "asan.c"
 #include "backtrace.c"
+#include "pgo.c"

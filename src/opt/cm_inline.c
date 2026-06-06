@@ -40,6 +40,7 @@
 #include "cm_opt_cfg.h"
 #include "cm_pass.h"
 #include "cm_passes.h"
+#include "cm_pgo.h"   // PGO USE consumer 2: hot-call-site inline bias (X7)
 
 #define CM_INLINE_THRESHOLD 16u    // callee body inst count ceiling (fixed v1)
 
@@ -230,10 +231,18 @@ cm_pass_result cm_pass_inline_run(cm_pass_ctx *ctx, cm_module *m) {
 
     for (cm_func *f = m->funcs; f; f = f->next) {
         if (!f->is_definition) continue;
+        // PGO USE (X7): a HOT caller (its profile entry count is a large fraction
+        // of the busiest function — recorded as f->hot by cm_pgo_apply BEFORE the
+        // pipeline, so it is stable across the block renumbering earlier passes
+        // do) earns a higher effective inline threshold: we inline larger callees
+        // into hot code, exactly the gcc/clang PGO win. f->hot is false in the
+        // default (no CM_PGO_USE) path, so behavior is unchanged.
+        bool caller_hot = f->hot;
         // Walk caller blocks/insts in IR order; collect-then-apply to avoid
         // mutating the list we are iterating.
         for (uint32_t bi = 0; bi < f->nblocks; bi++) {
             cm_block *b = f->blocks[bi];
+            bool block_hot = caller_hot;
             cm_inst *i = b->first;
             while (i) {
                 cm_inst *next = i->next;
@@ -255,8 +264,14 @@ cm_pass_result cm_pass_inline_run(cm_pass_ctx *ctx, cm_module *m) {
                         // limited to the v1 inlinable shape — non-inlinable shapes
                         // are left to later passes rather than erroring, so valid
                         // kernel code never fails to compile).
+                        // Hot call sites get a higher effective ceiling (PGO
+                        // bias): default 16, hot 4x. Cold-only blocks keep the
+                        // baseline. The bump only ever ENABLES more inlining of a
+                        // sound shape, never changes correctness.
+                        uint32_t eff_thresh = inline_threshold();
+                        if (block_hot) eff_thresh *= 4u;
                         bool profitable = callee->always_inline ||
-                                          (bodyn <= inline_threshold()) ||
+                                          (bodyn <= eff_thresh) ||
                                           (sites == 1u);
                         if (profitable) {
                             do_inline(f, i, callee, cret);

@@ -11,6 +11,7 @@
 #include <string.h>
 
 #include "cm_arena.h"
+#include "cm_pgo.h"
 
 // ===========================================================================
 // §9.1 — default assumption set per level (the table, verbatim).
@@ -294,6 +295,16 @@ cm_status cm_opt_run(cm_module *module, cm_opt_level lvl, cm_ub_set ub_set,
     // Bake the resolved assumption set into the module (§5.4): cm_assume_active
     // evaluates the effective per-function set, which falls back to this.
     module->assumptions = ub_set;
+
+    // --- PGO (O7 / X7) ---------------------------------------------------
+    // Both halves are INERT unless CM_PGO_GEN / CM_PGO_USE is set (env-driven),
+    // so the default path is byte-identical and self-host holds.
+    //   USE  : apply measured counts BEFORE the pipeline so hot/cold + inline
+    //          bias act on real data; keyed on pre-opt block ids.
+    //   GEN  : instrument BEFORE the pipeline; counter accesses are VOLATILE so
+    //          the optimizer never elides them and pre-opt block ids are stable.
+    cm_pgo_apply(module);
+    cm_pgo_instrument(module);
 
     cm_pass_manager pm;
     CM_TRY(cm_pm_init(&pm, module->arena));
