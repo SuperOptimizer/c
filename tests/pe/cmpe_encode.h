@@ -1,0 +1,45 @@
+/* cmpe_encode.h — encode a CMsub Program into the flat int-array "CMsub-as-data"
+ * representation (see docs/pe/ENCODING.md), and emit the matching CMsub prelude
+ * that materialises that array into a local `prog` variable.
+ *
+ * This is the bridge that lets sint.cm / mix.cm (CMsub programs that walk an
+ * encoded AST) be fed a real program: the C harness encodes p, bakes the array
+ * in as (anew prog N 0)(aset ...) text, concatenates the generic sint/mix core,
+ * and runs the result with the existing CMsub interpreter.
+ */
+#ifndef CMPE_ENCODE_H
+#define CMPE_ENCODE_H
+
+#include "cmpe.h"
+
+#define ENC_MAXP   8      /* max params per function (must match sint.cm) */
+#define ENC_FUNC_BASE 2
+#define ENC_FW (2 + ENC_MAXP)
+
+/* Tags — must match T_* in sint.cm / mix.cm and ENCODING.md. */
+enum {
+    T_INT=0, T_VAR=1, T_BINOP=2, T_IF=3, T_LET=4, T_DO=5, T_WHILE=6,
+    T_SET=7, T_ANEW=8, T_AREF=9, T_ASET=10, T_PRINT=11, T_CALL=12
+};
+
+typedef struct {
+    int64_t *data;     /* the flat encoded program (owned)   */
+    int      n;        /* number of int slots used           */
+    int      nfuncs;
+    int      entry_fid;
+    int      nids;     /* number of distinct name-ids used   */
+    /* name table: id -> source name (owned), for residual decoding */
+    char   **names;
+    int      nnames;
+} Encoded;
+
+/* Encode a Program; aborts (exit 6) if it exceeds the caps (param/arity). */
+Encoded *encode_program(Program *p);
+void     free_encoded(Encoded *e);
+
+/* Emit the CMsub prelude that builds the encoded array into local `prog`:
+ *   (anew prog N 0) (aset prog 0 v0) (aset prog 1 v1) ...
+ * Returned string is malloc'd (caller frees). `arrname` is the array var. */
+char *emit_prog_prelude(const Encoded *e, const char *arrname);
+
+#endif

@@ -1,5 +1,6 @@
 cmpe
 cmpe_harness
 cmpe_proj
+cmpe_selfcheck
 *.dSYM
 *.o

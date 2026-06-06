@@ -1,0 +1,323 @@
+; sint.cm — a SELF-INTERPRETER for CMsub, written in CMsub.
+;
+; [[sint_P]](args) == [[P]](args), where the encoded program P (see
+; docs/pe/ENCODING.md) is materialised into the local array `prog` by a prelude
+; the C harness prepends, and `args` are sint_P's own scalar parameters.
+;
+; CMsub arrays cannot cross a `call`, so this is a SINGLE-FUNCTION evaluator that
+; walks the encoded AST with an EXPLICIT control stack (no CMsub recursion). It
+; is a faithful, total transliteration of eval() in cmpe_interp.c.
+;
+; ---- runtime layout (all local arrays) ----------------------------------
+;  prog[]            : the encoded program (built by the prelude)
+;  sval[id]          : scalar value of variable name-id  (env, by id)
+;  abase[id]         : if id holds an array: heap offset of element 0, else -1
+;  alen[id]          : array length for id
+;  heap[]            : array element storage (bump-allocated by anew)
+;  cst[] / cval[]    : the control stack (parallel arrays):
+;                        cst  = a frame's *state* (which step it is on)
+;                        cnode= the node offset it is evaluating
+;                        cv0,cv1,cv3 = saved scratch (child values / indices)
+;  vstk[]            : value stack — completed sub-evaluations push here
+;  svstk[] sidstk[]  : save stack for let/param shadowing (id, old scalar,
+;                       old abase, old alen) so scopes restore on exit
+;
+; The control stack drives a small "phase machine": a frame is (re)visited with
+; a state number; based on tag+state it either pushes child frames (to evaluate
+; subexpressions) or, when children are done, pops their values from vstk and
+; produces its own result.
+;
+; This file is the Jones-optimality TEST TARGET: later mix(sint, P) should yield
+; a residual as good as P (no interpretive overhead).
+
+(def main (a0 a1 a2 a3)
+  (do
+    ; ===== the encoded program `prog` is built here by the C prelude =====
+    ; (the harness inserts (anew prog N 0)(aset prog i v)... right here)
+    @PROG@
+    ; ===== environment / heap / stacks =====
+    (anew sval  NIDS  0)
+    (anew abase NIDS  0)
+    (anew alen  NIDS  0)
+    (let (i0 0) (do (while (< i0 NIDS) (do (aset abase i0 -1) (set i0 (+ i0 1))))))
+    (anew heap  HEAP  0)
+    (let (hp 0)
+    (do
+    ; control stack
+    (anew cst   STK 0)   ; frame state
+    (anew cnode STK 0)   ; frame node offset
+    (anew cv0   STK 0)   ; scratch slot 0
+    (anew cv1   STK 0)   ; scratch slot 1
+    (anew cv3   STK 0)   ; scratch slot 2 (loop counters etc)
+    (anew vstk  STK 0)   ; value stack
+    ; save stack for scope restore (4 parallel)
+    (anew sid   STK 0)
+    (anew sscal STK 0)
+    (anew sbas  STK 0)
+    (anew slen  STK 0)
+    (let (sp 0)    ; control-stack pointer
+    (let (vp 0)    ; value-stack pointer
+    (let (svp 0)   ; save-stack pointer
+    (do
+      ; ---- bind entry params from a0..a3 (entry = main, NPARAMS params) ----
+      ; entry func record base = 2 + entry*FW ; params at +2..
+      (let (eb (+ 2 (* (aref prog 1) FW)))
+       (do
+        (if (> (aref prog (+ eb 0)) 0) (aset sval (aref prog (+ eb 2)) a0) 0)
+        (if (> (aref prog (+ eb 0)) 1) (aset sval (aref prog (+ eb 3)) a1) 0)
+        (if (> (aref prog (+ eb 0)) 2) (aset sval (aref prog (+ eb 4)) a2) 0)
+        (if (> (aref prog (+ eb 0)) 3) (aset sval (aref prog (+ eb 5)) a3) 0)
+        ; push the body of entry with state 0
+        (aset cnode sp (aref prog (+ eb 1))) (aset cst sp 0) (set sp (+ sp 1))))
+      ; ===================== the phase machine ============================
+      (while (> sp 0)
+       (let (fp (- sp 1))                 ; current frame index
+        (let (off (aref cnode fp))
+         (let (state (aref cst fp))
+          (let (tag (aref prog off))
+           (do
+            ; ---------------- T_INT ----------------
+            (if (== tag 0)
+              (do (aset vstk vp (aref prog (+ off 1))) (set vp (+ vp 1))
+                  (set sp (- sp 1))) 0)
+            ; ---------------- T_VAR ----------------
+            (if (== tag 1)
+              (do (aset vstk vp (aref sval (aref prog (+ off 1)))) (set vp (+ vp 1))
+                  (set sp (- sp 1))) 0)
+            ; ---------------- T_BINOP ----------------
+            (if (== tag 2)
+              (if (== state 0)
+                (do (aset cst fp 1)
+                    ; push b then a so a is evaluated first... we want a then b.
+                    ; push a (eval first -> popped LAST). Use order: push a, then on
+                    ; resume push b. Simpler: state machine evaluates a, then b.
+                    (aset cnode sp (aref prog (+ off 2))) (aset cst sp 0) (set sp (+ sp 1)))
+                (if (== state 1)
+                  (do (aset cv0 fp (aref vstk (- vp 1))) (set vp (- vp 1)) ; got a
+                      (aset cst fp 2)
+                      (aset cnode sp (aref prog (+ off 3))) (aset cst sp 0) (set sp (+ sp 1)))
+                  ; state 2: b on vstk top, a in cv0. Replace b's slot with the
+                  ; result (a was already popped into cv0 in state 1), pop self.
+                  (let (bv (aref vstk (- vp 1)))
+                   (let (av (aref cv0 fp))
+                    (let (opc (aref prog (+ off 1)))
+                     (do (aset vstk (- vp 1) (call binop opc av bv))
+                         (set sp (- sp 1)))))))) 0)
+            ; ---------------- T_IF ----------------
+            (if (== tag 3)
+              (if (== state 0)
+                (do (aset cst fp 1)
+                    (aset cnode sp (aref prog (+ off 1))) (aset cst sp 0) (set sp (+ sp 1)))
+                (if (== state 1)
+                  ; state 1: cond on vstk; eval the taken branch, then pop self (state 2)
+                  (let (cv (aref vstk (- vp 1)))
+                   (do (set vp (- vp 1)) (aset cst fp 2)
+                       (aset cnode sp (if cv (aref prog (+ off 2)) (aref prog (+ off 3))))
+                       (aset cst sp 0) (set sp (+ sp 1))))
+                  ; state 2: branch value on vstk is the if's value; pop self
+                  (set sp (- sp 1)))) 0)
+            ; ---------------- T_LET ----------------
+            (if (== tag 4)
+              (if (== state 0)
+                (do (aset cst fp 1)
+                    (aset cnode sp (aref prog (+ off 2))) (aset cst sp 0) (set sp (+ sp 1)))
+                (if (== state 1)
+                  ; init value on vstk; save old binding, bind, eval body
+                  (let (id (aref prog (+ off 1)))
+                   (let (iv (aref vstk (- vp 1)))
+                    (do (set vp (- vp 1))
+                        (aset sid svp id) (aset sscal svp (aref sval id))
+                        (aset sbas svp (aref abase id)) (aset slen svp (aref alen id))
+                        (set svp (+ svp 1))
+                        (aset sval id iv) (aset abase id -1)
+                        (aset cst fp 2) (aset cv0 fp id)
+                        (aset cnode sp (aref prog (+ off 3))) (aset cst sp 0) (set sp (+ sp 1)))))
+                  ; state 2: body value on vstk; restore binding, value stays
+                  (let (id (aref cv0 fp))
+                   (do (set svp (- svp 1))
+                       (aset sval  id (aref sscal svp))
+                       (aset abase id (aref sbas svp))
+                       (aset alen  id (aref slen svp))
+                       (set sp (- sp 1)))))) 0)
+            ; ---------------- T_DO ----------------
+            (if (== tag 5)
+              ; cv3 = index of next child; nkids at off+1
+              (let (nk (aref prog (+ off 1)))
+               (if (== state 0)
+                 (if (== nk 0)
+                   (do (aset vstk vp 0) (set vp (+ vp 1)) (set sp (- sp 1)))
+                   (do (aset cv3 fp 0) (aset cst fp 1)
+                       (aset cnode sp (aref prog (+ off 2))) (aset cst sp 0) (set sp (+ sp 1))))
+                 ; state 1: a child value is on vstk
+                 (let (idx (aref cv3 fp))
+                  (if (== (+ idx 1) nk)
+                    ; last child: its value is the do's value -> keep, pop self
+                    (set sp (- sp 1))
+                    ; more children: discard this value, eval next
+                    (do (set vp (- vp 1))
+                        (set idx (+ idx 1)) (aset cv3 fp idx)
+                        (aset cnode sp (aref prog (+ (+ off 2) idx))) (aset cst sp 0)
+                        (set sp (+ sp 1))))))) 0)
+            ; ---------------- T_WHILE ----------------
+            (if (== tag 6)
+              (if (== state 0)
+                (do (aset cst fp 1)
+                    (aset cnode sp (aref prog (+ off 1))) (aset cst sp 0) (set sp (+ sp 1)))
+                (if (== state 1)
+                  ; cond value on vstk
+                  (let (cv (aref vstk (- vp 1)))
+                   (do (set vp (- vp 1))
+                       (if cv
+                         (do (aset cst fp 2)
+                             (aset cnode sp (aref prog (+ off 2))) (aset cst sp 0) (set sp (+ sp 1)))
+                         ; loop done -> value 0
+                         (do (aset vstk vp 0) (set vp (+ vp 1)) (set sp (- sp 1))))))
+                  ; state 2: body done; discard its value, re-test cond
+                  (do (set vp (- vp 1)) (aset cst fp 1)
+                      (aset cnode sp (aref prog (+ off 1))) (aset cst sp 0) (set sp (+ sp 1))))) 0)
+            ; ---------------- T_SET ----------------
+            (if (== tag 7)
+              (if (== state 0)
+                (do (aset cst fp 1)
+                    (aset cnode sp (aref prog (+ off 2))) (aset cst sp 0) (set sp (+ sp 1)))
+                ; value on vstk; assign, value stays
+                (do (aset sval (aref prog (+ off 1)) (aref vstk (- vp 1)))
+                    (set sp (- sp 1)))) 0)
+            ; ---------------- T_ANEW ----------------
+            (if (== tag 8)
+              (if (== state 0)
+                (do (aset cst fp 1)
+                    (aset cnode sp (aref prog (+ off 2))) (aset cst sp 0) (set sp (+ sp 1)))
+                (if (== state 1)
+                  ; len on vstk
+                  (do (aset cv0 fp (aref vstk (- vp 1))) (set vp (- vp 1)) (aset cst fp 2)
+                      (aset cnode sp (aref prog (+ off 3))) (aset cst sp 0) (set sp (+ sp 1)))
+                  ; state 2: init on vstk, len in cv0
+                  (let (ln (aref cv0 fp))
+                   (let (iv (aref vstk (- vp 1)))
+                    (let (id (aref prog (+ off 1)))
+                     (do (set vp (- vp 1))
+                         (if (< ln 0) (set ln 0) 0)
+                         ; save old binding for scope (anew is scoped like let in body)
+                         (aset sid svp id) (aset sscal svp (aref sval id))
+                         (aset sbas svp (aref abase id)) (aset slen svp (aref alen id))
+                         (set svp (+ svp 1))
+                         (aset abase id hp) (aset alen id ln)
+                         (let (j 0) (do (while (< j ln) (do (aset heap (+ hp j) iv) (set j (+ j 1))))))
+                         (set hp (+ hp ln))
+                         (aset vstk vp 0) (set vp (+ vp 1))
+                         (set sp (- sp 1)))))))) 0)
+            ; ---------------- T_AREF ----------------
+            (if (== tag 9)
+              (if (== state 0)
+                (do (aset cst fp 1)
+                    (aset cnode sp (aref prog (+ off 2))) (aset cst sp 0) (set sp (+ sp 1)))
+                ; idx on vstk
+                (let (id (aref prog (+ off 1)))
+                 (let (ix (aref vstk (- vp 1)))
+                  (do (set vp (- vp 1))
+                      (if (& (>= ix 0) (< ix (aref alen id)))
+                        (aset vstk vp (aref heap (+ (aref abase id) ix)))
+                        (aset vstk vp 0))
+                      (set vp (+ vp 1))
+                      (set sp (- sp 1)))))) 0)
+            ; ---------------- T_ASET ----------------
+            (if (== tag 10)
+              (if (== state 0)
+                (do (aset cst fp 1)
+                    (aset cnode sp (aref prog (+ off 2))) (aset cst sp 0) (set sp (+ sp 1)))
+                (if (== state 1)
+                  (do (aset cv0 fp (aref vstk (- vp 1))) (set vp (- vp 1)) (aset cst fp 2)
+                      (aset cnode sp (aref prog (+ off 3))) (aset cst sp 0) (set sp (+ sp 1)))
+                  ; state 2: val on vstk, idx in cv0
+                  (let (id (aref prog (+ off 1)))
+                   (let (ix (aref cv0 fp))
+                    (let (vv (aref vstk (- vp 1)))
+                     (do
+                       (if (& (>= ix 0) (< ix (aref alen id)))
+                         (aset heap (+ (aref abase id) ix) vv) 0)
+                       ; value (vv) stays on vstk as result
+                       (set sp (- sp 1)))))))) 0)
+            ; ---------------- T_PRINT ----------------
+            (if (== tag 11)
+              (if (== state 0)
+                (do (aset cst fp 1)
+                    (aset cnode sp (aref prog (+ off 1))) (aset cst sp 0) (set sp (+ sp 1)))
+                ; value on vstk: emit print, keep value
+                (do (print (aref vstk (- vp 1))) (set sp (- sp 1)))) 0)
+            ; ---------------- T_CALL ----------------
+            (if (== tag 12)
+              ; off+1 fnid, off+2 nkids, off+3.. arg node offsets
+              (let (nk (aref prog (+ off 2)))
+               (if (== state 0)
+                 (if (== nk 0)
+                   (do (aset cst fp 100) 0)   ; jump straight to invoke (handled below via state>=100)
+                   (do (aset cv3 fp 0) (aset cst fp 1)
+                       (aset cnode sp (aref prog (+ off 3))) (aset cst sp 0) (set sp (+ sp 1))))
+                 (if (< state 100)
+                   ; state 1: an arg value is on vstk; stash into a temp area then next.
+                   ; We collect arg values onto the value stack already (they accumulate
+                   ; in order). cv3 counts how many collected.
+                   (let (idx (aref cv3 fp))
+                    (if (== (+ idx 1) nk)
+                      (aset cst fp 100)   ; all args on vstk (in order); invoke
+                      (do (set idx (+ idx 1)) (aset cv3 fp idx)
+                          (aset cnode sp (aref prog (+ (+ off 3) idx))) (aset cst sp 0)
+                          (set sp (+ sp 1)))))
+                   0))) 0)
+            ; T_CALL invoke phase (state>=100): the nk argument values are the top
+            ; nk entries of vstk (in order). Save callee params, bind, eval body.
+            (if (& (== tag 12) (== state 100))
+              (let (fnid (aref prog (+ off 1)))
+               (let (nk (aref prog (+ off 2)))
+                (let (fb (+ 2 (* fnid FW)))
+                 (do
+                  ; save + bind each param to the arg values (vstk top nk, in order)
+                  (let (k 0)
+                   (do (while (< k nk)
+                     (let (pid (aref prog (+ (+ fb 2) k)))
+                      (let (argv (aref vstk (+ (- vp nk) k)))
+                       (do (aset sid svp pid) (aset sscal svp (aref sval pid))
+                           (aset sbas svp (aref abase pid)) (aset slen svp (aref alen pid))
+                           (set svp (+ svp 1))
+                           (aset sval pid argv) (aset abase pid -1)
+                           (set k (+ k 1)))))) ))
+                  ; pop the nk arg values
+                  (set vp (- vp nk))
+                  ; record how many we saved so we can restore on return
+                  (aset cv0 fp nk)
+                  (aset cst fp 101)
+                  (aset cnode sp (aref prog (+ fb 1))) (aset cst sp 0) (set sp (+ sp 1)))))) 0)
+            ; T_CALL return phase (state 101): body value on vstk; restore params
+            (if (& (== tag 12) (== state 101))
+              (let (nk (aref cv0 fp))
+               (do
+                 (let (k 0)
+                  (do (while (< k nk)
+                    (do (set svp (- svp 1))
+                        (let (rid (aref sid svp))
+                         (do (aset sval  rid (aref sscal svp))
+                             (aset abase rid (aref sbas svp))
+                             (aset alen  rid (aref slen svp))))
+                        (set k (+ k 1))))))
+                 (set sp (- sp 1)))) 0)
+            0)))))) ; close while body lets
+      ; result = top of value stack
+      (aref vstk (- vp 1))
+    ))))))))
+
+; binop helper — op codes match BinOp order in cmpe.h
+(def binop (op a b)
+  (if (== op 0) (+ a b)
+  (if (== op 1) (- a b)
+  (if (== op 2) (* a b)
+  (if (== op 3) (/ a b)
+  (if (== op 4) (% a b)
+  (if (== op 5) (< a b)
+  (if (== op 6) (<= a b)
+  (if (== op 7) (> a b)
+  (if (== op 8) (>= a b)
+  (if (== op 9) (== a b)
+  (if (== op 10) (!= a b)
+  (if (== op 11) (& a b)
+  (| a b))))))))))))))
