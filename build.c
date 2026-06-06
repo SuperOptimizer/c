@@ -432,6 +432,8 @@ static const char *const OPT_ifconvert_in[] = { "src/opt/cm_ifconvert.c", nullpt
 static const char *const OPT_ifconvert_out[]= { "out/cm_ifconvert.o", nullptr };
 static const char *const OPT_egraph_in[]    = { "src/opt/cm_egraph.c", nullptr };
 static const char *const OPT_egraph_out[]   = { "out/cm_egraph.o", nullptr };
+static const char *const OPT_superopt_in[]  = { "src/opt/cm_superopt.c", nullptr };
+static const char *const OPT_superopt_out[] = { "out/cm_superopt.o", nullptr };
 // PGO instrumentation + profile use (O7 / -Omax X7). Inert unless CM_PGO_*.
 static const char *const OPT_pgo_in[]       = { "src/opt/cm_pgo.c", nullptr };
 static const char *const OPT_pgo_out[]      = { "out/cm_pgo.o", nullptr };
@@ -512,7 +514,7 @@ static const char *const CMCC_in[] = {
     "out/cm_licm.o", "out/cm_unroll.o", "out/cm_lsr.o", "out/cm_inline.o", "out/cm_globaldce.o",
     "out/cm_peephole.o", "out/cm_reassociate.o", "out/cm_jumpthread.o",
     "out/cm_tailcall.o", "out/cm_memidiom.o", "out/cm_ifconvert.o",
-    "out/cm_egraph.o", "out/cm_pgo.o",
+    "out/cm_egraph.o", "out/cm_superopt.o", "out/cm_pgo.o",
     "out/cm_cppdrv.o", "out/cm_lex.o", "out/cm_macro.o", "out/cm_ppexpr.o",
     "out/cm_directive.o", "out/cm_include.o", "out/cm_ppout.o",
     "out/libcm_support.a", nullptr,
@@ -546,7 +548,7 @@ static const char *const CMCC_argv[] = {
     "out/cm_licm.o", "out/cm_unroll.o", "out/cm_lsr.o", "out/cm_inline.o", "out/cm_globaldce.o",
     "out/cm_peephole.o", "out/cm_reassociate.o", "out/cm_jumpthread.o",
     "out/cm_tailcall.o", "out/cm_memidiom.o", "out/cm_ifconvert.o",
-    "out/cm_egraph.o", "out/cm_pgo.o",
+    "out/cm_egraph.o", "out/cm_superopt.o", "out/cm_pgo.o",
     "out/cm_cppdrv.o", "out/cm_lex.o", "out/cm_macro.o", "out/cm_ppexpr.o",
     "out/cm_directive.o", "out/cm_include.o", "out/cm_ppout.o",
     "out/libcm_support.a", "-o", "out/cmcc", nullptr,
@@ -594,7 +596,7 @@ static const char *const CMAS_argv[] = {
     "out/cm_licm.o", "out/cm_unroll.o", "out/cm_lsr.o", "out/cm_inline.o", "out/cm_globaldce.o", \
     "out/cm_peephole.o", "out/cm_reassociate.o", "out/cm_jumpthread.o", \
     "out/cm_tailcall.o", "out/cm_memidiom.o", "out/cm_ifconvert.o", \
-    "out/cm_egraph.o", "out/cm_pgo.o"
+    "out/cm_egraph.o", "out/cm_superopt.o", "out/cm_pgo.o"
 
 // cmld — the static linker (M6) + FULL LTO codegen (M8f). archive reader + linker
 // core + driver + LTO merge/opt/codegen backend.
@@ -1149,6 +1151,7 @@ CM_COMPILE_OPT_ARGV(AV_opt_tailcall, "src/opt/cm_tailcall.c", "out/cm_tailcall.o
 CM_COMPILE_OPT_ARGV(AV_opt_memidiom, "src/opt/cm_memidiom.c", "out/cm_memidiom.o");
 CM_COMPILE_OPT_ARGV(AV_opt_ifconvert,"src/opt/cm_ifconvert.c","out/cm_ifconvert.o");
 CM_COMPILE_OPT_ARGV(AV_opt_egraph,   "src/opt/cm_egraph.c",   "out/cm_egraph.o");
+CM_COMPILE_OPT_ARGV(AV_opt_superopt, "src/opt/cm_superopt.c", "out/cm_superopt.o");
 CM_COMPILE_OPT_ARGV(AV_opt_pgo,      "src/opt/cm_pgo.c",      "out/cm_pgo.o");
 
 // codegen lowering (M4): needs the full frontend + ir + codegen include surface
@@ -1326,6 +1329,7 @@ static const cm_step cm_graph[] = {
     { "opt/cm_memidiom",   OPT_memidiom_in, OPT_memidiom_out, AV_opt_memidiom, 0 },
     { "opt/cm_ifconvert",  OPT_ifconvert_in, OPT_ifconvert_out, AV_opt_ifconvert, 0 },
     { "opt/cm_egraph",     OPT_egraph_in,   OPT_egraph_out,   AV_opt_egraph,   0 },
+    { "opt/cm_superopt",   OPT_superopt_in, OPT_superopt_out, AV_opt_superopt, 0 },
     { "opt/cm_pgo",        OPT_pgo_in,      OPT_pgo_out,      AV_opt_pgo,      0 },
     // --- cmcpp binary ---
     { "bin/cmcpp",           CMCPP_in,        CMCPP_out,        CMCPP_argv,  0 },

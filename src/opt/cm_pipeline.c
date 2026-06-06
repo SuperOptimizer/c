@@ -156,6 +156,12 @@ FUNC_PASS(P_tailcall, "tailcall", CM_AN_NONE, CM_AN_NONE, cm_pass_tailcall_run);
 // level: it is a derisking prototype. Pure value rewrite; preserves CFG/DOMTREE.
 FUNC_PASS(P_egraph, "egraph", CM_AN_NONE,
           CM_AN_BIT(CM_AN_CFG) | CM_AN_BIT(CM_AN_DOMTREE), cm_pass_egraph_run);
+// X2 PROTOTYPE peephole superoptimizer. Registered so it can be appended to a
+// pipeline (or driven on a targeted input). NOT sequenced into any -O level, and
+// additionally inert unless env CM_SUPEROPT=1 is set (double default-off). Pure
+// value rewrite; preserves CFG/DOMTREE.
+FUNC_PASS(P_superopt, "superopt", CM_AN_NONE,
+          CM_AN_BIT(CM_AN_CFG) | CM_AN_BIT(CM_AN_DOMTREE), cm_pass_superopt_run);
 
 static const cm_pass *const k_all_passes[] = {
     &P_mem2reg, &P_constfold, &P_sccp, &P_instcombine, &P_simplifycfg,
@@ -164,6 +170,7 @@ static const cm_pass *const k_all_passes[] = {
     &P_adce, &P_ifconvert, &P_inline, &P_globaldce,
     &P_tailcall,
     &P_egraph,   // X3 prototype: registered, NOT sequenced into any -O level.
+    &P_superopt, // X2 prototype: registered, NOT sequenced; inert unless CM_SUPEROPT=1.
 };
 
 // Register every v1 pass once (idempotent across a fresh manager).

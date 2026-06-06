@@ -127,4 +127,17 @@
 // the default pipeline (prototype). Preserves CFG/DOMTREE (pure value rewrite).
 [[nodiscard]] cm_pass_result cm_pass_egraph_run(cm_pass_ctx *ctx, cm_func *f);
 
+// X2 PROTOTYPE — peephole SUPEROPTIMIZER (FUNC). For a short pure-integer
+// expression sub-DAG rooted at a block instruction, SEARCHES candidate
+// straight-line sequences (add/sub/mul/and/or/xor/shl-by-const/neg/not) for a
+// strictly-cheaper form and PROVES equivalence for ALL inputs by EXHAUSTIVE
+// evaluation over the complete (finite) input domain — admitted only when that
+// domain is enumerable (inputs*bits within a fixed budget); otherwise it declines
+// (sound). No sampling, no external SMT dependency. Value-preserving at
+// two's-complement wrapping semantics (no UB assumption; drops nsw/nuw; excludes
+// div/rem, out-of-range shifts, FP, memory). Gated default-OFF: runs only when
+// env CM_SUPEROPT=1; registered but NOT sequenced into any -O level (prototype).
+// Preserves CFG/DOMTREE (pure value rewrite).
+[[nodiscard]] cm_pass_result cm_pass_superopt_run(cm_pass_ctx *ctx, cm_func *f);
+
 #endif // CM_OPT_CM_PASSES_H
