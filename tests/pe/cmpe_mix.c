@@ -71,7 +71,7 @@ static void free_expr_local(Expr *e) {
 /* alias map: a let-bound pointer variable -> the name it (statically) points to,
  * built only from initializers that are literally (addr n) or a copy of another
  * such alias. Lets us resolve (setp p e) when p is a let-bound &n (singleton). */
-typedef struct { const char *var; const char *tgt; } PAlias;
+typedef struct { const char *var; const char *tgt; Expr *initexpr; } PAlias;
 typedef struct { PAlias a[64]; int n; } PAMap;
 /* the static points-to target NAME of pointer-expr p under alias map m, or NULL
  * if not a statically-known singleton (addr n) / alias-copy. */
@@ -80,6 +80,31 @@ static const char *ptr_target(Expr *p, PAMap *m){
     if(p->kind==E_ADDR) return p->name;
     if(p->kind==E_VAR){ for(int i=m->n-1;i>=0;i--) if(!strcmp(m->a[i].var,p->name)) return m->a[i].tgt; }
     return NULL;
+}
+/* RUNG 3: does pointer-expr p have a STATIC points-to SET (every leaf an
+ * (addr name), internal nodes (if c .. ..) — possibly through let-aliases)?
+ * If so, *known=true and `name` ∈ set is decided precisely. Otherwise (a
+ * computed/dynamic pointer) *known=false (caller must be conservative). This
+ * keeps a multi-target setp from spuriously claiming it assigns UNRELATED
+ * vars (e.g. the static param), which would over-residualize. */
+static bool ptr_set_targets(Expr *p, PAMap *m, const char *name, bool *known){
+    if(!p){ *known=false; return false; }
+    if(p->kind==E_ADDR){ *known=true; return strcmp(p->name,name)==0; }
+    if(p->kind==E_VAR){
+        for(int i=m->n-1;i>=0;i--) if(!strcmp(m->a[i].var,p->name)){
+            if(m->a[i].initexpr) return ptr_set_targets(m->a[i].initexpr,m,name,known);
+            *known=true; return strcmp(m->a[i].tgt,name)==0;
+        }
+        *known=false; return false;
+    }
+    if(p->kind==E_IF){
+        bool k1=false,k2=false;
+        bool t=ptr_set_targets(p->b,m,name,&k1);
+        bool e=ptr_set_targets(p->c,m,name,&k2);
+        *known = k1 && k2;            /* the WHOLE set is static only if both arms are */
+        return t || e;
+    }
+    *known=false; return false;
 }
 static bool assigns_var_m(Expr *e, const char *name, PAMap *m);
 static bool assigns_var(Expr *e, const char *name){ PAMap m={.n=0}; return assigns_var_m(e,name,&m); }
@@ -92,10 +117,16 @@ static bool assigns_var_m(Expr *e, const char *name, PAMap *m) {
     case E_LET: {
         if (assigns_var_m(e->a, name, m)) return true;
         if (strcmp(e->name, name)==0) return false;   /* inner let shadows */
-        /* track a pointer-alias binding so a later (setp p e) resolves precisely */
+        /* track a pointer-alias binding so a later (setp p e) resolves precisely.
+         * RUNG 3: also bind a MULTI-TARGET (if-of-addr) init by its expr so the
+         * static points-to SET is recoverable through the var. */
         const char *tgt = ptr_target(e->a, m);
         int saved=m->n;
-        if (tgt && m->n < (int)(sizeof m->a/sizeof m->a[0])){ m->a[m->n].var=e->name; m->a[m->n].tgt=tgt; m->n++; }
+        if (m->n < (int)(sizeof m->a/sizeof m->a[0])){
+            bool kk=false; (void)ptr_set_targets(e->a, m, "", &kk);
+            if (tgt){ m->a[m->n].var=e->name; m->a[m->n].tgt=tgt; m->a[m->n].initexpr=NULL; m->n++; }
+            else if (kk){ m->a[m->n].var=e->name; m->a[m->n].tgt=NULL; m->a[m->n].initexpr=e->a; m->n++; }
+        }
         bool r = assigns_var_m(e->b, name, m);
         m->n=saved;
         return r;
@@ -112,6 +143,11 @@ static bool assigns_var_m(Expr *e, const char *name, PAMap *m) {
         const char *tgt = ptr_target(e->a, m);
         if (tgt)
             return (strcmp(tgt,name)==0) || assigns_var_m(e->b, name, m);
+        /* RUNG 3: a multi-target (if c (addr x)(addr y)) has a STATIC points-to
+         * set — decide membership precisely so a weak update does not claim it
+         * assigns unrelated vars. */
+        { bool known=false; bool inset=ptr_set_targets(e->a, m, name, &known);
+          if (known) return inset || assigns_var_m(e->b, name, m); }
         return true;
     }
     default: break;
@@ -164,10 +200,24 @@ typedef struct {
     bool  is_static;
     int64_t sval;     /* if static */
     Expr *dexp;       /* if dynamic: residual expression (owned) */
+    /* ---- RUNG 3: MULTI-TARGET POINTERS (weak update) -------------------
+     * is_ptr distinguishes a pointer VALUE from a plain int. A SINGLETON
+     * pointer is is_static=true,is_ptr=true,sval=loc-id (rung 1/2 fast path,
+     * unchanged). A MULTI-TARGET pointer (p=(if dyn-cond (addr x) (addr y)))
+     * is is_static=false,is_ptr=true with dexp = a residual SELECT TREE whose
+     * leaves are (addr name) nodes — the points-to SET is the static set of
+     * leaf names (compile-time program structure); the SELECTION (which leaf)
+     * is dynamic and residualizes. deref/setp DISTRIBUTE over the leaves:
+     *   (deref p)  -> select-tree with each (addr n) leaf -> n's residual read
+     *   (setp p e) -> WEAK UPDATE: every leaf name forced dynamic + a residual
+     *                 select-tree of per-leaf (set n e). NO loc-id ever leaks. */
+    bool  is_ptr;     /* this SVal is a pointer (singleton or multi-target)  */
 } SVal;
 
-static SVal stat(int64_t v) { SVal s; s.is_static=true; s.sval=v; s.dexp=NULL; return s; }
-static SVal dyn(Expr *e)    { SVal s; s.is_static=false; s.sval=0; s.dexp=e;   return s; }
+static SVal stat(int64_t v) { SVal s; s.is_static=true; s.sval=v; s.dexp=NULL; s.is_ptr=false; return s; }
+static SVal dyn(Expr *e)    { SVal s; s.is_static=false; s.sval=0; s.dexp=e;   s.is_ptr=false; return s; }
+static SVal stat_ptr(int64_t lid){ SVal s=stat(lid); s.is_ptr=true; return s; }  /* singleton */
+static SVal dyn_ptr(Expr *sel)   { SVal s=dyn(sel);  s.is_ptr=true; return s; }   /* multi-target */
 
 /* coerce an SVal to a residual expression (used when residualizing).
  * Deep-COPY so every Expr node in the residual tree has exactly one owner — a
@@ -392,6 +442,72 @@ static bool force_loop_vars_dynamic(MixCtx *cx, SEnv *env, Expr *body) {
     return any;
 }
 
+/* ---- RUNG 3 multi-target pointer helpers --------------------------------
+ * A pointer SVal's "address selector" is an Expr tree whose leaves are
+ * (addr name) and whose internal nodes are (if cond t e). For a SINGLETON
+ * static pointer (stat_ptr lid) the selector is a single (addr <name(lid)>).
+ * For a multi-target pointer (dyn_ptr sel) the selector IS sel (already such
+ * a tree). The leaf NAMES are the static points-to SET; the (if cond ...)
+ * structure carries the dynamic SELECTION. */
+static Expr *ptr_selector(SEnv *env, SVal p){
+    if (p.is_static){                       /* singleton: (addr name(lid)) */
+        int i=(int)p.sval; Expr *a=mk(E_ADDR);
+        a->name = (i>=0 && i<env->n) ? sdup(env->cells[i].name) : sdup("_oob");
+        return a;
+    }
+    return copy_expr(p.dexp);               /* multi-target: the select tree */
+}
+/* distribute (deref .) over an address-selector tree: each (addr n) leaf
+ * becomes n's residual READ (env cell's current SVal coerced to an Expr),
+ * each (if c t e) stays an (if c <deref t> <deref e>). NO loc-id leaks: the
+ * residual references the pointee VARIABLES by name. */
+static Expr *deref_selector(SEnv *env, Expr *sel){
+    if (sel->kind==E_ADDR){
+        int i=senv_find(env,sel->name);
+        if (i<0 || env->cells[i].is_array) { Expr *d=mk(E_DEREF); d->a=copy_expr(sel); return d; }
+        return to_exp(env->cells[i].sv);    /* (var n) since weak-update forced it dynamic, or its const */
+    }
+    if (sel->kind==E_IF){
+        Expr *r=mk(E_IF); r->a=copy_expr(sel->a);
+        r->b=deref_selector(env,sel->b); r->c=deref_selector(env,sel->c); return r;
+    }
+    Expr *d=mk(E_DEREF); d->a=copy_expr(sel); return d;   /* unknown: residualize raw */
+}
+/* force a named env cell DYNAMIC (weak-update side effect): its static value
+ * is now unknown, so a later (var n) read residualizes. Idempotent. */
+static void force_cell_dynamic(MixCtx *cx, SEnv *env, const char *name){
+    int i=senv_find(env,name);
+    if (i<0 || env->cells[i].is_array) return;
+    if (env->cells[i].sv.is_static && !env->cells[i].went_dynamic){
+        env->cells[i].went_dynamic = true;
+        env->cells[i].sv = dyn(mk_var(name));
+        if (cx->flipped) ns_add(cx->flipped, name);
+    } else if (!env->cells[i].went_dynamic){
+        env->cells[i].went_dynamic = true;
+        env->cells[i].sv = dyn(mk_var(name));
+    }
+}
+/* distribute (setp . v) over an address-selector tree as a WEAK UPDATE: every
+ * leaf (addr n) becomes (set n v) and n is forced dynamic; (if c t e) stays
+ * (if c <store t> <store e>). The residual reflects the store; reading any
+ * target afterwards residualizes (its cell is now dynamic). */
+static Expr *setp_selector(MixCtx *cx, SEnv *env, Expr *sel, Expr *vexp){
+    if (sel->kind==E_ADDR){
+        int i=senv_find(env,sel->name);
+        if (i>=0 && !env->cells[i].is_array){
+            Expr *se=mk(E_SET); se->name=sdup(sel->name); se->a=copy_expr(vexp);
+            force_cell_dynamic(cx,env,sel->name);
+            return se;
+        }
+        Expr *d=mk(E_SETP); d->a=copy_expr(sel); d->b=copy_expr(vexp); return d;
+    }
+    if (sel->kind==E_IF){
+        Expr *r=mk(E_IF); r->a=copy_expr(sel->a);
+        r->b=setp_selector(cx,env,sel->b,vexp); r->c=setp_selector(cx,env,sel->c,vexp); return r;
+    }
+    Expr *d=mk(E_SETP); d->a=copy_expr(sel); d->b=copy_expr(vexp); return d;
+}
+
 /* ---- spec dispatch ------------------------------------------------------ */
 static Memo *get_polyvariant(ST *st, const char *fname,
                              const SVal *argvals, int nargs, int depth);
@@ -415,7 +531,7 @@ static SVal spec_st(ST *st, SEnv *env, Expr *e, int depth) {
         int i = senv_find(env, e->name);
         if (i < 0) mx_die("mix: addr of unbound variable");
         if (env->cells[i].is_array) mx_die("mix: addr of array name");
-        return stat((int64_t)i);                  /* static loc-id */
+        return stat_ptr((int64_t)i);              /* static singleton loc-id */
     }
     case E_DEREF: {
         SVal p = spec_st(st, env, e->a, depth);
@@ -424,6 +540,13 @@ static SVal spec_st(ST *st, SEnv *env, Expr *e, int depth) {
             if (i < 0 || i >= env->n) return stat(0);     /* OOB -> 0 */
             if (env->cells[i].is_array) mx_die("mix: deref of array cell");
             return env->cells[i].sv;                       /* fold OR (var x) */
+        }
+        /* RUNG 3: MULTI-TARGET pointer (dynamic selection over a static set) ->
+         * RESIDUALIZE by distributing the deref over the address-selector tree:
+         * (if c (var x) (var y)). Can't fold (selection dynamic). */
+        if (p.is_ptr){
+            Expr *r = deref_selector(env, p.dexp);
+            return dyn(r);
         }
         { Expr *d = mk(E_DEREF); d->a = to_exp(p);   /* dynamic ptr: residualize */
           return dyn(d); }
@@ -458,6 +581,20 @@ static SVal spec_st(ST *st, SEnv *env, Expr *e, int depth) {
             env->cells[i].sv = dyn(mk_var(env->cells[i].name));
             return v;
         }
+        /* RUNG 3: MULTI-TARGET pointer -> WEAK UPDATE. The static points-to
+         * SET is the selector's leaf names; the runtime selection picks ONE,
+         * but we don't know which, so CONSERVATIVELY mark EVERY target dynamic
+         * and residualize a per-leaf store distributed over the selection:
+         * (if c (set x v) (set y v)). Reading any target afterward residualizes
+         * (its cell is now dynamic). This is the soundness core. */
+        if (p.is_ptr){
+            SVal v = spec_st(st, env, e->b, depth);
+            Expr *vexp = to_exp(v);
+            Expr *store = setp_selector(cx, env, p.dexp, vexp);
+            blk_add(st->blk, store);
+            free_expr_local(vexp);
+            return v;
+        }
         { SVal v = spec_st(st, env, e->b, depth);    /* dynamic ptr: residualize */
           Expr *d = mk(E_SETP); d->a = to_exp(p); d->b = to_exp(v); return dyn(d); }
     }
@@ -478,6 +615,18 @@ static SVal spec_st(ST *st, SEnv *env, Expr *e, int depth) {
         Block tb, eb; blk_init(&tb); blk_init(&eb);
         ST stt = { cx, &tb }; SVal tv = spec_st(&stt, env, e->b, depth);
         ST ste = { cx, &eb }; SVal ev = spec_st(&ste, env, e->c, depth);
+        /* RUNG 3: if BOTH branches are POINTERS, the if's value is a MULTI-
+         * TARGET pointer. Build the address-selector (if cond <addr-tree-t>
+         * <addr-tree-e>) — the points-to SET (leaf names) is static, the
+         * selection dynamic. We do NOT residualize the int loc-ids (unsound);
+         * the deref/setp distribute over this tree by NAME. Only valid when
+         * neither branch emitted residual statements (a pure address pick). */
+        if (tv.is_ptr && ev.is_ptr && tb.n==0 && eb.n==0){
+            Expr *r = mk(E_IF); r->a = ce;
+            r->b = ptr_selector(env, tv); r->c = ptr_selector(env, ev);
+            free(tb.stmts); free(eb.stmts);
+            return dyn_ptr(r);
+        }
         Expr *te = blk_finish(&tb, to_exp(tv));
         Expr *ee = blk_finish(&eb, to_exp(ev));
         Expr *r = mk(E_IF); r->a = ce; r->b = te; r->c = ee;
