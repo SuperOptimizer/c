@@ -1,0 +1,1115 @@
+; mix_c.cm — mix_w.cm + SUBJECT CALL (multi-function self-applicability).
+;
+; ════════════════════════════════════════════════════════════════════════════
+; WHAT THIS ADDS OVER mix_w.cm — subject CALL by INLINING/UNFOLDING
+; ════════════════════════════════════════════════════════════════════════════
+; mix_w handles a single-`main` subject (INT/VAR/BINOP/IF/LET/DO/WHILE/SET/PRINT).
+; mix_c ADDS subject CALL (tag 12) — a first-order function call into a callee
+; whose body lives elsewhere in the SAME static `prog` array.
+;
+; ★ THE ENCODING CONSTRAINT (why CALL is handled INSIDE the explicit-stack machine,
+;   not by mix making a CMsub `call`): CMsub arrays cannot cross a `call`, so mix
+;   itself is one function with explicit control/value stacks (it cannot recurse via
+;   `call` because it would have to pass the `prog`/`env`/stack arrays). Therefore a
+;   SUBJECT `call f a0 a1 ...` is realized by the SAME explicit control stack the
+;   AST-walk already uses: the handler evaluates the argument subtrees (static
+;   children of the call node), binds the callee's PARAMS to those argument values,
+;   and DESCENDS into the callee body — all by pushing onto cnode/cst. It is NOT a
+;   CMsub call.
+;
+; ★ WHY cnode STAYS STATIC (The Trick over the finite function table): the call node
+;   is [12, fnid, nkids, k0off, ...]. The function-id `fnid = prog[off+1]` is part of
+;   the STATIC program STRUCTURE (it indexes the static function table). So the
+;   callee's body offset `prog[FUNC_BASE + fnid*FW + 1]`, its param count
+;   `prog[FUNC_BASE + fnid*FW + 0]`, and its param-ids `prog[FUNC_BASE + fnid*FW +
+;   2 + i]` are ALL STATIC. The handler writes ONLY these static offsets to cnode
+;   (the body offset to descend, the arg-child offsets to evaluate) — never a
+;   value-derived offset. This is The Trick applied to the finite function table:
+;   the dispatch to a callee (which function, where its body is, its params) is
+;   bounded static variation, so it stays static even when the ARGUMENT VALUES are
+;   dynamic. cnode/cst/sp stay STATIC; the 3rd projection still lands dispatch-free.
+;
+; ★ INLINE (UNFOLD) vs MEMOIZED POLYVARIANCE — the v1 choice and why: mix's
+;   explicit-stack architecture has no convenient residual-function table or memo
+;   table keyed by (fn, static-arg-tuple) — adding one would need extra arrays
+;   indexed by a dynamic key, which is exactly the kind of value-derived array index
+;   that risks poisoning the BTA. So v1 UNFOLDS every subject call at the call site:
+;   it binds the callee params to the specialized argument values (static args stay
+;   static and fold into the body; dynamic args become residual nodes) and
+;   specializes the callee BODY inline. This is SOUND (extensionally identical to the
+;   call), self-applicable (the body offset is static so cnode stays static), and
+;   POLYVARIANT in effect: each call site specializes the callee w.r.t. ITS static
+;   argument configuration. Cost: possibly larger residual (no sharing across call
+;   sites). Full memoized polyvariance (one residual function per static-arg tuple,
+;   with residual `call`s) is a later refinement.
+;
+; ★ THE PARAM BIND/UNBIND (the LET mechanism, arity-raised to N params): exactly as
+;   LET saves/restores one (eis,evl,eoff) binding via the sid/se0/se1/se2 save-stack,
+;   CALL saves/restores the callee's N param bindings around the body walk. Phase 0
+;   evaluates the N arg children (static offsets); phase 1 saves+rebinds the N params
+;   to the arg values and descends the static body offset; phase 2 restores the N
+;   saved bindings and leaves the body result on the value stack. All N saved on the
+;   shared save-stack, stack-disciplined with any LETs inside the body.
+;
+;   SUBTLETY (the arg-value-stack contract): the N evaluated args sit on the value
+;   stack at vval[vp-np .. vp-1]. We READ all N arg values into the param bindings
+;   FIRST (reading arg i from vval[vp-np+i] into the binding for param-id
+;   prog[eb+2+i]), AFTER saving the params' outer bindings, THEN pop np from the
+;   value stack. A param-id that also names an outer variable is handled by the
+;   save/restore (its outer binding is saved in phase 1, restored in phase 2) —
+;   standard lexical-scope discipline. To avoid an arg overwriting a not-yet-read
+;   param binding when params alias each other's names we snapshot all N arg
+;   (is,val) pairs into the cvarg buffer before binding.
+;
+; ★ RECURSION — SUPPORTED-SUBSET CAVEAT: because v1 UNFOLDS, a recursive subject call
+;   terminates at specialization time ONLY if the recursion is STATIC-BOUNDED — i.e.
+;   the recursion guard is a STATIC value, so the base case is reached after finitely
+;   many static unfoldings (e.g. factorial with a static n specializes to a static
+;   constant; a static-bounded recursive build specializes to a finite residual
+;   chain). A recursion whose guard is DYNAMIC would unfold forever at specialization
+;   time (the dynamic IF residualizes both branches, and the recursive call inside
+;   the residualized branch re-descends the body unboundedly). Dynamic-guarded
+;   recursion is therefore OUT OF SUBSET for the inlining v1 — it needs memoized
+;   polyvariance (a residual `call` to a specialized variant), the later refinement.
+;   This is the call analogue of mix_w's "dynamic while ALWAYS-RESIDUALIZE": there a
+;   loop is residualized; here a dynamic-recursive call would need a residual call,
+;   which the inlining strategy does not emit.
+;
+; ════════════════════════════════════════════════════════════════════════════
+; (original mix_w rationale follows)
+; ════════════════════════════════════════════════════════════════════════════
+;
+; mix_w.cm — mix_dc.cm + SUBJECT WHILE (the control-flow completion of CMsub).
+;
+; ════════════════════════════════════════════════════════════════════════════
+; WHAT THIS ADDS OVER mix_dc.cm — subject WHILE, still self-applicable
+; ════════════════════════════════════════════════════════════════════════════
+; mix_dc handles subject IF + dynamic SET keeping mix's control stack STATIC.
+; mix_w ADDS subject WHILE (tag 6) under the SAME static-structure/dynamic-
+; selection discipline, via the WHILE handler near the SET handler below.
+;
+; THE KEY DECISION (why ALWAYS-RESIDUALIZE, no static-trip unroll):
+; Unrolling a subject while requires branching mix's CONTROL FLOW on whether the
+; cond is static — i.e. on (aref vis ...), which is DYNAMIC under self-application
+; (sv/pval are dynamic in the 3rd projection). The congruent BTA forces every var
+; ASSIGNED under a dynamic-cond branch to D; an `aset cnode` in such a branch
+; therefore makes cnode=D and re-triggers the universal-encoding blowup. So — just
+; as the IF handler NEVER prunes on a value and ALWAYS emits a residual (if c t e)
+; — the WHILE handler ALWAYS emits a residual (while c b): it descends cond/body
+; ONLY at the STATIC child offsets (prog[off+1], prog[off+2]) so cnode/cst/sp never
+; receive a value-derived offset, and all dispatch decisions are on `state`
+; (STATIC). A genuinely-static-trip loop is thus not unrolled but residualized to a
+; (while ...) that runs the same number of times — extensionally identical
+; (soundness over optimization), and the SAME residual is correct over every
+; dynamic trip count. cnode/cst/sp/wstk stay STATIC; all 3 projections still land.
+;
+; THE TWO SUB-TECHNIQUES (both kept STATIC):
+;  (a) PER-LOOP residual-statement buffer. Straight-line PRINT/SET sequence into a
+;      single flat top-level `seq` (correct only for straight-line effects). A
+;      dynamic-trip while must keep its body effects NESTED inside the residual
+;      while. We save the seq base (cv2=ns) before specializing the body; the body's
+;      PRINT/SET append to seq[base..) as usual; on body completion we FOLD
+;      seq[base..ns) into a residual (do <stmts> 0) that becomes the while body, and
+;      RESET ns=base — so those statements live inside the residual while, not the
+;      flat top-level do.
+;  (b) FORCE-DYNAMIC PRE-WALK. Before specializing cond/body, a STATIC structural
+;      scan of the body subtree (worklist `wstk` over the static prog offsets) marks
+;      every body-assigned id DYNAMIC (congruence: a value computed in a 0+-trip
+;      loop is not statically valid after the loop). A previously-static id is also
+;      seeded with its pre-loop value via a top-level (set id v) so the residual
+;      carries it in. All offsets on wstk come from prog (STATIC), so wstk/wsp and
+;      thus the whole pre-walk stay STATIC.
+;
+; SUPPORTED-SUBSET CAVEAT for subject WHILE: loop-carried (body-assigned) vars must
+; be residual-VISIBLE — i.e. dynamic main PARAMS — because the force-dynamic seed
+; emits a top-level (set id v) and mix_w (like mix_dc for dynamic SET) does NOT emit
+; a residual `let` for a forced LET-local. A while whose counter/accumulator is a
+; LET-local is therefore OUT OF SUBSET (it would need a residual let, or unrolling,
+; which is not self-applicable per the decision above). Likewise an IF in STATEMENT
+; position with EFFECTFUL branches remains the pre-existing mix_dc boundary
+; (branch effects sequence into the flat seq), independent of WHILE.
+;
+; ────────────────────────────────────────────────────────────────────────────
+; (original mix_dc rationale follows)
+; ════════════════════════════════════════════════════════════════════════════
+;
+; ════════════════════════════════════════════════════════════════════════════
+; WHAT THIS ADDS OVER mix_ts.cm (the dynamic-control completion of CMsub)
+; ════════════════════════════════════════════════════════════════════════════
+; mix_ts.cm handles the STRAIGHT-LINE subset (INT VAR BINOP LET DO PRINT, static
+; SET) and self-applies cleanly (cnode/cst/sp STATIC). mix_dc.cm ADDS the three
+; DATA-DEPENDENT-CONTROL subject constructs — subject IF, subject WHILE, dynamic
+; SET — *without re-poisoning the dispatch*. The whole game is: keep mix's OWN
+; control stack (cnode/cst/sp — the AST walk) STATIC while RESIDUALIZING the
+; subject's dynamic control into the output.
+;
+; THE STATIC-STRUCTURE / DYNAMIC-SELECTION DISCIPLINE (where soundness lives):
+; The poison in mix.cm / the dropped IF was the single line
+;     (aset cnode sp (if cv (aref prog (+ off 2)) (aref prog (+ off 3))))
+; which writes a CONDITION-VALUE-derived offset (cv comes from the value stack,
+; DYNAMIC under self-application) into the CONTROL stack cnode. The monovariant
+; array BTA then forces var_bt(cnode)=D (one D write to the array taints it),
+; collapsing the entire dispatch to dynamic — the universal-encoding blowup.
+;
+; mix_dc NEVER writes a value-derived offset to cnode. Instead it uses that the
+; subject's STRUCTURE is static: the then/else child OFFSETS are
+; (aref prog (+ off 2)) and (aref prog (+ off 3)) — STATIC. So mix WALKS BOTH
+; branches at those static offsets (static-structure), and the SELECTION between
+; branches is residualized into the OUTPUT as a residual
+; `(if <res-cond> <res-then> <res-else>)`:
+;   * subject IF  : visit cond, then, else (3 pushes, all at STATIC offsets);
+;                   materialize each result to a residual node offset; EMIT a
+;                   residual IF node. The branch *selection* runs at the residual
+;                   program's run time (one branch executes then) — never via
+;                   cnode. cnode stays STATIC. A static-cond IF still yields a
+;                   correct residual `if` over the real cond — extensionally
+;                   identical, just not pruned (soundness over pruning); cnode
+;                   never sees a value.
+;   * dynamic SET : (set x v) — bind x to v's residual node offset (mark the id
+;                   dynamic) and EMIT a residual `(set x <res-v>)` sequenced as a
+;                   top-level statement. No cnode value-write.
+;   * subject WHILE (dynamic trip): force every body-assigned id DYNAMIC FIRST
+;                   (congruence — the BTA does this for mix's own whiles; we do it
+;                   for the SUBJECT while), by a STATIC structural pre-walk over
+;                   the (static) prog; then specialize cond and body at their
+;                   STATIC offsets and EMIT a residual `(while <res-cond>
+;                   <res-body>)`. No value touches cnode.
+;
+; Before/after vs the poisoning IF: BEFORE one push to cnode chose a single branch
+; via a dynamic selector (cnode := value-derived) → cnode D. AFTER both branches
+; are pushed at static offsets (cnode := static prog offset, twice) and the
+; selection is an OUTPUT node, not a control decision → cnode S. Same
+; static-structure / dynamic-value principle the arity-raised pval split uses,
+; now applied to control: branch STRUCTURE static, branch SELECTION residualized.
+;
+; THE TRICK / ARITY RAISING (inherited from mix_ts, still needed):
+;
+; ────────────────────────────────────────────────────────────────────────────
+; THE 3RD-PROJECTION WALL (what mix_sl.cm could NOT do) and THE FIX
+; ────────────────────────────────────────────────────────────────────────────
+; In the literal mix(mix,mix), the subject program `prog` is DYNAMIC (it is the
+; later run-time input of cogen). mix_sl.cm reads BOTH the program STRUCTURE
+; (node tags, child offsets, name-ids, nparams, opcodes) AND the subject's leaf
+; INT literal VALUES out of the SAME `prog` array. The monovariant BTA tracks an
+; array with a SINGLE binding-time, so the instant any leaf value is dynamic,
+; var_bt(prog)=D, hence tag=(aref prog off) is D, hence the dispatch `if (== tag
+; k)` is D and the whole AST-walk residualizes (the universal-encoding blowup).
+; PROVED by cmpe_probe model [2]: STATIC-structure / DYNAMIC-leaf prog still
+; collapses to all-D under the monovariant BTA, because the array is monolithic.
+;
+; THE FIX — ARITY RAISING / "The Trick" on the subject encoding: SPLIT the
+; subject array into two binding-time-homogeneous arrays:
+;   * prog  — the program STRUCTURE (tags, child offsets, name-ids, nparams,
+;             opcodes). STATIC in the 3rd projection: cogen dispatches on the
+;             SHAPE; the finite node-tag set 0..12 is bounded static variation
+;             (The Trick), so every `if (== tag k)` arm is statically selected.
+;   * pval  — the subject's leaf INT-literal VALUES only. DYNAMIC; they flow ONLY
+;             into the value stack `vval`, never into the control stack `cnode`.
+; The ONLY place a subject leaf value enters mix is the INT handler. By reading
+; it from `pval` (dynamic) instead of `prog` (static), `prog` and thus
+; tag/off/cnode/cst/sp stay STATIC even when the subject's values are dynamic —
+; the dispatch BURNS AWAY and mix_ts self-applies into a finite cogen. This is
+; the static-structure / dynamic-value split the spec prescribes (sub-technique
+; (b)), realized as arity raising on the partially-static subject array
+; (Romanenko/Unmix).  pval is provided by the PVAL template slot.
+;
+; ────────────────────────────────────────────────────────────────────────────
+; ORIGINAL mix_sl RATIONALE (the value-stack split, retained verbatim below)
+; ────────────────────────────────────────────────────────────────────────────
+; mix.cm specializes a FULL subject grammar (INT VAR BINOP IF LET DO PRINT SET
+; WHILE). When you self-apply it — mix_offline(mix.cm, {prog=S, sstat=S, sv=DYN})
+; — the subject's static-input VALUE (sv[id]) is DYNAMIC to the outer mix. That
+; dynamic value flows into the value stack `vval` (the cell that, for a STATIC
+; subject variable, holds its static integer). So `vval` is binding-time DYNAMIC.
+;
+; The kill: mix.cm's IF handler writes the control stack from a vval-derived value
+;     (aset cnode sp (if cv (aref prog (+ off 2)) (aref prog (+ off 3))))   ; cv from vval
+; Because the BTA is monovariant over the single array `vval`, and that array is
+; DYNAMIC, the `(if cv ...)` node is DYNAMIC, so this `(aset cnode ...)` writes a
+; DYNAMIC value into `cnode`. Congruence then forces var_bt(cnode)=D, hence every
+; `(aref cnode fp)` is D, hence `off`/`tag`/`state` are D, hence the WHOLE dispatch
+; `while` is D — and the entire 1391-node specializer RESIDUALIZES instead of
+; reducing to a compiler (the universal-encoding blowup).
+;
+; THE FIX — exactly the sint -> sint_sl move, applied to mix:
+;   Drop DATA-DEPENDENT-CONTROL subject constructs (IF over a possibly-dynamic
+;   cond, and dynamic WHILE). In the resulting straight-line subset, the control
+;   stack (cnode/cst/sp) is NEVER written with a value that depends on `vval`/`vis`
+;   contents — it is written ONLY from static `prog` offsets and constants. So the
+;   binding-time of cnode/cst/sp is a STATIC PROGRAM-POINT PROPERTY, independent of
+;   the subject's (now-dynamic) input value. `vval` carries the dynamic value, but
+;   it never reaches the dispatch. The congruent BTA keeps cnode/cst/sp/sp STATIC,
+;   the offline mix UNROLLS the AST-walk, and mix_sl REDUCES to a compiler.
+;
+; This is the same static-structure / dynamic-values split sint_sl.cm uses for its
+; control stack; here it is applied to mix's control stack so MIX self-applies.
+;
+; ────────────────────────────────────────────────────────────────────────────
+; SUPPORTED SUBSET (documented)
+;   Subject node kinds: INT, VAR, BINOP, LET, DO, PRINT, SET (static AND dynamic),
+;   IF (static OR dynamic cond), WHILE (static-trip unroll AND dynamic-trip
+;   residualize). i.e. the FULL CMsub straight-line + data-dependent-control core
+;   (calls/arrays remain out of subset, as in mix.cm).
+;   (`vis` static/dynamic is a value's binding-time as determined by the subject
+;   STRUCTURE, which is statically known — so the split is sound: a subject var
+;   bound static stays in vval, a dynamic one as an offset.)
+;
+; The on-line specialization RULES are byte-identical to mix.cm for these tags:
+;   all-static subexpr -> FOLD ; any-dynamic -> RESIDUALIZE ;
+;   static SET folds ; PRINT always residualizes (sequenced as a top-level stmt).
+;
+; SVal = parallel value stacks vis[k] (1=static), vval[k] (static int, OR residual
+; node OFFSET into `out`). Residual nodes use prog's encoding.
+; Output protocol: print op ; print rootIsStatic ; print rootValOrOff ; print out[0..op-1]
+
+(def main (a0 a1 a2 a3)
+  (do
+    @PROG@                 ; STATIC subject STRUCTURE (tags/offsets/ids/...)
+    @PVAL@                 ; DYNAMIC subject leaf INT VALUES (arity-raised split)
+    @SENV@                 ; builds (anew sstat NIDS 0)(anew sv NIDS 0)
+    (anew out OUTSZ 0)
+    (let (op 0)
+    (do
+    (anew eis    NIDS 0)   ; 1 if name-id currently static
+    (anew evl    NIDS 0)   ; static value of id (may be a DYNAMIC value when self-applied)
+    (anew eoff   NIDS 0)   ; residual node offset standing for a dynamic id
+    (anew seq    STK 0)
+    (anew cst   STK 0)
+    (anew cnode STK 0)
+    (anew cv0   STK 0)
+    (anew cv1   STK 0)
+    (anew cv3   STK 0)    ; DO: child idx
+    (anew cv2   STK 0)    ; IF: cond is-static ; WHILE: saved seq-base (ns)
+    (anew cv4   STK 0)    ; IF: cond val/off  ; WHILE: residual-cond offset
+    (anew cv5   STK 0)    ; IF: then is-static
+    (anew cv6   STK 0)    ; IF: then val/off
+    (anew vis   STK 0)
+    (anew vval  STK 0)
+    (anew sid   STK 0)     ; let-scope save: id
+    (anew se0   STK 0)     ; old eis
+    (anew se1   STK 0)     ; old evl
+    (anew se2   STK 0)     ; old eoff
+    (anew wstk  STK 0)     ; WHILE pre-walk: STATIC prog-offset worklist (force-dyn scan)
+    (anew caris STK 0)     ; CALL: snapshot of arg is-static (indexed 0..np-1)
+    (anew carvl STK 0)     ; CALL: snapshot of arg val/off (indexed 0..np-1)
+    ; mix_m2: DEDICATED CALL-handler frame-scratch (NOT shared with BINOP/IF,
+    ; which store value-stack quantities — vval, DYNAMIC — into cv1/cv4). The
+    ; monovariant array BTA merges one array's binding-time, so reusing cv1/cv4
+    ; for the CALL's CONTROL values (variant-id, residual-call offset) would taint
+    ; them DYNAMIC via the cross-handler aliasing. Separate arrays keep the CALL's
+    ; control scratch STATIC.
+    (anew ccvi  STK 0)     ; CALL: variant-id (was cv1) — CONTROL, must stay S
+    (anew ccof  STK 0)     ; CALL: residual-call node offset (was cv4) — S (op-derived)
+    ; ---- MEMOIZED POLYVARIANCE: the residual-variant table (memo) ----
+    ; mix_m2: the memo is keyed on (fnid, static-arg-PATTERN) only. THE TRICK is
+    ; applied to the key store itself: it is SPLIT into two binding-time-
+    ; homogeneous arrays — mkpat (the is-static PATTERN, STATIC, what the HIT test
+    ; compares) and mkval (the static VALUES, DYNAMIC under self-application, used
+    ; ONLY for folding into the variant body, never in a control compare). This is
+    ; the same arity-raising as the prog/pval split, now on the memo key — it is
+    ; what lets ok/vidx/miss stay STATIC so cnode stays static (3rd projection).
+    (anew mfid    STK 0)   ; variant k: callee function-id
+    (anew mkeyb   STK 0)   ; variant k: base into mkpat/mkval for its key
+    (anew mnp     STK 0)   ; variant k: callee's nparams (key width = nparams)
+    (anew mbody   STK 0)   ; variant k: residual body offset into out
+    (anew mndyn   STK 0)   ; variant k: number of residual (dynamic) params
+    (anew mparb   STK 0)   ; variant k: base into mpar for its residual param-ids
+    (anew mkpat   STK 0)   ; flat PATTERN store (STATIC): per orig-param is-static
+    (anew mkval   STK 0)   ; flat VALUE store (DYNAMIC): per orig-param static val
+    (anew mpar    STK 0)   ; flat residual-param-id store
+    (anew cmu     STK 0)   ; CALL: per-arg "param is mutated in body" (force-dyn)
+    ; ---- SUBJECT ARRAYS (mix_a): arity-raised static-handle / dynamic-contents ----
+    ; Per array name-id `id`, the STRUCTURE stays STATIC (ais/astc/alen/acb — all
+    ; written with constants or static prog offsets), while the CONTENTS live in a
+    ; separate flat `acont` store that may go DYNAMIC under self-application. This
+    ; split is The Trick on the subject array: the fold-vs-residualize decision is
+    ; an OUTPUT decision keyed on astc[id] (STATIC) and the index's is-static flag
+    ; (STATIC, derived from sstat), NEVER on a value — so cnode stays static.
+    (anew ais   NIDS 0)    ; 1 if id currently names an ARRAY (vs scalar)  [STATIC]
+    (anew astc  NIDS 0)    ; 1 if that array has STATIC, foldable contents  [STATIC]
+    (anew alen  NIDS 0)    ; declared length (static structure)            [STATIC]
+    (anew acb   NIDS 0)    ; base into acont for this id's element region  [STATIC]
+    (anew acont HEAP 0)    ; flat element store; values may be DYNAMIC      [contents]
+    (anew acois HEAP 0)    ; per-element is-static flag (parallel to acont) [STATIC]
+    (let (acp 0)           ; acont write pointer (bump allocator)
+    (let (nvar 0)          ; number of variants allocated
+    (let (mkp 0)           ; mkpat/mkval write pointer (one slot per param each)
+    (let (mpp 0)           ; mpar write pointer
+    (let (ns 0)
+    (let (sp 0)
+    (let (vp 0)
+    (let (svp 0)
+    (do
+      ; ---- bind main's params ----
+      (let (eb (+ 2 (* (aref prog 1) FW)))
+       (let (np (aref prog (+ eb 0)))
+        (let (pi 0)
+         (do (while (< pi np)
+           (let (pid (aref prog (+ (+ eb 2) pi)))
+            (do
+              (if (aref sstat pid)
+                (do (aset eis pid 1) (aset evl pid (aref sv pid)))
+                (do (aset eis pid 0)
+                    (aset out op 1) (aset out (+ op 1) pid)     ; (VAR pid)
+                    (aset eoff pid op) (set op (+ op 2))))
+              (set pi (+ pi 1)))))))))
+      ; ---- specialize main's body ----
+      (let (mb (aref prog (+ (+ 2 (* (aref prog 1) FW)) 1)))
+       (do (aset cnode sp mb) (aset cst sp 0) (set sp (+ sp 1))))
+      (while (> sp 0)
+       (let (fp (- sp 1))
+        (let (off (aref cnode fp))
+         (let (state (aref cst fp))
+          (let (tag (aref prog off))
+           (do
+            ; ===== INT =====  (payload read from pval: the arity-raised split —
+            ; structure stays in prog/STATIC, the leaf value is DYNAMIC in pval)
+            (if (== tag 0)
+              (do (aset vis vp 1) (aset vval vp (aref pval (+ off 1)))
+                  (set vp (+ vp 1)) (set sp (- sp 1))) 0)
+            ; ===== VAR =====
+            (if (== tag 1)
+              (let (id (aref prog (+ off 1)))
+               (do (if (aref eis id)
+                     (do (aset vis vp 1) (aset vval vp (aref evl id)))
+                     (do (aset vis vp 0) (aset vval vp (aref eoff id))))  ; share offset
+                   (set vp (+ vp 1)) (set sp (- sp 1)))) 0)
+            ; ===== BINOP =====
+            (if (== tag 2)
+              (if (== state 0)
+                (do (aset cst fp 1)
+                    (aset cnode sp (aref prog (+ off 2))) (aset cst sp 0) (set sp (+ sp 1)))
+                (if (== state 1)
+                  (do (aset cv0 fp (aref vis (- vp 1))) (aset cv1 fp (aref vval (- vp 1)))
+                      (set vp (- vp 1)) (aset cst fp 2)
+                      (aset cnode sp (aref prog (+ off 3))) (aset cst sp 0) (set sp (+ sp 1)))
+                  (let (opc (aref prog (+ off 1)))
+                   (if (& (aref cv0 fp) (aref vis (- vp 1)))
+                     (do (aset vval (- vp 1)
+                            (call binop opc (aref cv1 fp) (aref vval (- vp 1))))
+                         (aset vis (- vp 1) 1) (set sp (- sp 1)))
+                     (let (aoff (if (aref cv0 fp)
+                                    (do (aset out op 0) (aset out (+ op 1) (aref cv1 fp))
+                                        (let (r op) (do (set op (+ op 2)) r)))
+                                    (aref cv1 fp)))
+                      (let (boff (if (aref vis (- vp 1))
+                                     (do (aset out op 0) (aset out (+ op 1) (aref vval (- vp 1)))
+                                         (let (r op) (do (set op (+ op 2)) r)))
+                                     (aref vval (- vp 1))))
+                       (do (aset out op 2) (aset out (+ op 1) opc)
+                           (aset out (+ op 2) aoff) (aset out (+ op 3) boff)
+                           (aset vis (- vp 1) 0) (aset vval (- vp 1) op)
+                           (set op (+ op 4)) (set sp (- sp 1)))))))) ) 0)
+            ; ===== IF (data-dependent control) =====
+            ; STATIC-STRUCTURE / DYNAMIC-SELECTION: visit cond/then/else at the
+            ; STATIC child offsets (+off1/+off2/+off3) — cnode never sees a value —
+            ; then RESIDUALIZE a (if c t e) node. The selection runs in the residual.
+            (if (== tag 3)
+              (if (== state 0)
+                (do (aset cst fp 1)
+                    (aset cnode sp (aref prog (+ off 1))) (aset cst sp 0) (set sp (+ sp 1)))
+                (if (== state 1)
+                  ; save cond (vis,vval); descend THEN at static offset (+ off 2)
+                  (do (aset cv2 fp (aref vis (- vp 1))) (aset cv4 fp (aref vval (- vp 1)))
+                      (set vp (- vp 1)) (aset cst fp 2)
+                      (aset cnode sp (aref prog (+ off 2))) (aset cst sp 0) (set sp (+ sp 1)))
+                  (if (== state 2)
+                    ; save then (vis,vval); descend ELSE at static offset (+ off 3)
+                    (do (aset cv5 fp (aref vis (- vp 1))) (aset cv6 fp (aref vval (- vp 1)))
+                        (set vp (- vp 1)) (aset cst fp 3)
+                        (aset cnode sp (aref prog (+ off 3))) (aset cst sp 0) (set sp (+ sp 1)))
+                    ; state 3: else result at vp-1. Materialize c,t,e -> offsets; emit IF.
+                    (let (coff (if (aref cv2 fp)
+                                   (do (aset out op 0) (aset out (+ op 1) (aref cv4 fp))
+                                       (let (r op) (do (set op (+ op 2)) r)))
+                                   (aref cv4 fp)))
+                     (let (toff (if (aref cv5 fp)
+                                    (do (aset out op 0) (aset out (+ op 1) (aref cv6 fp))
+                                        (let (r op) (do (set op (+ op 2)) r)))
+                                    (aref cv6 fp)))
+                      (let (eoff (if (aref vis (- vp 1))
+                                     (do (aset out op 0) (aset out (+ op 1) (aref vval (- vp 1)))
+                                         (let (r op) (do (set op (+ op 2)) r)))
+                                     (aref vval (- vp 1))))
+                       (do (aset out op 3) (aset out (+ op 1) coff)
+                           (aset out (+ op 2) toff) (aset out (+ op 3) eoff)
+                           (aset vis (- vp 1) 0) (aset vval (- vp 1) op)
+                           (set op (+ op 4)) (set sp (- sp 1))))))))) 0)
+            ; ===== LET =====
+            (if (== tag 4)
+              (if (== state 0)
+                (do (aset cst fp 1)
+                    (aset cnode sp (aref prog (+ off 2))) (aset cst sp 0) (set sp (+ sp 1)))
+                (if (== state 1)
+                  (let (id (aref prog (+ off 1)))
+                   (do
+                     (aset sid svp id) (aset se0 svp (aref eis id))
+                     (aset se1 svp (aref evl id)) (aset se2 svp (aref eoff id)) (set svp (+ svp 1))
+                     (if (aref vis (- vp 1))
+                       (do (aset eis id 1) (aset evl id (aref vval (- vp 1))))
+                       (do (aset eis id 0) (aset eoff id (aref vval (- vp 1)))))
+                     (aset cv0 fp id) (set vp (- vp 1)) (aset cst fp 2)
+                     (aset cnode sp (aref prog (+ off 3))) (aset cst sp 0) (set sp (+ sp 1))))
+                  (let (id (aref cv0 fp))
+                   (do (set svp (- svp 1))
+                       (aset eis id (aref se0 svp)) (aset evl id (aref se1 svp))
+                       (aset eoff id (aref se2 svp))
+                       (set sp (- sp 1)))))) 0)
+            ; ===== DO =====
+            (if (== tag 5)
+              (let (nk (aref prog (+ off 1)))
+               (if (== state 0)
+                 (if (== nk 0)
+                   (do (aset vis vp 1) (aset vval vp 0) (set vp (+ vp 1)) (set sp (- sp 1)))
+                   (do (aset cv3 fp 0) (aset cst fp 1)
+                       (aset cnode sp (aref prog (+ off 2))) (aset cst sp 0) (set sp (+ sp 1))))
+                 (let (idx (aref cv3 fp))
+                  (if (== (+ idx 1) nk)
+                    (set sp (- sp 1))
+                    (do (set vp (- vp 1)) (set idx (+ idx 1)) (aset cv3 fp idx)
+                        (aset cnode sp (aref prog (+ (+ off 2) idx))) (aset cst sp 0)
+                        (set sp (+ sp 1))))))) 0)
+            ; ===== PRINT (always residualize) =====
+            (if (== tag 11)
+              (if (== state 0)
+                (do (aset cst fp 1)
+                    (aset cnode sp (aref prog (+ off 1))) (aset cst sp 0) (set sp (+ sp 1)))
+                (let (voff (if (aref vis (- vp 1))
+                               (do (aset out op 0) (aset out (+ op 1) (aref vval (- vp 1)))
+                                   (let (r op) (do (set op (+ op 2)) r)))
+                               (aref vval (- vp 1))))
+                 (do (aset out op 11) (aset out (+ op 1) voff)
+                     (aset seq ns op) (set ns (+ ns 1))
+                     (aset vis (- vp 1) 0) (aset vval (- vp 1) op)
+                     (set op (+ op 2)) (set sp (- sp 1))))) 0)
+            ; ===== SET (static fold OR dynamic residualize) =====
+            (if (== tag 7)
+              (if (== state 0)
+                (do (aset cst fp 1)
+                    (aset cnode sp (aref prog (+ off 2))) (aset cst sp 0) (set sp (+ sp 1)))
+                (let (id (aref prog (+ off 1)))
+                 (if (aref vis (- vp 1))
+                   ; static value -> fold the binding (no residual set)
+                   (do (aset eis id 1) (aset evl id (aref vval (- vp 1))) (set sp (- sp 1)))
+                   ; dynamic value -> emit (set id <res-v>) as a top-level stmt; the
+                   ; id becomes dynamic, future reads see a (var id) node.
+                   (let (voff (aref vval (- vp 1)))
+                    (do (aset out op 7) (aset out (+ op 1) id) (aset out (+ op 2) voff)
+                        (aset seq ns op) (set ns (+ ns 1)) (set op (+ op 3))
+                        (aset eis id 0)
+                        (aset out op 1) (aset out (+ op 1) id)   ; (var id) for later reads
+                        (aset eoff id op)
+                        (aset vis (- vp 1) 0) (aset vval (- vp 1) op)
+                        (set op (+ op 2)) (set sp (- sp 1))))))) 0)
+            ; ===== WHILE (data-dependent control) =====
+            ; ALWAYS-RESIDUALIZE (the IF discipline applied to loops). The "static
+            ; trip vs dynamic trip" decision depends on whether cond is static —
+            ; (aref vis ...) — which is DYNAMIC under self-application (sv/pval are
+            ; dynamic in the 3rd projection). Branching mix's CONTROL FLOW (the
+            ; cnode-writing arms) on that dynamic test would, by congruence (the BTA
+            ; forces vars assigned under a dynamic-cond IF to D), poison cnode → the
+            ; universal-encoding blowup. So — exactly as the IF handler NEVER prunes
+            ; on a value and ALWAYS emits a residual `(if c t e)` — the WHILE handler
+            ; ALWAYS emits a residual `(while c b)`: it descends cond/body ONLY at the
+            ; STATIC child offsets (cnode never sees a value), forces body-assigned
+            ; ids dynamic, and residualizes the loop. A genuinely-static-trip loop is
+            ; not unrolled but yields a residual `while` that runs the same number of
+            ; times — extensionally identical (soundness over optimization), and the
+            ; SAME residual is correct over every dynamic trip count.
+            ; Two sub-techniques the spec demands, both kept static:
+            ;  (a) PER-LOOP residual-stmt buffer: body PRINT/SET append to seq as
+            ;      usual; save seq base (cv2=ns) before the body, fold seq[base..ns)
+            ;      into a residual (do ...) that becomes the while body, then reset
+            ;      ns=base — so body effects nest INSIDE the residual while.
+            ;  (b) FORCE-DYNAMIC PRE-WALK: a STATIC structural scan of the body
+            ;      subtree (over the static prog offsets via wstk) marks every
+            ;      body-assigned id DYNAMIC before specializing cond/body (congruence:
+            ;      a value computed in a 0+-trip loop is not valid after it). Seeds
+            ;      each previously-static id with its pre-loop value as a top-level
+            ;      (set id v). All offsets pushed to wstk come from prog (STATIC), and
+            ;      the dispatch decisions are on `state` (STATIC), so cnode/cst/sp/wstk
+            ;      stay STATIC — the dispatch is NOT re-poisoned.
+            ; cst[fp] phases: 0 pre-walk+descend cond ; 1 materialize cond+descend
+            ;   body ; 2 assemble residual while.
+            (if (== tag 6)
+              (if (== state 0)
+                ; phase 0: FORCE-DYNAMIC PRE-WALK over the (static) body subtree, then
+                ; descend COND at the STATIC offset. No branch on any value.
+                (do
+                  (aset wstk 0 (aref prog (+ off 2))) (let (wsp 1)
+                   (do (while (> wsp 0)
+                     (let (wf (- wsp 1))
+                      (let (woff (aref wstk wf))
+                       (let (wt (aref prog woff))
+                        (do (set wsp (- wsp 1))
+                          (if (== wt 2) (do (aset wstk wsp (aref prog (+ woff 2))) (set wsp (+ wsp 1))
+                                            (aset wstk wsp (aref prog (+ woff 3))) (set wsp (+ wsp 1))) 0)
+                          (if (== wt 3) (do (aset wstk wsp (aref prog (+ woff 1))) (set wsp (+ wsp 1))
+                                            (aset wstk wsp (aref prog (+ woff 2))) (set wsp (+ wsp 1))
+                                            (aset wstk wsp (aref prog (+ woff 3))) (set wsp (+ wsp 1))) 0)
+                          (if (== wt 4) (do (aset wstk wsp (aref prog (+ woff 2))) (set wsp (+ wsp 1))
+                                            (aset wstk wsp (aref prog (+ woff 3))) (set wsp (+ wsp 1))) 0)
+                          (if (== wt 5) (let (wnk (aref prog (+ woff 1))) (let (wi 0)
+                                          (do (while (< wi wnk)
+                                            (do (aset wstk wsp (aref prog (+ (+ woff 2) wi)))
+                                                (set wsp (+ wsp 1)) (set wi (+ wi 1)))) 0))) 0)
+                          (if (== wt 6) (do (aset wstk wsp (aref prog (+ woff 1))) (set wsp (+ wsp 1))
+                                            (aset wstk wsp (aref prog (+ woff 2))) (set wsp (+ wsp 1))) 0)
+                          (if (== wt 11) (do (aset wstk wsp (aref prog (+ woff 1))) (set wsp (+ wsp 1))) 0)
+                          ; ARRAY in a loop body: an array touched inside a
+                          ; (possibly 0+-trip) residualized loop cannot keep static
+                          ; contents — the loop runs a dynamic number of times. So
+                          ; LIFT it to a residual array NOW (at the loop's scope,
+                          ; before cv2=ns is saved, so the anew lands at top level)
+                          ; and let the in-loop aref/aset residualize. Sound by the
+                          ; same congruence principle as force-dyn SET.
+                          (if (== wt 9)
+                            (let (id (aref prog (+ woff 1)))
+                             (do (if (aref astc id)
+                                   (do (aset astc id 0)
+                                     (let (lnoff op)
+                                      (do (aset out op 0) (aset out (+ op 1) (aref alen id)) (set op (+ op 2))
+                                       (let (z0 op)
+                                        (do (aset out op 0) (aset out (+ op 1) 0) (set op (+ op 2))
+                                            (aset out op 8) (aset out (+ op 1) id)
+                                            (aset out (+ op 2) lnoff) (aset out (+ op 3) z0)
+                                            (aset seq ns op) (set ns (+ ns 1)) (set op (+ op 4))))))
+                                     (let (k 0) (do (while (< k (aref alen id))
+                                       (let (voff (if 1
+                                                      (do (aset out op 0)
+                                                          (aset out (+ op 1) (aref acont (+ (aref acb id) k)))
+                                                          (let (r op) (do (set op (+ op 2)) r)))
+                                                      (aref acont (+ (aref acb id) k))))
+                                        (do
+                                         (let (koff op)
+                                          (do (aset out op 0) (aset out (+ op 1) k) (set op (+ op 2))
+                                              (aset out op 10) (aset out (+ op 1) id)
+                                              (aset out (+ op 2) koff) (aset out (+ op 3) voff)
+                                              (aset seq ns op) (set ns (+ ns 1)) (set op (+ op 4))))
+                                         (set k (+ k 1))))) 0)))
+                                   0)
+                                 (aset wstk wsp (aref prog (+ woff 2))) (set wsp (+ wsp 1))))
+                            0)
+                          (if (== wt 10)
+                            (let (id (aref prog (+ woff 1)))
+                             (do (if (aref astc id)
+                                   (do (aset astc id 0)
+                                     (let (lnoff op)
+                                      (do (aset out op 0) (aset out (+ op 1) (aref alen id)) (set op (+ op 2))
+                                       (let (z0 op)
+                                        (do (aset out op 0) (aset out (+ op 1) 0) (set op (+ op 2))
+                                            (aset out op 8) (aset out (+ op 1) id)
+                                            (aset out (+ op 2) lnoff) (aset out (+ op 3) z0)
+                                            (aset seq ns op) (set ns (+ ns 1)) (set op (+ op 4))))))
+                                     (let (k 0) (do (while (< k (aref alen id))
+                                       (let (voff (if 1
+                                                      (do (aset out op 0)
+                                                          (aset out (+ op 1) (aref acont (+ (aref acb id) k)))
+                                                          (let (r op) (do (set op (+ op 2)) r)))
+                                                      (aref acont (+ (aref acb id) k))))
+                                        (do
+                                         (let (koff op)
+                                          (do (aset out op 0) (aset out (+ op 1) k) (set op (+ op 2))
+                                              (aset out op 10) (aset out (+ op 1) id)
+                                              (aset out (+ op 2) koff) (aset out (+ op 3) voff)
+                                              (aset seq ns op) (set ns (+ ns 1)) (set op (+ op 4))))
+                                         (set k (+ k 1))))) 0)))
+                                   0)
+                                 (aset wstk wsp (aref prog (+ woff 2))) (set wsp (+ wsp 1))
+                                 (aset wstk wsp (aref prog (+ woff 3))) (set wsp (+ wsp 1))))
+                            0)
+                          (if (== wt 8) (do (aset wstk wsp (aref prog (+ woff 2))) (set wsp (+ wsp 1))
+                                            (aset wstk wsp (aref prog (+ woff 3))) (set wsp (+ wsp 1))) 0)
+                          (if (== wt 7)
+                            ; SET target: seed its current static value + mark dynamic.
+                            (let (sidw (aref prog (+ woff 1)))
+                             (do
+                               (if (aref eis sidw)
+                                 (do (aset out op 0) (aset out (+ op 1) (aref evl sidw))
+                                     (let (vo op) (do (set op (+ op 2))
+                                       (do (aset out op 7) (aset out (+ op 1) sidw) (aset out (+ op 2) vo)
+                                           (aset seq ns op) (set ns (+ ns 1)) (set op (+ op 3))))))
+                                 0)
+                               (aset out op 1) (aset out (+ op 1) sidw)
+                               (aset eoff sidw op) (aset eis sidw 0) (set op (+ op 2))
+                               (aset wstk wsp (aref prog (+ woff 2))) (set wsp (+ wsp 1))))
+                            0)))))) 0))
+                  ; save seq base; descend cond -> phase 1.
+                  (aset cv2 fp ns) (aset cst fp 1)
+                  (aset cnode sp (aref prog (+ off 1))) (aset cst sp 0) (set sp (+ sp 1)))
+                (if (== state 1)
+                  ; phase 1: cond result at vp-1. Materialize to res offset (cv4).
+                  ; Descend BODY at the STATIC offset -> phase 2.
+                  (let (cf (if (aref vis (- vp 1))
+                               (do (aset out op 0) (aset out (+ op 1) (aref vval (- vp 1)))
+                                   (let (r op) (do (set op (+ op 2)) r)))
+                               (aref vval (- vp 1))))
+                   (do (aset cv4 fp cf) (set vp (- vp 1)) (aset cst fp 2)
+                       (aset cnode sp (aref prog (+ off 2))) (aset cst sp 0) (set sp (+ sp 1))))
+                  ; phase 2: assemble residual while. body value at vp-1 (discard).
+                  ; seq[cv2..ns) are body stmts -> fold into a residual (do ...).
+                  (let (base (aref cv2 fp))
+                   (let (nb (- ns base))
+                    (do (set vp (- vp 1))
+                      (let (bodyoff
+                             (if (== nb 0)
+                               (do (aset out op 0) (aset out (+ op 1) 0)
+                                   (let (r op) (do (set op (+ op 2)) r)))
+                               (let (dh op)
+                                (do (aset out dh 5) (aset out (+ dh 1) (+ nb 1))
+                                    (let (k 0) (do (while (< k nb)
+                                       (do (aset out (+ (+ dh 2) k) (aref seq (+ base k))) (set k (+ k 1)))) 0))
+                                    (set op (+ (+ dh 2) (+ nb 1)))
+                                    (aset out (+ (+ dh 2) nb) op)
+                                    (aset out op 0) (aset out (+ op 1) 0) (set op (+ op 2))
+                                    dh))))
+                       (do
+                         (set ns base)
+                         (aset out op 6) (aset out (+ op 1) (aref cv4 fp)) (aset out (+ op 2) bodyoff)
+                         (aset seq ns op) (set ns (+ ns 1)) (set op (+ op 3))
+                         (aset vis vp 1) (aset vval vp 0) (set vp (+ vp 1))
+                         (set sp (- sp 1)))))))) ) 0)
+            ; ===== CALL (subject call by MEMOIZED POLYVARIANCE) =====
+            ; node = [12, fnid, nkids, k0off, ...]. fnid is STATIC structure -> the
+            ; callee's body offset / nparams / param-ids (function table) are STATIC.
+            ;
+            ; Instead of INLINING the callee body at the call site (mix_c), mix_m emits
+            ; ONE residual function per (fnid, static-arg-tuple) configuration and a
+            ; residual `(call variant_id dynamic-args)`. A MEMO (parallel arrays mfid/
+            ; mkey/mbody/...) keyed on (fnid, static-arg fingerprint) caches variants;
+            ; a repeated config reuses the existing variant. RECURSION TERMINATES
+            ; because the variant is RECORDED in the memo BEFORE its body is
+            ; specialized, so a recursive self-call with the same static config HITS
+            ; the in-progress variant and emits a residual call to it (no re-descent).
+            ;
+            ; phases (cst[fp]): 0 start ; 1 args collected -> memo lookup, emit the
+            ;   residual call node, and on a MISS allocate+record the variant and
+            ;   descend its body ; 2 (miss only) body done -> fold variant body, store,
+            ;   restore param bindings, push the residual call value.
+            ; per-frame scratch: cv3=arg idx ; cv0=np ; cv1=variant-id ;
+            ;   cv2=saved seq base (ns) ; cv4=residual-call node offset ; cv5=ndyn.
+            (if (== tag 12)
+              (let (nk (aref prog (+ off 2)))
+               (if (== state 0)
+                 (if (== nk 0)
+                   ; zero-arg call: nothing to evaluate; jump straight to phase 1
+                   ; with the (empty) arg snapshot already in place.
+                   (do (aset cv3 fp -1) (aset cst fp 1))
+                   ; >=1 arg: evaluate arg 0 first.
+                   (do (aset cv3 fp 0) (aset cst fp 1)
+                       (aset cnode sp (aref prog (+ (+ off 3) 0))) (aset cst sp 0) (set sp (+ sp 1))))
+                 (if (== state 1)
+                   (let (idx (aref cv3 fp))
+                    (if (== (+ idx 1) nk)
+                      ; ---- all nk args evaluated: MEMO LOOKUP + emit residual call ----
+                      (let (fid (aref prog (+ off 1)))
+                       (let (eb (+ 2 (* fid FW)))
+                        (let (np (aref prog (+ eb 0)))
+                         (do
+                           ; snapshot the np arg (is,val) pairs (positional on value stk)
+                           (let (i 0) (do (while (< i np)
+                             (do (aset caris i (aref vis (+ (- vp np) i)))
+                                 (aset carvl i (aref vval (+ (- vp np) i)))
+                                 (set i (+ i 1)))) 0))
+                           (set vp (- vp np))           ; pop args
+                           ; mutated-param pre-scan: a param the callee body assigns via
+                           ; (set pid ...) must be a RESIDUAL (dynamic) param even when
+                           ; its arg is static (it would otherwise fold a value the body
+                           ; mutates). cmu[i]=1 marks such params. STATIC scan over prog.
+                           (let (i 0) (do (while (< i np) (do (aset cmu i 0) (set i (+ i 1)))) 0))
+                           (aset wstk 0 (aref prog (+ eb 1))) (let (wsp 1)
+                            (do (while (> wsp 0)
+                              (let (wf (- wsp 1))
+                               (let (woff (aref wstk wf))
+                                (let (wt (aref prog woff))
+                                 (do (set wsp (- wsp 1))
+                                   (if (== wt 2) (do (aset wstk wsp (aref prog (+ woff 2))) (set wsp (+ wsp 1))
+                                                     (aset wstk wsp (aref prog (+ woff 3))) (set wsp (+ wsp 1))) 0)
+                                   (if (== wt 3) (do (aset wstk wsp (aref prog (+ woff 1))) (set wsp (+ wsp 1))
+                                                     (aset wstk wsp (aref prog (+ woff 2))) (set wsp (+ wsp 1))
+                                                     (aset wstk wsp (aref prog (+ woff 3))) (set wsp (+ wsp 1))) 0)
+                                   (if (== wt 4) (do (aset wstk wsp (aref prog (+ woff 2))) (set wsp (+ wsp 1))
+                                                     (aset wstk wsp (aref prog (+ woff 3))) (set wsp (+ wsp 1))) 0)
+                                   (if (== wt 5) (let (wnk (aref prog (+ woff 1))) (let (wi 0)
+                                                   (do (while (< wi wnk)
+                                                     (do (aset wstk wsp (aref prog (+ (+ woff 2) wi)))
+                                                         (set wsp (+ wsp 1)) (set wi (+ wi 1)))) 0))) 0)
+                                   (if (== wt 6) (do (aset wstk wsp (aref prog (+ woff 1))) (set wsp (+ wsp 1))
+                                                     (aset wstk wsp (aref prog (+ woff 2))) (set wsp (+ wsp 1))) 0)
+                                   (if (== wt 11) (do (aset wstk wsp (aref prog (+ woff 1))) (set wsp (+ wsp 1))) 0)
+                                   (if (== wt 12) (let (cnk (aref prog (+ woff 2))) (let (wi 0)
+                                                    (do (while (< wi cnk)
+                                                      (do (aset wstk wsp (aref prog (+ (+ woff 3) wi)))
+                                                          (set wsp (+ wsp 1)) (set wi (+ wi 1)))) 0))) 0)
+                                   (if (== wt 8) (do (aset wstk wsp (aref prog (+ woff 2))) (set wsp (+ wsp 1))
+                                                     (aset wstk wsp (aref prog (+ woff 3))) (set wsp (+ wsp 1))) 0)
+                                   (if (== wt 9) (do (aset wstk wsp (aref prog (+ woff 2))) (set wsp (+ wsp 1))) 0)
+                                   (if (== wt 10) (do (aset wstk wsp (aref prog (+ woff 2))) (set wsp (+ wsp 1))
+                                                      (aset wstk wsp (aref prog (+ woff 3))) (set wsp (+ wsp 1))) 0)
+                                   (if (== wt 7)
+                                     (let (sidw (aref prog (+ woff 1)))
+                                      (do (let (i 0) (do (while (< i np)
+                                            (do (if (== (aref prog (+ (+ eb 2) i)) sidw) (aset cmu i 1) 0)
+                                                (set i (+ i 1)))) 0))
+                                          (aset wstk wsp (aref prog (+ woff 2))) (set wsp (+ wsp 1))))
+                                     0)))))) 0))
+                           ; argdyn[i] = (arg dynamic) OR (param mutated). The residual
+                           ; param list / residual-call args use this; the static key
+                           ; records (is-static,val) for EVERY param (so distinct static
+                           ; configs get distinct variants — soundness over sharing).
+                           ; ---- MEMO SEARCH over the bounded variant set ----
+                           (let (vidx -1)
+                            (do
+                              (let (vk 0) (do (while (< vk nvar)
+                                (do
+                                  ; ── PATTERN-KEYED HIT TEST (mix_m2): key on
+                                  ; (fnid, caris-pattern) ONLY. Compare per-arg
+                                  ; is-static flags (caris[i] — STATIC, derived
+                                  ; from vis/sstat written with constants) but NOT
+                                  ; the static VALUE (carvl[i], which under
+                                  ; self-application IS the outer dynamic input).
+                                  ; Dropping the carvl compare keeps ok/vidx/miss
+                                  ; STATIC, so the MISS-arm (aset cnode ..) is a
+                                  ; control write under a STATIC cond → cnode stays
+                                  ; static and the literal 3rd projection lands.
+                                  (if (& (== (aref mfid vk) fid) (== (aref mnp vk) np))
+                                    (let (kb (aref mkeyb vk)) (let (ok 1) (let (i 0)
+                                      (do (while (< i np)
+                                        (do (if (== (aref mkpat (+ kb i)) (aref caris i))
+                                              0
+                                              (set ok 0))
+                                            (set i (+ i 1))))
+                                       (if (& ok (== vidx -1)) (set vidx vk) 0)))))
+                                    0)
+                                  (set vk (+ vk 1)))) 0))
+                              ; compute ndyn + emit the residual (call vidx ndyn args...)
+                              ; node. For a MISS vidx is set to nvar below; the node uses
+                              ; that id and the variant is allocated to match.
+                              (let (miss (== vidx -1))
+                               (do (if miss (set vidx nvar) 0)
+                                (let (ndyn 0)
+                                 (do (let (i 0) (do (while (< i np)
+                                       (do (if (| (== (aref caris i) 0) (aref cmu i)) (set ndyn (+ ndyn 1)) 0)
+                                           (set i (+ i 1)))) 0))
+                                     ; emit residual call node header [12, vidx, ndyn]
+                                     ; then reserve ndyn arg-offset slots; fill them next.
+                                     (aset ccof fp op)
+                                     (aset out op 12) (aset out (+ op 1) vidx) (aset out (+ op 2) ndyn)
+                                     (set op (+ (+ op 3) ndyn))
+                                     (let (kk 0) (let (i 0)
+                                       (do (while (< i np)
+                                         (do (if (| (== (aref caris i) 0) (aref cmu i))
+                                               (do
+                                                 (if (aref caris i)
+                                                   (do (aset out op 0) (aset out (+ op 1) (aref carvl i))
+                                                       (aset out (+ (+ (aref ccof fp) 3) kk) op) (set op (+ op 2)))
+                                                   (aset out (+ (+ (aref ccof fp) 3) kk) (aref carvl i)))
+                                                 (set kk (+ kk 1)))
+                                               0)
+                                             (set i (+ i 1)))) 0)))
+                                     (aset cv5 fp ndyn)
+                                     (if miss
+                                       ; ---- MISS: allocate + RECORD variant BEFORE specializing ----
+                                       (do
+                                         (aset mfid nvar fid) (aset mnp nvar np)
+                                         (aset mkeyb nvar mkp) (aset mndyn nvar ndyn) (aset mparb nvar mpp)
+                                         (let (i 0) (do (while (< i np)
+                                           (do (aset mkpat (+ mkp i) (aref caris i))        ; PATTERN (static)
+                                               (aset mkval (+ mkp i) (if (aref caris i) (aref carvl i) 0)) ; VALUE (dyn)
+                                               (if (| (== (aref caris i) 0) (aref cmu i))
+                                                 (do (aset mpar mpp (aref prog (+ (+ eb 2) i))) (set mpp (+ mpp 1)))
+                                                 0)
+                                               (set i (+ i 1)))) 0))
+                                         (set mkp (+ mkp np))
+                                         (set nvar (+ nvar 1))
+                                         ; save+rebind params for the variant body walk:
+                                         ; static-unmutated arg -> folded static; otherwise
+                                         ; -> residual param bound to a (var pid) node.
+                                         (let (i 0) (do (while (< i np)
+                                           (let (pid (aref prog (+ (+ eb 2) i)))
+                                            (do
+                                              (aset sid svp pid) (aset se0 svp (aref eis pid))
+                                              (aset se1 svp (aref evl pid)) (aset se2 svp (aref eoff pid))
+                                              (set svp (+ svp 1))
+                                              (if (& (aref caris i) (== (aref cmu i) 0))
+                                                (do (aset eis pid 1) (aset evl pid (aref carvl i)))
+                                                (do (aset eis pid 0)
+                                                    (aset out op 1) (aset out (+ op 1) pid)
+                                                    (aset eoff pid op) (set op (+ op 2))))
+                                              (set i (+ i 1))))) 0))
+                                         (aset cv0 fp np) (aset ccvi fp vidx) (aset cv2 fp ns)
+                                         (aset cst fp 2)
+                                         (aset cnode sp (aref prog (+ eb 1))) (aset cst sp 0) (set sp (+ sp 1)))
+                                       ; ---- HIT: just push the residual call value ----
+                                       (do (aset vis vp 0) (aset vval vp (aref ccof fp)) (set vp (+ vp 1))
+                                           (set sp (- sp 1))))))))))))))
+                      ; more args: evaluate next (value of just-finished arg stays on stk)
+                      (do (set idx (+ idx 1)) (aset cv3 fp idx)
+                          (aset cnode sp (aref prog (+ (+ off 3) idx))) (aset cst sp 0)
+                          (set sp (+ sp 1)))))
+                   ; ---- state 2 (MISS only): variant body result at vp-1 ----
+                   ; fold seq[cv2..ns) + body value into a residual (do ...) body node,
+                   ; store as the variant's mbody; reset ns; restore param bindings;
+                   ; push the residual-call node value.
+                   (let (fid (aref prog (+ off 1)))
+                    (let (eb (+ 2 (* fid FW)))
+                     (let (np (aref cv0 fp))
+                      (let (vidx (aref ccvi fp))
+                       (let (base (aref cv2 fp))
+                        (let (nb (- ns base))
+                         (do
+                           ; materialize body root value to an offset
+                           (let (rvoff (if (aref vis (- vp 1))
+                                           (do (aset out op 0) (aset out (+ op 1) (aref vval (- vp 1)))
+                                               (let (r op) (do (set op (+ op 2)) r)))
+                                           (aref vval (- vp 1))))
+                            (let (bodyoff
+                                   (if (== nb 0)
+                                     rvoff
+                                     (let (dh op)
+                                      (do (aset out dh 5) (aset out (+ dh 1) (+ nb 1))
+                                          (let (k 0) (do (while (< k nb)
+                                             (do (aset out (+ (+ dh 2) k) (aref seq (+ base k))) (set k (+ k 1)))) 0))
+                                          (aset out (+ (+ dh 2) nb) rvoff)
+                                          (set op (+ (+ dh 2) (+ nb 1)))
+                                          dh))))
+                             (do
+                               (aset mbody vidx bodyoff)
+                               (set ns base)
+                               (set vp (- vp 1))           ; discard body value
+                               ; restore param bindings (reverse order)
+                               (let (i 0)
+                                (do (while (< i np)
+                                  (let (j (- (- np 1) i))
+                                   (let (pid (aref prog (+ (+ eb 2) j)))
+                                    (do (set svp (- svp 1))
+                                        (aset eis pid (aref se0 svp)) (aset evl pid (aref se1 svp))
+                                        (aset eoff pid (aref se2 svp))
+                                        (set i (+ i 1)))))) 0))
+                               ; push the residual call as this call's value
+                               (aset vis vp 0) (aset vval vp (aref ccof fp)) (set vp (+ vp 1))
+                               (set sp (- sp 1)))))))))))))) ) 0)
+            ; ===== ANEW (subject array allocation) =====
+            ; node = [8, nameid, lenoff, initoff]. LEN is read DIRECTLY from the
+            ; STATIC prog structure (prog[lenoff+1]) — the declared length is static
+            ; STRUCTURE (a property known to cogen), NOT an evaluated value. Reading
+            ; it from the value stack would route it through the INT handler / pval
+            ; (DYNAMIC under self-application) and poison `alen`, collapsing the
+            ; dispatch. So the len child is NOT descended; it must be an INT literal
+            ; (a dynamic-length array is OUT OF SUBSET). INIT *is* descended: its
+            ; STRUCTURAL is-static flag (vis) decides fold vs lift (an OUTPUT
+            ; decision), while its VALUE (vval, dynamic) becomes the element content.
+            ; phases: 0 descend init ; 1 allocate.
+            (if (== tag 8)
+              (if (== state 0)
+                (do (aset cst fp 1)
+                    (aset cnode sp (aref prog (+ off 3))) (aset cst sp 0) (set sp (+ sp 1)))
+                ; state 1: init result at vp-1. Allocate the array for `id`.
+                (let (id (aref prog (+ off 1)))
+                 (let (ln (aref prog (+ (aref prog (+ off 2)) 1)))   ; STATIC length
+                  (do
+                    (aset ais id 1) (aset alen id ln) (aset acb id acp)
+                    (if (aref vis (- vp 1))
+                      ; STATIC-structure init -> foldable static-content array.
+                      ; (iv is the element VALUE; under self-application it is the
+                      ;  DYNAMIC pval — stored as content, structurally tracked.)
+                      (let (iv (aref vval (- vp 1)))
+                       (do (aset astc id 1)
+                           (let (k 0) (do (while (< k ln)
+                             (do (aset acont (+ acp k) iv) (aset acois (+ acp k) 1)
+                                 (set k (+ k 1)))) 0))))
+                      ; DYNAMIC-structure init -> LIFT now: emit (anew id ln <res-init>)
+                      ; as a statement; the array is residual, contents untracked.
+                      (let (ioff (aref vval (- vp 1)))
+                       (do (aset astc id 0)
+                           (let (lnoff op)
+                            (do (aset out op 0) (aset out (+ op 1) ln) (set op (+ op 2))
+                                (aset out op 8) (aset out (+ op 1) id)
+                                (aset out (+ op 2) lnoff) (aset out (+ op 3) ioff)
+                                (aset seq ns op) (set ns (+ ns 1)) (set op (+ op 4)))))))
+                    (set acp (+ acp ln))
+                    ; ANEW returns 0 (static) on the value stack.
+                    (aset vis (- vp 1) 1) (aset vval (- vp 1) 0)
+                    (set sp (- sp 1)))))) 0)
+            ; ===== AREF (subject array read) =====
+            ; node = [9, nameid, idxoff]. phases: 0 descend idx ; 1 read/emit.
+            ; FOLD only when astc[id]=1 AND idx is STATIC (an OUTPUT decision on
+            ; STATIC quantities). Otherwise LIFT (if still static) and residualize
+            ; a (aref id <res-idx>). A dynamic index makes contents untrackable ->
+            ; the array is lifted, contents go dynamic (congruence).
+            (if (== tag 9)
+              (if (== state 0)
+                (do (aset cst fp 1)
+                    (aset cnode sp (aref prog (+ off 2))) (aset cst sp 0) (set sp (+ sp 1)))
+                (let (id (aref prog (+ off 1)))
+                 ; FOLD requires (a) static-content array AND (b) a LITERAL index —
+                 ; the index VALUE must be STATIC STRUCTURE (read from prog), not the
+                 ; value stack (which holds the DYNAMIC pval under self-application).
+                 ; A non-literal index can't be used to index acont at spec time, so
+                 ; it residualizes. This keeps the fold decision on STATIC quantities
+                 ; (astc, the idx-child TAG) — never on a value — so cnode stays static.
+                 (let (ixc (aref prog (+ off 2)))
+                  (if (& (aref astc id) (== (aref prog ixc) 0))
+                   ; STATIC fold: index is a literal -> read its value from prog.
+                   (let (k (aref prog (+ ixc 1)))
+                    (let (ln (aref alen id))
+                     (if (& (>= k 0) (< k ln))
+                       ; element is STRUCTURALLY static (astc=1 invariant) -> vis=1;
+                       ; its VALUE (acont) is the arity-raised dynamic content -> vval.
+                       (do (aset vis (- vp 1) 1)
+                           (aset vval (- vp 1) (aref acont (+ (aref acb id) k)))
+                           (set sp (- sp 1)))
+                       (do (aset vis (- vp 1) 1) (aset vval (- vp 1) 0) (set sp (- sp 1))))))
+                   ; RESIDUALIZE: lift a still-static array, materialize idx, emit aref.
+                   (do (if (aref astc id)
+                         ; ---- LIFT a static array to a residual array ----
+                         ; emit (anew id len 0) then per-element (aset id k v) to
+                         ; reconstruct current tracked contents; mark astc=0. All
+                         ; indices/offsets here are STATIC (id, alen, acb, k) so this
+                         ; lift is a pure OUTPUT emission — cnode never touched.
+                         (do (aset astc id 0)
+                           (let (lnoff op)
+                            (do (aset out op 0) (aset out (+ op 1) (aref alen id)) (set op (+ op 2))
+                             (let (z0 op)
+                              (do (aset out op 0) (aset out (+ op 1) 0) (set op (+ op 2))
+                                  (aset out op 8) (aset out (+ op 1) id)
+                                  (aset out (+ op 2) lnoff) (aset out (+ op 3) z0)
+                                  (aset seq ns op) (set ns (+ ns 1)) (set op (+ op 4))))))
+                           (let (k 0) (do (while (< k (aref alen id))
+                             (let (voff (if 1
+                                            (do (aset out op 0)
+                                                (aset out (+ op 1) (aref acont (+ (aref acb id) k)))
+                                                (let (r op) (do (set op (+ op 2)) r)))
+                                            (aref acont (+ (aref acb id) k))))
+                              (do
+                               (let (koff op)
+                                (do (aset out op 0) (aset out (+ op 1) k) (set op (+ op 2))
+                                    (aset out op 10) (aset out (+ op 1) id)
+                                    (aset out (+ op 2) koff) (aset out (+ op 3) voff)
+                                    (aset seq ns op) (set ns (+ ns 1)) (set op (+ op 4))))
+                               (set k (+ k 1))))) 0)))
+                         0)
+                       (let (ioff (if (aref vis (- vp 1))
+                                      (do (aset out op 0) (aset out (+ op 1) (aref vval (- vp 1)))
+                                          (let (r op) (do (set op (+ op 2)) r)))
+                                      (aref vval (- vp 1))))
+                        (do (aset out op 9) (aset out (+ op 1) id) (aset out (+ op 2) ioff)
+                            (aset vis (- vp 1) 0) (aset vval (- vp 1) op)
+                            (set op (+ op 3)) (set sp (- sp 1))))))))) 0)
+            ; ===== ASET (subject array write) =====
+            ; node = [10, nameid, idxoff, valoff]. phases: 0 idx ; 1 save idx,
+            ; descend val ; 2 store/emit. FOLD only when astc[id]=1 AND idx STATIC
+            ; AND val STATIC. Else LIFT and residualize (aset id <ri> <rv>).
+            (if (== tag 10)
+              (if (== state 0)
+                (do (aset cst fp 1)
+                    (aset cnode sp (aref prog (+ off 2))) (aset cst sp 0) (set sp (+ sp 1)))
+                (if (== state 1)
+                  (do (aset cv0 fp (aref vis (- vp 1))) (aset cv1 fp (aref vval (- vp 1)))
+                      (set vp (- vp 1)) (aset cst fp 2)
+                      (aset cnode sp (aref prog (+ off 3))) (aset cst sp 0) (set sp (+ sp 1)))
+                  ; state 2: val at vp-1; saved idx (vis,vval) in cv0/cv1.
+                  (let (id (aref prog (+ off 1)))
+                   ; FOLD requires (a) static-content array, (b) a LITERAL index
+                   ; (value read from prog STRUCTURE, not the dynamic value stack),
+                   ; AND (c) a structurally-static VALUE (vis). The stored content
+                   ; VALUE itself flows from vval (DYNAMIC pval under self-app) into
+                   ; acont — acois=1 records it as structurally tracked. The decision
+                   ; is on STATIC quantities (astc, idx TAG, vis) -> cnode stays static.
+                   (let (ixc (aref prog (+ off 2)))
+                    (if (& (aref astc id) (& (== (aref prog ixc) 0) (aref vis (- vp 1))))
+                     ; STATIC fold: literal index -> read value from prog.
+                     (let (k (aref prog (+ ixc 1)))
+                      (let (ln (aref alen id))
+                       (do (if (& (>= k 0) (< k ln))
+                             (do (aset acont (+ (aref acb id) k) (aref vval (- vp 1)))
+                                 (aset acois (+ (aref acb id) k) 1))
+                             0)
+                           ; value of aset is val (already at vp-1) -> leave it.
+                           (set sp (- sp 1)))))
+                     ; RESIDUALIZE: lift still-static array; emit (aset id ri rv).
+                     ; The aset is a statement-effect -> sequence into seq. Its VALUE
+                     ; (val) stays on the value stack as the residual val node.
+                     (do (if (aref astc id)
+                         ; ---- LIFT a static array to a residual array ----
+                         ; emit (anew id len 0) then per-element (aset id k v) to
+                         ; reconstruct current tracked contents; mark astc=0. All
+                         ; indices/offsets here are STATIC (id, alen, acb, k) so this
+                         ; lift is a pure OUTPUT emission — cnode never touched.
+                         (do (aset astc id 0)
+                           (let (lnoff op)
+                            (do (aset out op 0) (aset out (+ op 1) (aref alen id)) (set op (+ op 2))
+                             (let (z0 op)
+                              (do (aset out op 0) (aset out (+ op 1) 0) (set op (+ op 2))
+                                  (aset out op 8) (aset out (+ op 1) id)
+                                  (aset out (+ op 2) lnoff) (aset out (+ op 3) z0)
+                                  (aset seq ns op) (set ns (+ ns 1)) (set op (+ op 4))))))
+                           (let (k 0) (do (while (< k (aref alen id))
+                             (let (voff (if 1
+                                            (do (aset out op 0)
+                                                (aset out (+ op 1) (aref acont (+ (aref acb id) k)))
+                                                (let (r op) (do (set op (+ op 2)) r)))
+                                            (aref acont (+ (aref acb id) k))))
+                              (do
+                               (let (koff op)
+                                (do (aset out op 0) (aset out (+ op 1) k) (set op (+ op 2))
+                                    (aset out op 10) (aset out (+ op 1) id)
+                                    (aset out (+ op 2) koff) (aset out (+ op 3) voff)
+                                    (aset seq ns op) (set ns (+ ns 1)) (set op (+ op 4))))
+                               (set k (+ k 1))))) 0)))
+                         0)
+                         (let (ioff (if (aref cv0 fp)
+                                        (do (aset out op 0) (aset out (+ op 1) (aref cv1 fp))
+                                            (let (r op) (do (set op (+ op 2)) r)))
+                                        (aref cv1 fp)))
+                          (let (voff (if (aref vis (- vp 1))
+                                         (do (aset out op 0) (aset out (+ op 1) (aref vval (- vp 1)))
+                                             (let (r op) (do (set op (+ op 2)) r)))
+                                         (aref vval (- vp 1))))
+                           (do (aset out op 10) (aset out (+ op 1) id)
+                               (aset out (+ op 2) ioff) (aset out (+ op 3) voff)
+                               (aset seq ns op) (set ns (+ ns 1))
+                               (aset vis (- vp 1) 0) (aset vval (- vp 1) voff)
+                               (set op (+ op 4)) (set sp (- sp 1))))))))))) 0)
+            0)))))) ; end while body
+      ; ---- assemble root ----
+      (let (rootstatic (aref vis 0))
+       (let (rootval (aref vval 0))
+        (do
+          (if (> ns 0)
+            (let (rvoff (if rootstatic
+                            (do (aset out op 0) (aset out (+ op 1) rootval)
+                                (let (r op) (do (set op (+ op 2)) r)))
+                            rootval))
+             (do
+               (aset out op 5) (aset out (+ op 1) (+ ns 1))   ; (DO nkids ...)
+               (let (k 0) (do (while (< k ns)
+                  (do (aset out (+ (+ op 2) k) (aref seq k)) (set k (+ k 1)))) 0))
+               (aset out (+ (+ op 2) ns) rvoff)
+               (set rootstatic 0) (set rootval op)
+               (set op (+ op (+ 3 ns)))))
+            0)
+          ; ---- stream (MULTI-FUNCTION residual: main + memoized variants) ----
+          ; protocol: op ; nvar ; [per variant: fnid, ndyn, ndyn*param-id, bodyoff]
+          ;           ; rootstatic ; rootval ; out[0..op)
+          (print op) (print nvar)
+          (let (vk 0)
+           (do (while (< vk nvar)
+             (do (print (aref mfid vk)) (print (aref mndyn vk))
+                 (let (pj 0) (do (while (< pj (aref mndyn vk))
+                   (do (print (aref mpar (+ (aref mparb vk) pj))) (set pj (+ pj 1)))) 0))
+                 (print (aref mbody vk))
+                 (set vk (+ vk 1)))) 0))
+          (print rootstatic) (print rootval)
+          (let (oi 0) (do (while (< oi op) (do (print (aref out oi)) (set oi (+ oi 1)))) 0))
+          0)))
+    )))))))))))))
+
+(def binop (op a b)
+  (if (== op 0) (+ a b) (if (== op 1) (- a b) (if (== op 2) (* a b)
+  (if (== op 3) (/ a b) (if (== op 4) (% a b) (if (== op 5) (< a b)
+  (if (== op 6) (<= a b) (if (== op 7) (> a b) (if (== op 8) (>= a b)
+  (if (== op 9) (== a b) (if (== op 10) (!= a b) (if (== op 11) (& a b)
+  (| a b))))))))))))))
+
+(def halt_oos (x) (call halt_oos x))
