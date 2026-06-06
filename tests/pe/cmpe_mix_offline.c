@@ -414,6 +414,33 @@ static SVal spec_off(ST *st, Env *env, Expr *e, int depth){
         return v;
     }
 
+    /* ---- HEAP (the wall): k=0 allocation-site summary. The BTA tagged every
+     * heap node D, so we OBEY the tag: residualize cons/car/cdr (summary read),
+     * and emit a residual weak-update for setcar/setcdr. No heap value ever
+     * reduces to a static SVal — the sound base model. */
+    case E_CONS: {
+        SVal a=spec_off(st,env,e->a,depth), d=spec_off(st,env,e->b,depth);
+        Expr *c=mk(E_CONS); c->a=to_exp(a); c->b=to_exp(d); return dyn(c);
+    }
+    case E_CAR: {
+        SVal p=spec_off(st,env,e->a,depth);
+        Expr *c=mk(E_CAR); c->a=to_exp(p); return dyn(c);
+    }
+    case E_CDR: {
+        SVal p=spec_off(st,env,e->a,depth);
+        Expr *c=mk(E_CDR); c->a=to_exp(p); return dyn(c);
+    }
+    case E_SETCAR: {
+        SVal p=spec_off(st,env,e->a,depth), v=spec_off(st,env,e->b,depth);
+        Expr *c=mk(E_SETCAR); c->a=to_exp(p); c->b=to_exp(v); blk_add(st->blk,c);
+        return v;
+    }
+    case E_SETCDR: {
+        SVal p=spec_off(st,env,e->a,depth), v=spec_off(st,env,e->b,depth);
+        Expr *c=mk(E_SETCDR); c->a=to_exp(p); c->b=to_exp(v); blk_add(st->blk,c);
+        return v;
+    }
+
     case E_CALL: {
         int n=e->nkids;
         SVal *av=xo(sizeof(SVal)*(size_t)(n?n:1));
@@ -548,7 +575,7 @@ static bool uses_var(Expr *e,const char *name){
 }
 static bool pure(Expr *e){
     if(!e) return true;
-    switch(e->kind){ case E_PRINT: case E_SET: case E_ASET: case E_ANEW: case E_CALL: case E_SETP: case E_SNEW: case E_SSET: return false; default: break; }
+    switch(e->kind){ case E_PRINT: case E_SET: case E_ASET: case E_ANEW: case E_CALL: case E_SETP: case E_SNEW: case E_SSET: case E_CONS: case E_SETCAR: case E_SETCDR: return false; default: break; }
     if(!pure(e->a)||!pure(e->b)||!pure(e->c)) return false;
     for(int i=0;i<e->nkids;i++) if(!pure(e->kids[i])) return false;
     return true;

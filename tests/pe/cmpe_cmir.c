@@ -420,6 +420,15 @@ static const cm_value *lower_expr(LC *lc, Expr *e) {
         lc->ninsts++;
         return r;
     }
+    /* Path C lowers the SCALAR/ARRAY residual subset to CMIR. Pointer/struct/
+     * heap residual nodes are not lowered here (the heap rung's residual is
+     * exercised through the tree-walking interp in the mirage check, not the
+     * native backend). Listed explicitly so the switch stays -Wswitch-clean. */
+    case E_ADDR: case E_DEREF: case E_SETP:
+    case E_SNEW: case E_SGET: case E_SSET:
+    case E_CONS: case E_CAR: case E_CDR: case E_SETCAR: case E_SETCDR:
+        fail(lc, "unsupported residual node in Path C lowering");
+        return kconst(lc, 0);
     }
     fail(lc, "bad expr kind");
     return kconst(lc, 0);

@@ -28,3 +28,5 @@ cmpe_struct_oracle
 cmpe_cogen_st
 cmpe_mt_oracle
 cmpe_cogen_mt
+cmpe_hp_oracle
+cmpe_cogen_hp

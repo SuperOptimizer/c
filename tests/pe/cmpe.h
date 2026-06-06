@@ -39,7 +39,16 @@ typedef enum {
      * accessed by an ALWAYS-STATIC field literal — no dynamic-index hazard. */
     E_SNEW,       /* name=s, ival=NF (static field count), a=init  */
     E_SGET,       /* name=s, ival=f (STATIC field literal index)   */
-    E_SSET        /* name=s, ival=f (STATIC field literal), a=val  */
+    E_SSET,       /* name=s, ival=f (STATIC field literal), a=val  */
+    /* HEAP / RECURSIVE DATA (the wall): a 2-field cons cell allocated at a
+     * STATIC allocation site. The interp is CONCRETE (a real heap record with a
+     * real address); summary-ness (one abstract cell per cons SITE, k=0) is a
+     * spec-time/BTA property, exactly as multi-target-ness was in rung 3. */
+    E_CONS,       /* a=car, b=cdr : (cons a b) -> pointer to new cell  */
+    E_CAR,        /* a=ptr        : (car p)  -> read car field         */
+    E_CDR,        /* a=ptr        : (cdr p)  -> read cdr field         */
+    E_SETCAR,     /* a=ptr, b=val : (setcar p v) -> p.car = v          */
+    E_SETCDR      /* a=ptr, b=val : (setcdr p v) -> p.cdr = v          */
 } ExprKind;
 
 typedef enum {

@@ -255,6 +255,26 @@ static BT bt_expr(BTA *b, int fi, Expr *e){
         raise_var(b,fi,e->name, v);                 /* a D value makes that field D */
         return raise_node(b,e, join(v, vm_get(&b->vars[fi],e->name)));
     }
+    /* ---- HEAP (the wall): k=0 allocation-site summary. A summary node's
+     * contents are always DYNAMIC, so every heap access is BT_D: cons makes a
+     * summary pointer (D), car/cdr read summary contents (D), setcar/setcdr
+     * weak-update (D). We still visit the children so their own vars get the
+     * right BT. This keeps the heap OUT of the static division entirely — the
+     * sound base model: no heap value ever flows static. */
+    case E_CONS: {
+        BT a=bt_expr(b,fi,e->a), d=bt_expr(b,fi,e->b);
+        (void)a; (void)d;
+        return raise_node(b,e,BT_D);
+    }
+    case E_CAR: case E_CDR: {
+        BT p=bt_expr(b,fi,e->a); (void)p;
+        return raise_node(b,e,BT_D);
+    }
+    case E_SETCAR: case E_SETCDR: {
+        BT p=bt_expr(b,fi,e->a), v=bt_expr(b,fi,e->b);
+        (void)p; (void)v;
+        return raise_node(b,e,BT_D);
+    }
     case E_CALL: {
         int ci=func_index(b->p,e->name);
         if(ci<0) bta_die("call of unknown function");
@@ -401,6 +421,11 @@ static void check_expr(const BTA *b, int fi, Expr *e, int *nbad){
         if(here==BT_S && vm_get(&b->vars[fi],e->name)==BT_D) fail("S AREF of D array (CONGRUENCE)",nbad);
         break;
     }
+    /* HEAP: a k=0 summary node is ALWAYS dynamic — every heap access must be D.
+     * A static heap node would be a soundness bug (the summary value is unknown). */
+    case E_CONS: case E_CAR: case E_CDR: case E_SETCAR: case E_SETCDR:
+        if(here!=BT_D) fail("HEAP node tagged S (summary must be D)",nbad);
+        break;
     default: break;
     }
     /* recurse */
@@ -448,6 +473,11 @@ static void ann_expr(const BTA *b, Ab *s, Expr *e){
     case E_SNEW: ab_puts(s,"(snew "); ab_puts(s,e->name); ab_putc(s,' '); ab_putl(s,e->ival); ab_putc(s,' '); ann_expr(b,s,e->a); ab_putc(s,')'); break;
     case E_SGET: ab_puts(s,"(sget "); ab_puts(s,e->name); ab_putc(s,' '); ab_putl(s,e->ival); ab_putc(s,')'); break;
     case E_SSET: ab_puts(s,"(sset "); ab_puts(s,e->name); ab_putc(s,' '); ab_putl(s,e->ival); ab_putc(s,' '); ann_expr(b,s,e->a); ab_putc(s,')'); break;
+    case E_CONS: ab_puts(s,"(cons "); ann_expr(b,s,e->a); ab_putc(s,' '); ann_expr(b,s,e->b); ab_putc(s,')'); break;
+    case E_CAR: ab_puts(s,"(car "); ann_expr(b,s,e->a); ab_putc(s,')'); break;
+    case E_CDR: ab_puts(s,"(cdr "); ann_expr(b,s,e->a); ab_putc(s,')'); break;
+    case E_SETCAR: ab_puts(s,"(setcar "); ann_expr(b,s,e->a); ab_putc(s,' '); ann_expr(b,s,e->b); ab_putc(s,')'); break;
+    case E_SETCDR: ab_puts(s,"(setcdr "); ann_expr(b,s,e->a); ab_putc(s,' '); ann_expr(b,s,e->b); ab_putc(s,')'); break;
     case E_CALL: ab_puts(s,"(call "); ab_puts(s,e->name); for(int i=0;i<e->nkids;i++){ ab_putc(s,' '); ann_expr(b,s,e->kids[i]); } ab_putc(s,')'); break;
     }
 }

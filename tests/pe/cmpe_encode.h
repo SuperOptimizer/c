@@ -24,7 +24,11 @@ enum {
     T_SETP=15,               /* pointers (rung 2): *p = e store (strong update) */
     /* STRUCTS: a fixed-shape struct is an array with an ALWAYS-STATIC field
      * literal index. [16,nameid,NF,initoff] / [17,nameid,f] / [18,nameid,f,valoff]. */
-    T_SNEW=16, T_SGET=17, T_SSET=18
+    T_SNEW=16, T_SGET=17, T_SSET=18,
+    /* HEAP (the wall): a 2-field cons cell at a static allocation site. k=0
+     * summary => reads residualize, writes weak-update. [19,caroff,cdroff] /
+     * [20,ptroff] / [21,ptroff] / [22,ptroff,valoff] / [23,ptroff,valoff]. */
+    T_CONS=19, T_CAR=20, T_CDR=21, T_SETCAR=22, T_SETCDR=23
 };
 
 typedef struct {

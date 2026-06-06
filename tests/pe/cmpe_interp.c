@@ -111,6 +111,20 @@ int64_t cmpe_apply_binop(BinOp op, int64_t a, int64_t b) {
     rt_die("bad binop");
 }
 
+/* ---- concrete heap for cons cells (the heap rung oracle) ----------------- *
+ * A cons cell is a real 2-field heap record with a real address. A pointer
+ * VALUE is HEAP_BASE + cell-index (tagged away from env loc-ids so a cons
+ * pointer can never be mistaken for an (addr x) env index). car/cdr/setcar/
+ * setcdr operate CONCRETELY on the live cell. Summary-ness (one abstract cell
+ * per cons SITE, k=0) is a spec-time property, NOT a runtime one — exactly as
+ * multi-target-ness was concrete-at-runtime in rung 3. Fixed capacity (a
+ * statically-bounded heap): cons past capacity returns the null pointer 0
+ * (totality); car/cdr of a bad pointer -> 0; setcar/setcdr of a bad pointer ->
+ * no-op (mirrors the array/pointer OOB rules). The null pointer is 0. */
+#define HEAP_BASE   1000000          /* pointer = HEAP_BASE + cell index      */
+#define HEAP_CAP    1000000          /* max concrete cons cells per run       */
+typedef struct { int64_t car, cdr; } HeapCell;
+
 /* ---- interpreter core --------------------------------------------------- */
 typedef struct {
     Program *prog;
@@ -118,7 +132,17 @@ typedef struct {
     long     budget;     /* step budget; <0 means exhausted */
     long     steps;      /* eval() invocations (run-cost proxy)     */
     bool     timed_out;
+    HeapCell *heap;      /* concrete cons heap (owned)              */
+    int       hn;        /* live cell count                        */
 } Ctx;
+
+/* map a pointer value to a heap cell index, or -1 if not a valid heap ptr. */
+static int heap_idx(Ctx *cx, int64_t p) {
+    if (p < HEAP_BASE) return -1;
+    int64_t i = p - HEAP_BASE;
+    if (i < 0 || i >= cx->hn) return -1;
+    return (int)i;
+}
 
 static Func *find_func(Program *p, const char *name) {
     for (int i = 0; i < p->nfuncs; i++)
@@ -291,6 +315,45 @@ static int64_t eval(Ctx *cx, Env *env, Expr *e) {
             env->cells[i].arr[f] = val;
         return val;
     }
+    /* ---- HEAP: concrete cons cells ------------------------------------- */
+    case E_CONS: {
+        int64_t a = eval(cx, env, e->a);            /* car */
+        int64_t b = eval(cx, env, e->b);            /* cdr */
+        if (cx->timed_out) return 0;
+        if (cx->hn >= HEAP_CAP) return 0;           /* heap full -> null ptr */
+        int idx = cx->hn++;
+        cx->heap[idx].car = a;
+        cx->heap[idx].cdr = b;
+        return (int64_t)HEAP_BASE + idx;            /* a real heap address  */
+    }
+    case E_CAR: {
+        int64_t p = eval(cx, env, e->a);
+        if (cx->timed_out) return 0;
+        int idx = heap_idx(cx, p);
+        return idx < 0 ? 0 : cx->heap[idx].car;     /* bad ptr -> 0 */
+    }
+    case E_CDR: {
+        int64_t p = eval(cx, env, e->a);
+        if (cx->timed_out) return 0;
+        int idx = heap_idx(cx, p);
+        return idx < 0 ? 0 : cx->heap[idx].cdr;     /* bad ptr -> 0 */
+    }
+    case E_SETCAR: {
+        int64_t p = eval(cx, env, e->a);
+        int64_t v = eval(cx, env, e->b);
+        if (cx->timed_out) return 0;
+        int idx = heap_idx(cx, p);
+        if (idx >= 0) cx->heap[idx].car = v;        /* bad ptr -> no-op */
+        return v;
+    }
+    case E_SETCDR: {
+        int64_t p = eval(cx, env, e->a);
+        int64_t v = eval(cx, env, e->b);
+        if (cx->timed_out) return 0;
+        int idx = heap_idx(cx, p);
+        if (idx >= 0) cx->heap[idx].cdr = v;        /* bad ptr -> no-op */
+        return v;
+    }
     case E_CALL: {
         Func *f = find_func(cx->prog, e->name);
         if (!f) rt_die("call of unknown function");
@@ -323,9 +386,13 @@ RunResult interp_program(Program *p, const int64_t *args, int nargs,
     cx.budget = step_budget > 0 ? step_budget : 200000000L;
     cx.steps = 0;
     cx.timed_out = false;
+    cx.heap = malloc(sizeof(HeapCell) * (size_t)HEAP_CAP);
+    if (!cx.heap) rt_die("oom");
+    cx.hn = 0;
 
     res.ret = call_func(&cx, main, args, nargs);
     res.timed_out = cx.timed_out;
     res.steps = cx.steps;
+    free(cx.heap);
     return res;
 }

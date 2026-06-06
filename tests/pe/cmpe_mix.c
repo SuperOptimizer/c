@@ -598,6 +598,53 @@ static SVal spec_st(ST *st, SEnv *env, Expr *e, int depth) {
         { SVal v = spec_st(st, env, e->b, depth);    /* dynamic ptr: residualize */
           Expr *d = mk(E_SETP); d->a = to_exp(p); d->b = to_exp(v); return dyn(d); }
     }
+    /* ---- HEAP / RECURSIVE DATA (the wall): k=0 allocation-site summary -----
+     * A cons SITE is a STATIC program point; every concrete cell allocated there
+     * shares ONE abstract summary location. The contents of a summary node are
+     * DYNAMIC (we never know which concrete cell we hold / its value), so:
+     *   (cons a b)   -> residualize (cons <a> <b>): a DYNAMIC pointer value. The
+     *                   allocation SITE (the program point) stays a static piece
+     *                   of program structure — it is the residual node's identity,
+     *                   not a runtime value. cnode never sees a heap VALUE.
+     *   (car p)/(cdr p) -> RESIDUALIZE the read (summary contents = don't-know),
+     *                   exactly like rung-3 multi-target deref. Returns dynamic.
+     *   (setcar p v)/(setcdr p v) -> WEAK update the summary cell: residualize
+     *                   the store; the cell's contents were already dynamic.
+     * Following a cdr that points back to the same site stays at the same static
+     * abstract location (a self-loop in the static shape graph) — finite.
+     * This is the SOUND base model: summary node => every access residualizes.
+     * The static SHAPE (which cons sites, how their cdrs link) is recovered as
+     * program structure in the residual; the CONTENTS flow dynamically. */
+    case E_CONS: {
+        SVal a = spec_st(st, env, e->a, depth);
+        SVal b = spec_st(st, env, e->b, depth);
+        Expr *d = mk(E_CONS); d->a = to_exp(a); d->b = to_exp(b);
+        return dyn(d);                         /* summary pointer: dynamic */
+    }
+    case E_CAR: {
+        SVal p = spec_st(st, env, e->a, depth);
+        Expr *d = mk(E_CAR); d->a = to_exp(p); /* summary read residualizes */
+        return dyn(d);
+    }
+    case E_CDR: {
+        SVal p = spec_st(st, env, e->a, depth);
+        Expr *d = mk(E_CDR); d->a = to_exp(p); /* summary read residualizes */
+        return dyn(d);
+    }
+    case E_SETCAR: {
+        SVal p = spec_st(st, env, e->a, depth);
+        SVal v = spec_st(st, env, e->b, depth);
+        Expr *d = mk(E_SETCAR); d->a = to_exp(p); d->b = to_exp(v);
+        blk_add(st->blk, d);                   /* weak update: residual store */
+        return v;
+    }
+    case E_SETCDR: {
+        SVal p = spec_st(st, env, e->a, depth);
+        SVal v = spec_st(st, env, e->b, depth);
+        Expr *d = mk(E_SETCDR); d->a = to_exp(p); d->b = to_exp(v);
+        blk_add(st->blk, d);                   /* weak update: residual store */
+        return v;
+    }
     case E_BINOP: {
         SVal a = spec_st(st, env, e->a, depth);
         SVal b = spec_st(st, env, e->b, depth);
@@ -646,6 +693,15 @@ static SVal spec_st(ST *st, SEnv *env, Expr *e, int depth) {
             /* declare residual let initialized to the static init value */
             env->cells[ci].sv = dyn(mk_var(e->name));
             env->cells[ci].went_dynamic = true;
+        } else if (!v0.is_static) {
+            /* DYNAMIC init -> the cell must reference the DECLARED let variable,
+             * NOT the init expression itself. Otherwise each (var name) use
+             * deep-COPIES the init, which is unsound for a value with IDENTITY or
+             * side effects — e.g. a (cons ...) heap cell: duplicating it would
+             * make distinct cells, so a (setcar p v) and a later (car p) would
+             * touch DIFFERENT cells. Binding to (var name) keeps ONE allocation
+             * shared across all uses (the heap-rung aliasing fix). */
+            env->cells[ci].sv = dyn(mk_var(e->name));
         } else {
             env->cells[ci].sv = v0;
         }
@@ -1071,7 +1127,8 @@ static bool expr_pure(Expr *e) {   /* no observable side effects */
     switch (e->kind) {
     case E_PRINT: case E_SET: case E_ASET: case E_ANEW: case E_CALL: case E_SETP:
     case E_SNEW: case E_SSET:
-        return false;   /* call/anew/aset/set/print/setp/snew/sset may have effects */
+    case E_CONS: case E_SETCAR: case E_SETCDR:
+        return false;   /* alloc/mutation/print/call may have effects (car/cdr pure) */
     default: break;
     }
     if (!expr_pure(e->a)||!expr_pure(e->b)||!expr_pure(e->c)) return false;

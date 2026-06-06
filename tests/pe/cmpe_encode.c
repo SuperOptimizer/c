@@ -121,6 +121,27 @@ static int enc(EncCtx *c, Expr *e){
         int o=ib_put(b,T_SSET); ib_put(b,intern(c->names,e->name)); ib_put(b,e->ival);
         int sv=ib_put(b,0); enc_child_slot(c,sv,e->a); return o;
     }
+    case E_CONS: {     /* [19, caroff, cdroff] : alloc 2-field cell at a site */
+        int o=ib_put(b,T_CONS);
+        int sa=ib_put(b,0), sd=ib_put(b,0);
+        enc_child_slot(c,sa,e->a); enc_child_slot(c,sd,e->b); return o;
+    }
+    case E_CAR: {      /* [20, ptroff] : summary read residualizes */
+        int o=ib_put(b,T_CAR); int sp=ib_put(b,0); enc_child_slot(c,sp,e->a); return o;
+    }
+    case E_CDR: {      /* [21, ptroff] */
+        int o=ib_put(b,T_CDR); int sp=ib_put(b,0); enc_child_slot(c,sp,e->a); return o;
+    }
+    case E_SETCAR: {   /* [22, ptroff, valoff] : weak update */
+        int o=ib_put(b,T_SETCAR);
+        int sp=ib_put(b,0), sv=ib_put(b,0);
+        enc_child_slot(c,sp,e->a); enc_child_slot(c,sv,e->b); return o;
+    }
+    case E_SETCDR: {   /* [23, ptroff, valoff] : weak update */
+        int o=ib_put(b,T_SETCDR);
+        int sp=ib_put(b,0), sv=ib_put(b,0);
+        enc_child_slot(c,sp,e->a); enc_child_slot(c,sv,e->b); return o;
+    }
     case E_CALL: {
         int o=ib_put(b,T_CALL); ib_put(b,func_id(c,e->name)); ib_put(b,e->nkids);
         int *slots=xe(sizeof(int)*(size_t)(e->nkids?e->nkids:1));

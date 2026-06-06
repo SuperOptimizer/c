@@ -163,6 +163,10 @@ static BT pbt_expr(BTAP *b, int ci, Expr *e){
     case E_SNEW: { BT v=pbt_expr(b,ci,e->a); raise_var(b,ci,e->name,v); return raise_node(b,ci,e,BT_S); }
     case E_SGET: return raise_node(b,ci,e,pvm_get(&c->vars,e->name));
     case E_SSET: { BT v=pbt_expr(b,ci,e->a); raise_var(b,ci,e->name,v); return raise_node(b,ci,e,pjoin(v,pvm_get(&c->vars,e->name))); }
+    /* HEAP: k=0 summary => every heap access is BT_D (contents always dynamic). */
+    case E_CONS: { BT a=pbt_expr(b,ci,e->a), d=pbt_expr(b,ci,e->b); (void)a;(void)d; return raise_node(b,ci,e,BT_D); }
+    case E_CAR: case E_CDR: { BT p=pbt_expr(b,ci,e->a); (void)p; return raise_node(b,ci,e,BT_D); }
+    case E_SETCAR: case E_SETCDR: { BT p=pbt_expr(b,ci,e->a), v=pbt_expr(b,ci,e->b); (void)p;(void)v; return raise_node(b,ci,e,BT_D); }
     case E_CALL: {
         int cf=pfunc_index(b->p,e->name);
         if(cf<0) pdie("call of unknown function");

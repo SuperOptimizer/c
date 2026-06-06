@@ -251,6 +251,39 @@ static Expr *parse_list(Lex *l) {
         expect_close(l);
         return e;
     }
+    if (strcmp(head, "cons") == 0) {       /* (cons a b) : alloc 2-field cell */
+        Expr *e = new_expr(E_CONS);
+        e->a = parse_expr(l);              /* car */
+        e->b = parse_expr(l);              /* cdr */
+        expect_close(l);
+        return e;
+    }
+    if (strcmp(head, "car") == 0) {        /* (car p) : read car field */
+        Expr *e = new_expr(E_CAR);
+        e->a = parse_expr(l);
+        expect_close(l);
+        return e;
+    }
+    if (strcmp(head, "cdr") == 0) {        /* (cdr p) : read cdr field */
+        Expr *e = new_expr(E_CDR);
+        e->a = parse_expr(l);
+        expect_close(l);
+        return e;
+    }
+    if (strcmp(head, "setcar") == 0) {     /* (setcar p v) : p.car = v */
+        Expr *e = new_expr(E_SETCAR);
+        e->a = parse_expr(l);          /* ptr */
+        e->b = parse_expr(l);          /* val */
+        expect_close(l);
+        return e;
+    }
+    if (strcmp(head, "setcdr") == 0) {     /* (setcdr p v) : p.cdr = v */
+        Expr *e = new_expr(E_SETCDR);
+        e->a = parse_expr(l);          /* ptr */
+        e->b = parse_expr(l);          /* val */
+        expect_close(l);
+        return e;
+    }
     if (strcmp(head, "call") == 0) {
         Expr *e = new_expr(E_CALL);
         e->name = parse_name(l);
@@ -432,6 +465,24 @@ static void print_expr(Sb *s, Expr *e) {
         sb_puts(s, "(sset "); sb_puts(s, e->name); sb_putc(s, ' ');
         sb_putl(s, e->ival); sb_putc(s, ' '); print_expr(s, e->a);
         sb_putc(s, ')');
+        break;
+    case E_CONS:
+        sb_puts(s, "(cons "); print_expr(s, e->a); sb_putc(s, ' ');
+        print_expr(s, e->b); sb_putc(s, ')');
+        break;
+    case E_CAR:
+        sb_puts(s, "(car "); print_expr(s, e->a); sb_putc(s, ')');
+        break;
+    case E_CDR:
+        sb_puts(s, "(cdr "); print_expr(s, e->a); sb_putc(s, ')');
+        break;
+    case E_SETCAR:
+        sb_puts(s, "(setcar "); print_expr(s, e->a); sb_putc(s, ' ');
+        print_expr(s, e->b); sb_putc(s, ')');
+        break;
+    case E_SETCDR:
+        sb_puts(s, "(setcdr "); print_expr(s, e->a); sb_putc(s, ' ');
+        print_expr(s, e->b); sb_putc(s, ')');
         break;
     case E_CALL:
         sb_puts(s, "(call "); sb_puts(s, e->name);
