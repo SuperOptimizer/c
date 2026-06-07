@@ -194,6 +194,26 @@ static bool has_setp(Expr *e) {
     return false;
 }
 
+/* HEAP k>=1 precise/summary trigger: does `e` contain a (setcar/setcdr (var
+ * name) ..) anywhere INSIDE a while loop? A precise fresh cell may be strong-
+ * updated only in straight-line code; a heap mutation under an unknown trip
+ * count is a SUMMARY (the proven k=0 weak-update path). This is a STATIC
+ * program-structure property (it scans the AST shape, never a runtime value),
+ * so the precise-vs-summary classification stays static. `in_loop` becomes true
+ * once we descend into a while body. */
+static bool cons_mut_in_loop_x(Expr *e, const char *name, bool in_loop) {
+    if (!e) return false;
+    if (in_loop && (e->kind == E_SETCAR || e->kind == E_SETCDR)
+        && e->a && e->a->kind == E_VAR && strcmp(e->a->name, name)==0)
+        return true;
+    bool il = in_loop || e->kind == E_WHILE;
+    if (cons_mut_in_loop_x(e->a, name, il) ||
+        cons_mut_in_loop_x(e->b, name, il) ||
+        cons_mut_in_loop_x(e->c, name, il)) return true;
+    for (int i=0;i<e->nkids;i++) if (cons_mut_in_loop_x(e->kids[i], name, il)) return true;
+    return false;
+}
+
 /* ---- specialization value: STATIC int, or DYNAMIC residual expr --------- */
 /* For arrays we also carry a static-array body inside the env cell. */
 typedef struct {
@@ -253,6 +273,21 @@ typedef struct {
     bool     is_struct;  /* true: this cell is a fixed-shape struct      */
     bool    *fld_static; /* per-field: 1 if field value is static (foldable) */
     bool     sdeclared;  /* true once the residual (snew rname NF 0) is emitted */
+    /* ---- HEAP k>=1: PRECISE (fresh, non-summarized) CONS CELL ----------
+     * A let-local `(cons a b)` that does NOT escape into a loop/cdr-chain is a
+     * PRECISE cell: a 2-field struct with a STATIC shape. Its two fields carry
+     * INDEPENDENT binding-time SVals (car_v/cdr_v) so (car p)/(cdr p) FOLD when
+     * that field is static — exactly like sget on a partially-static struct.
+     * The cell still has IDENTITY (one residual allocation under `name`), so a
+     * dynamic field flows through the residual (cons <car> <cdr>); a static
+     * field never touches it. (setcar p v)/(setcdr p v) STRONG-update the field.
+     * is_cell is a STATIC classification (a let-local fresh cons, not forced
+     * dynamic) — precisely the precise-vs-summary trigger. When the let-var is
+     * force-dynamic (assigned in a loop / escapes), is_cell stays false and the
+     * proven k=0 SUMMARY path (every access residualizes) applies unchanged. */
+    bool     is_cell;    /* true: precise fresh cons cell (2-field, foldable) */
+    SVal     car_v;      /* car field's binding-time value */
+    SVal     cdr_v;      /* cdr field's binding-time value */
 } SCell;
 
 typedef struct {
@@ -622,16 +657,55 @@ static SVal spec_st(ST *st, SEnv *env, Expr *e, int depth) {
         return dyn(d);                         /* summary pointer: dynamic */
     }
     case E_CAR: {
+        /* k>=1: (car p) on a PRECISE fresh cell FOLDS the car field if static
+         * (like sget). On a dynamic field, residualize (car p) but the cell
+         * keeps identity (its residual (cons ..) is needed -> mark sdeclared).
+         * On a summary (non-precise) value, the proven k=0 read residualizes. */
+        if (e->a->kind == E_VAR) {
+            int i = senv_find(env, e->a->name);
+            if (i >= 0 && env->cells[i].is_cell) {
+                SVal f = env->cells[i].car_v;
+                if (f.is_static) return f;            /* FOLD */
+                env->cells[i].sdeclared = true;       /* cell must be allocated */
+                Expr *d = mk(E_CAR); d->a = mk_var(e->a->name); return dyn(d);
+            }
+        }
         SVal p = spec_st(st, env, e->a, depth);
         Expr *d = mk(E_CAR); d->a = to_exp(p); /* summary read residualizes */
         return dyn(d);
     }
     case E_CDR: {
+        if (e->a->kind == E_VAR) {
+            int i = senv_find(env, e->a->name);
+            if (i >= 0 && env->cells[i].is_cell) {
+                SVal f = env->cells[i].cdr_v;
+                if (f.is_static) return f;            /* FOLD */
+                env->cells[i].sdeclared = true;
+                Expr *d = mk(E_CDR); d->a = mk_var(e->a->name); return dyn(d);
+            }
+        }
         SVal p = spec_st(st, env, e->a, depth);
         Expr *d = mk(E_CDR); d->a = to_exp(p); /* summary read residualizes */
         return dyn(d);
     }
     case E_SETCAR: {
+        /* k>=1: (setcar p v) on a PRECISE cell STRONG-updates the car field
+         * (fold a static v, no residual store) — like sset. On a summary, the
+         * proven k=0 WEAK update residualizes the store. */
+        if (e->a->kind == E_VAR) {
+            int i = senv_find(env, e->a->name);
+            if (i >= 0 && env->cells[i].is_cell) {
+                SVal v = spec_st(st, env, e->b, depth);
+                if (v.is_static) { env->cells[i].car_v = v; return v; } /* strong, fold */
+                /* dynamic value: the field goes dynamic; the cell must be
+                 * allocated, and the store residualizes into the body block. */
+                env->cells[i].car_v = dyn(mk_var("_dummy"));  /* mark dynamic */
+                env->cells[i].sdeclared = true;
+                Expr *d = mk(E_SETCAR); d->a = mk_var(e->a->name); d->b = to_exp(v);
+                blk_add(st->blk, d);
+                return v;
+            }
+        }
         SVal p = spec_st(st, env, e->a, depth);
         SVal v = spec_st(st, env, e->b, depth);
         Expr *d = mk(E_SETCAR); d->a = to_exp(p); d->b = to_exp(v);
@@ -639,6 +713,18 @@ static SVal spec_st(ST *st, SEnv *env, Expr *e, int depth) {
         return v;
     }
     case E_SETCDR: {
+        if (e->a->kind == E_VAR) {
+            int i = senv_find(env, e->a->name);
+            if (i >= 0 && env->cells[i].is_cell) {
+                SVal v = spec_st(st, env, e->b, depth);
+                if (v.is_static) { env->cells[i].cdr_v = v; return v; }
+                env->cells[i].cdr_v = dyn(mk_var("_dummy"));
+                env->cells[i].sdeclared = true;
+                Expr *d = mk(E_SETCDR); d->a = mk_var(e->a->name); d->b = to_exp(v);
+                blk_add(st->blk, d);
+                return v;
+            }
+        }
         SVal p = spec_st(st, env, e->a, depth);
         SVal v = spec_st(st, env, e->b, depth);
         Expr *d = mk(E_SETCDR); d->a = to_exp(p); d->b = to_exp(v);
@@ -680,6 +766,53 @@ static SVal spec_st(ST *st, SEnv *env, Expr *e, int depth) {
         return dyn(r);
     }
     case E_LET: {
+        /* ---- HEAP k>=1: PRECISE FRESH CONS CELL --------------------------
+         * A let-local whose init is a (cons a b) and whose name is NOT
+         * force-dynamic (not assigned/escaped in a loop) is a PRECISE cell:
+         * its two fields fold independently (car_v/cdr_v), like a 2-field
+         * struct. The cell keeps IDENTITY (one residual (let p (cons ..) ..))
+         * so a dynamic field round-trips correctly; a static field FOLDS at
+         * (car p)/(cdr p). The precise-vs-summary decision is STATIC (init is
+         * a cons AND name not forced) — the trigger. A forced name (loop/
+         * escape) skips this and takes the proven k=0 SUMMARY path below. */
+        bool name_forced = st->cx->forced && ns_has(st->cx->forced, e->name);
+        if (e->a->kind == E_CONS && !name_forced
+            && !cons_mut_in_loop_x(e->b, e->name, false)) {
+            SVal av = spec_st(st, env, e->a->a, depth);
+            SVal bv = spec_st(st, env, e->a->b, depth);
+            int mark_c = env->n;
+            int ci_c = senv_push(env);
+            env->cells[ci_c].name = sdup(e->name);
+            env->cells[ci_c].is_cell = true;
+            env->cells[ci_c].car_v = av;
+            env->cells[ci_c].cdr_v = bv;
+            /* the cell's own scalar SVal is the residual pointer (var name): a
+             * (var p) use that is NOT a car/cdr/setcar/setcdr operand (e.g.
+             * passed to a call, or stored) makes the cell ESCAPE — it is then
+             * a summary from that use on (handled by to_exp + the read).      */
+            env->cells[ci_c].sv = dyn(mk_var(e->name));
+            Block cb; blk_init(&cb);
+            ST cst = { st->cx, &cb };
+            SVal cr = spec_st(&cst, env, e->b, depth);
+            /* sdeclared is set iff a dynamic-field read/store needed the residual
+             * cell. If not, and the body emitted no statements, the cell never
+             * materialized — every access folded — so drop the let entirely. */
+            bool cell_used = env->cells[ci_c].sdeclared;
+            if (!cell_used && cb.n==0) {
+                senv_pop_to(env, mark_c);
+                return cr;
+            }
+            Expr *cbody = blk_finish(&cb, to_exp(cr));
+            /* The residual cons init uses the ORIGINAL cons-time field exprs
+             * (av/bv) — NOT the final car_v/cdr_v — because dynamic field
+             * mutations are reflected by residual (setcar/setcdr p ..) stores in
+             * the body; the cell's field at allocation time IS the init value.  */
+            Expr *cons_e = mk(E_CONS); cons_e->a = to_exp(av); cons_e->b = to_exp(bv);
+            Expr *cle = mk(E_LET); cle->name = sdup(e->name);
+            cle->a = cons_e; cle->b = cbody;
+            senv_pop_to(env, mark_c);
+            return dyn(cle);
+        }
         SVal v0 = spec_st(st, env, e->a, depth);
         /* Decide binding-time of the let var. It is bound DYNAMIC if its init is
          * dynamic, OR it is in the forced set (a prior fixpoint pass found it
